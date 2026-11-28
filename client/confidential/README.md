@@ -342,8 +342,8 @@ chain extended online (from the third request of a connection on).
   plaintext, and a cost no higher than that usage at the signed offer's rates
   plus the offer's session fee (`maxChargeMsats`); a receipt naming larger
   fees than the signed ones is refused. For an upstream HTTP error the
-  receipt must name the status the client saw; 4xx/503 may cost at most the
-  session fee, any other 4xx at most the abandon fee, any other error at most
+  receipt must name the status the client saw; 401, 402, 403, 429 and 503 may
+  cost at most the session fee, any other 4xx at most the abandon fee, any other error at most
   the reservation the node announced in `request_ok` (the receipt must name
   the same number; images also at most price × count plus the larger fee).
   Without an announcement such an error costs at most the session fee still
@@ -352,8 +352,9 @@ chain extended online (from the third request of a connection on).
 
 A non-streaming call fails if any check after the response fails; a stream
 ends with an error instead of a clean end. On an upstream HTTP error the node
-learns only the status line and headers (the body stays private); 4xx and
-503 cost nothing beyond the session fee. The node reserves a full-context
+learns only the status line and headers (the body stays private); 401, 402,
+403, 429 and 503 cost at most the session fee, any other 4xx at most the
+abandon fee. The node reserves a full-context
 prompt plus the pinned completion cap at the offer's rates, plus the larger of
 its session and abandon fees, so the client deposits for that
 (`confidentialRequiredSats` reads the fees and the surcharge from the model
@@ -386,9 +387,9 @@ the traffic secrets (the hex strings of the 2PC and prover control channels, arr
 runtime copied), the AES keys (WebCrypto `CryptoKey` objects, which cannot be zeroed)
 and the decrypted response live in ordinary JS memory until the garbage collector
 reclaims them, and may be in a heap snapshot or core dump taken before then.
-`cu-prover` and `cu-2pc` are spawned with the parent's
-environment (`process.env`), so they see every variable the client process has; run the
-client with only the environment it needs, and use only prover and 2PC binaries you trust.
+`cu-prover` and `cu-2pc` are spawned with a reduced environment (`helperEnv`: `PATH`,
+`HOME`, `TMPDIR` and the `CU_*` and `RUST_*` variables), so they do not see the client's
+other variables (API keys and the like); use only prover and 2PC binaries you trust.
 
 ## Files
 

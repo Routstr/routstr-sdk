@@ -1805,7 +1805,6 @@ export class RoutstrClient {
       baseUrl,
       mintUrl,
       requiredSats,
-      topupFactor: TOPUP_MARGIN,
       tokenBalance,
       tokenReserved,
       tokenBalanceUnit,
@@ -4615,8 +4614,6 @@ export class RoutstrClient {
     baseUrl: string;
     mintUrl: string;
     requiredSats: number;
-    /** Multiple of `requiredSats` to keep available (default TOPUP_MARGIN). */
-    topupFactor?: number;
     tokenBalance: number;
     tokenReserved?: number;
     tokenBalanceUnit: "sat" | "msat";
@@ -4638,18 +4635,16 @@ export class RoutstrClient {
       snapshot.tokenBalanceUnit
     );
     // Maintain the margin up front: proactively top up whenever the available
-    // balance is below the request price scaled by TOPUP_MARGIN (more for a
-    // pre-warmed confidential key), so the key stays covered at the margin
-    // instead of reacting only after a 402.
-    const factor = snapshot.topupFactor ?? TOPUP_MARGIN;
-    const targetSats = snapshot.requiredSats * factor;
+    // balance is below the request price scaled by TOPUP_MARGIN, so the key
+    // stays covered at the margin instead of reacting only after a 402.
+    const targetSats = snapshot.requiredSats * TOPUP_MARGIN;
     if (snapshotAvailableSats >= targetSats) return;
 
     const key = providerKey(snapshot.baseUrl, snapshot.token);
     const mustWait = snapshotAvailableSats < snapshot.requiredSats;
     this._log(
       "DEBUG",
-      `[RoutstrClient] _topUpIfNeeded: snapshot available=${snapshotAvailableSats} sat, reserved=${snapshotReservedSats} sat < target=${targetSats} sat (required=${snapshot.requiredSats} x ${factor}) for ${snapshot.baseUrl}; ${mustWait ? "awaiting topup" : "spinning off background topup"}`
+      `[RoutstrClient] _topUpIfNeeded: snapshot available=${snapshotAvailableSats} sat, reserved=${snapshotReservedSats} sat < target=${targetSats} sat (required=${snapshot.requiredSats} x ${TOPUP_MARGIN}) for ${snapshot.baseUrl}; ${mustWait ? "awaiting topup" : "spinning off background topup"}`
     );
 
     // Concurrent callers join the same deposit. In the margin zone this is
@@ -4687,7 +4682,6 @@ export class RoutstrClient {
     baseUrl: string;
     mintUrl: string;
     requiredSats: number;
-    topupFactor?: number;
     tokenBalance: number;
     tokenReserved?: number;
     tokenBalanceUnit: "sat" | "msat";
@@ -4701,7 +4695,7 @@ export class RoutstrClient {
         baseUrl: snapshot.baseUrl,
         token: snapshot.token,
         requiredSats: snapshot.requiredSats,
-        targetSats: snapshot.requiredSats * (snapshot.topupFactor ?? TOPUP_MARGIN),
+        targetSats: snapshot.requiredSats * TOPUP_MARGIN,
         minimumFraction: PROACTIVE_TOPUP_MIN_FRACTION,
         minimumDeposit: MIN_DEPOSIT_SATS,
       });

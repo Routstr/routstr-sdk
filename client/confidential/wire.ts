@@ -109,13 +109,6 @@ export function insecureTestingEnabled(): boolean {
   return env?.ROUTSTR_CONFIDENTIAL_INSECURE_TESTING === "1";
 }
 
-function indexOfCrlfCrlf(b: Uint8Array): number {
-  for (let i = 0; i + 3 < b.length; i++) {
-    if (b[i] === 13 && b[i + 1] === 10 && b[i + 2] === 13 && b[i + 3] === 10) return i;
-  }
-  return -1;
-}
-
 /**
  * KeyUpdate messages (type 24) that each decrypted post-handshake handshake
  * record completes, across records: a handshake message may span records
