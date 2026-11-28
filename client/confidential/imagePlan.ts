@@ -47,8 +47,9 @@ export function chooseImageVariant(
   images: Pick<ConfidentialImagesOffer, "price_list" | "max_count" | "count_key" | "fixed_pins">,
 ): { model: string; variant: ConfidentialImageVariant; count: number; countKey: string } {
   const model = typeof request.model === "string" ? request.model : "";
-  const variants = images.price_list[model];
-  if (!variants || variants.length === 0) {
+  // Own entries only: a model named like an Object.prototype member is not a price list.
+  const variants = Object.prototype.hasOwnProperty.call(images.price_list, model) ? images.price_list[model] : undefined;
+  if (!Array.isArray(variants) || variants.length === 0) {
     throw new ConfidentialError("offer_malformed", `the node does not generate ${model} images confidentially`);
   }
   const countKey = countKeyOf(images);
@@ -131,6 +132,7 @@ export function chooseImageVariant(
 export function resolutionFromSize(size: unknown): string | undefined {
   if (typeof size !== "string" || !/^\d+x\d+$/i.test(size)) return undefined;
   const [w, h] = size.toLowerCase().split("x").map(Number);
+  if (!(w! > 0 && h! > 0)) return undefined;
   const area = w! * h!;
   if (area < 2 * 1024 * 1024) return "1K";
   if (area < 2 * 2048 * 2048) return "2K";

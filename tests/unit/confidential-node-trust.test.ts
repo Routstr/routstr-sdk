@@ -11,7 +11,7 @@ import { describe, expect, it } from "vitest";
 import { checkUpstreamErrorReceipt, errorStatusCharge } from "../../client/confidential/receipt";
 import { exposedProviderHeader, parseHttpResponse } from "../../client/confidential/suffix";
 import { checkImageResponse } from "../../client/confidential/wire";
-import { chooseImageVariant } from "../../client/confidential/imagePlan";
+import { chooseImageVariant, resolutionFromSize } from "../../client/confidential/imagePlan";
 import { ConfidentialError, ReceiptVerificationError } from "../../client/confidential/errors";
 
 const enc = (s: string) => new TextEncoder().encode(s);
@@ -148,5 +148,22 @@ describe("pins never override the caller", () => {
     };
     expect(() => chooseImageVariant({ model: "m", prompt: "p", aspect_ratio: "16:9" }, images)).toThrow(ConfidentialError);
     expect(chooseImageVariant({ model: "m", prompt: "p" }, images).variant.id).toBe("a");
+  });
+
+  it("a model named like an Object member is not in the price list; a size of no area is refused", () => {
+    const images = {
+      max_count: 4,
+      count_key: "variants",
+      fixed_pins: [] as [string, unknown][],
+      price_list: { m: [{ id: "a", pins: [["resolution", "1K"]] as [string, unknown][], msat_per_image: 1 }] },
+    };
+    for (const model of ["hasOwnProperty", "constructor", "__proto__", "toString"]) {
+      expect(() => chooseImageVariant({ model, prompt: "p" }, images), model).toThrow(ConfidentialError);
+    }
+    expect(resolutionFromSize("1024x1024")).toBe("1K");
+    for (const size of ["0x0", "0x1024", "1024x0"]) {
+      expect(resolutionFromSize(size), size).toBeUndefined();
+      expect(() => chooseImageVariant({ model: "m", prompt: "p", size }, images), size).toThrow(ConfidentialError);
+    }
   });
 });
