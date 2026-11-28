@@ -96,10 +96,12 @@ export function resolveProverPath(explicit?: string): string {
       if (v) return v;
     }
   }
-  // Repo-relative build for development inside the monorepo.
+  // Repo-relative build for development inside the monorepo, when it exists
+  // (Bun always sets `import.meta.dir`: without the check PATH is never tried).
   const dir = (import.meta as { dir?: string }).dir;
   if (dir) {
-    return `${dir}/../../../../crypto/zkbench/target/release/cu-prover`;
+    const local = `${dir}/../../../../crypto/zkbench/target/release/cu-prover`;
+    if (isExecutable(local)) return local;
   }
   return "cu-prover"; // PATH lookup
 }
