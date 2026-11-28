@@ -255,6 +255,8 @@ interface KeyState {
   armedAt?: number;
   framing?: ConfidentialFraming;
   depositMsat: number;
+  /** The largest deposit a spare of this key may hold (its latest caller's `prewarm.maxDepositMsat`). */
+  maxDepositMsat?: number;
 }
 
 export interface PoolLease<C extends ConnLike> {
@@ -628,7 +630,7 @@ export class ConnectionPool<C extends ConnLike = ConfidentialConnection> {
    */
   noteRequest(
     key: string,
-    info: { baseUrl: string; framing: ConfidentialFraming; depositMsat: number; prewarmable: boolean },
+    info: { baseUrl: string; framing: ConfidentialFraming; depositMsat: number; prewarmable: boolean; maxDepositMsat?: number },
     open: (framing: ConfidentialFraming) => C,
   ): { done(): void } {
     let k = this.keys.get(key);
@@ -640,6 +642,7 @@ export class ConnectionPool<C extends ConnLike = ConfidentialConnection> {
     k.requests++;
     k.inFlight++;
     k.depositMsat = info.depositMsat;
+    k.maxDepositMsat = info.maxDepositMsat;
     k.framing = info.framing;
     k.open = info.prewarmable ? open : undefined;
     let over = false;
@@ -661,6 +664,9 @@ export class ConnectionPool<C extends ConnLike = ConfidentialConnection> {
         ) {
           this.keys.delete(key);
         }
+        // A key kept for pre-warming is forgotten by the housekeeping once
+        // it goes quiet, also when it never had a spare.
+        if (this.keys.get(key) === state) this.startTick();
         this.replenish();
       },
     };
@@ -759,7 +765,9 @@ export class ConnectionPool<C extends ConnLike = ConfidentialConnection> {
 
   private wantsSpare(key: string, k: KeyState, now: number): boolean {
     if (!k.open || !k.framing || k.settled < 1 || !this.active(k, now) || now < k.backoffUntil) return false;
-    if (k.depositMsat > this.pre("maxDepositMsat")) return false;
+    // The key's own caller's bound (the pool-wide options are the latest caller's).
+    const maxDeposit = Number.isFinite(k.maxDepositMsat) && k.maxDepositMsat! >= 0 ? k.maxDepositMsat! : this.pre("maxDepositMsat");
+    if (k.depositMsat > maxDeposit) return false;
     if (k.framing === "2" && this.isBad(k.node)) return false;
     if (this.isFull(k.node)) return false;
     // A spare that aged out or died unused is not replaced until the key has
@@ -796,7 +804,7 @@ export class ConnectionPool<C extends ConnLike = ConfidentialConnection> {
     for (const [key, k] of this.keys) {
       if (!this.active(k, now) && !this.entries.some((e) => e.key === key)) this.keys.delete(key);
     }
-    if (!this.entries.some((e) => this.isSpare(e))) {
+    if (!this.entries.some((e) => this.isSpare(e)) && this.keys.size === 0) {
       if (this.tick) clearInterval(this.tick);
       this.tick = undefined;
     }

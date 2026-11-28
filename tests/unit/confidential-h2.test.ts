@@ -992,9 +992,9 @@ describe("http 2: the connection pool", () => {
     const prewarm = { log: () => {}, backoffBaseMs: 20 };
     const tick = (ms = 25) => new Promise((r) => setTimeout(r, ms));
     /** One settled request of `key` on `framing`, announced to the pool as the transport does. */
-    async function request(pool: ConnectionPool<FakeConn>, key: string, framing: "2" | "1.1", conns: FakeConn[], o: { deposit?: number; prewarmable?: boolean; hold?: boolean } = {}) {
+    async function request(pool: ConnectionPool<FakeConn>, key: string, framing: "2" | "1.1", conns: FakeConn[], o: { deposit?: number; prewarmable?: boolean; hold?: boolean; maxDeposit?: number } = {}) {
       const open = (f: "2" | "1.1") => (conns.push(new FakeConn(f)), conns[conns.length - 1]!);
-      const traffic = pool.noteRequest(key, { baseUrl: "https://n", framing, depositMsat: o.deposit ?? 1000, prewarmable: o.prewarmable ?? true }, open);
+      const traffic = pool.noteRequest(key, { baseUrl: "https://n", framing, depositMsat: o.deposit ?? 1000, prewarmable: o.prewarmable ?? true, maxDepositMsat: o.maxDeposit }, open);
       const lease = await pool.acquire(key, framing, open);
       lease.conn.start();
       const finish = () => {
@@ -1252,6 +1252,27 @@ describe("http 2: the connection pool", () => {
       expect(next.conn).not.toBe(c1);
       expect(c1.dead).toBeDefined();
       next.release(false);
+      pool.close();
+    });
+
+    it("holds a key's spare to its own caller's maxDepositMsat, whatever another caller configured", async () => {
+      const pool = new ConnectionPool<FakeConn>(quiet, { ...prewarm, maxDepositMsat: 10_000 } as never);
+      const conns: FakeConn[] = [];
+      await request(pool, "careful", "1.1", conns, { deposit: 2000, maxDeposit: 1000 });
+      await request(pool, "generous", "1.1", conns, { deposit: 2000 });
+      await tick();
+      expect(pool.snapshot().map((s) => [s.key, s.state])).toEqual([["generous", "armed"]]);
+      pool.close();
+    });
+
+    it("forgets a quiet key it kept for pre-warming that never had a spare", async () => {
+      const pool = new ConnectionPool<FakeConn>(quiet, { ...prewarm, activityWindowMs: 30, tickMs: 10 } as never);
+      const conns: FakeConn[] = [];
+      // Above the deposit bound: never armed, and no connection is kept.
+      await request(pool, "k", "1.1", conns, { deposit: 9000, maxDeposit: 1000 });
+      expect((pool as any).keys.size).toBe(1);
+      await tick(80);
+      expect((pool as any).keys.size).toBe(0);
       pool.close();
     });
 

@@ -825,6 +825,7 @@ async function runOnPool(
         // Spares cost deposits: only for a caller that asked for pre-warming
         // itself, whatever another caller of the shared pool set.
         prewarmable: !oneOff && options.prewarm !== undefined && options.prewarm.enabled !== false,
+        maxDepositMsat: options.prewarm?.maxDepositMsat,
       },
       open,
     );
