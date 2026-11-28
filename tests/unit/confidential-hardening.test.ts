@@ -335,7 +335,7 @@ function fakeChild(drains: boolean) {
   return { child, killed: () => killed };
 }
 
-function fakeSocketClass() {
+function fakeSocketClass(opens = true) {
   class FakeWs {
     static last: FakeWs;
     static OPEN = 1;
@@ -348,7 +348,7 @@ function fakeSocketClass() {
     onclose?: () => void;
     constructor(readonly url: string) {
       FakeWs.last = this;
-      setTimeout(() => this.onopen?.(), 0);
+      if (opens) setTimeout(() => this.onopen?.(), 0);
     }
     send() {}
     close() {
@@ -456,6 +456,22 @@ describe("unflushed bytes to the helper processes", () => {
       child.emit("close", 1);
       await expect(run).rejects.toThrow(/cu-prover exited 1/);
       expect(killed()).toBe(1);
+    } finally {
+      (globalThis as { WebSocket: unknown }).WebSocket = real;
+    }
+  });
+
+  it("per-proof prover: cu-prover exiting before the proof socket opens fails the proof at once", async () => {
+    const { child } = fakeChild(true);
+    const Ws = fakeSocketClass(false);
+    const real = (globalThis as { WebSocket: unknown }).WebSocket;
+    (globalThis as { WebSocket: unknown }).WebSocket = Ws;
+    try {
+      const prover = new CuProverBackend({ binaryPath: "/fake/cu-prover", spawnImpl: (() => child) as never });
+      const run = prover.run("ws://node/zk?proof=pi_nk", { proof: "pi_nk", role: "verifier", params: {} }, 400);
+      run.catch(() => {});
+      child.emit("close", 1);
+      await expect(run).rejects.toThrow(/cu-prover exited 1/);
     } finally {
       (globalThis as { WebSocket: unknown }).WebSocket = real;
     }

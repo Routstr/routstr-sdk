@@ -167,6 +167,16 @@ export class CuProverBackend {
       earlyChildError = err;
     };
     child.on("error", (err: Error) => failChild(err));
+    // 'close' (not 'exit') so all stdout is delivered before resolving;
+    // resolving on 'exit' can drop the prover's final flush and stall the
+    // peer's verifier (PROGRESS-CONFIDENTIAL Deviation 5). Listened for from
+    // the start: a cu-prover that exits before the proof socket opens fails
+    // the proof at once, not at the timeout.
+    let closedWith: number | null | undefined;
+    let onChildClose = (code: number | null): void => {
+      closedWith = code;
+    };
+    child.on("close", (code: number | null) => onChildClose(code));
     const jobBytes = Buffer.from(
       JSON.stringify({ proof: job.proof, params: job.params, witness: job.witness ?? null }),
     );
@@ -197,6 +207,12 @@ export class CuProverBackend {
         );
         failChild = (err) => reject(new ProverError(String(err)));
         if (earlyChildError) failChild(earlyChildError);
+        onChildClose = (code) => {
+          if (code === 0 && wsOpen) resolve();
+          else if (code === 0) reject(new ProverError(`cu-prover exited before the ${job.proof} proof socket opened`));
+          else reject(new ProverError(`cu-prover exited ${code} for ${job.proof}`));
+        };
+        if (closedWith !== undefined) onChildClose(closedWith);
         // The node may refuse the proof connection before any proof runs
         // (the socket closes or errors without opening): fail at once
         // instead of waiting for the timeout.
@@ -227,13 +243,6 @@ export class CuProverBackend {
               /* ignore */
             }
           };
-          child.on("close", (code) => {
-            // 'close' (not 'exit') so all stdout is delivered before resolving;
-            // resolving on 'exit' can drop the prover's final flush and stall
-            // the peer's verifier (PROGRESS-CONFIDENTIAL Deviation 5).
-            if (code === 0) resolve();
-            else reject(new ProverError(`cu-prover exited ${code} for ${job.proof}`));
-          });
         };
       });
     } finally {
