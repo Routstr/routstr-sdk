@@ -31,7 +31,7 @@ const logger: SdkLogger = {
 const TRANSPORT = Symbol.for("@routstr/sdk/confidentialTransport");
 const QUALIFIER = Symbol.for("@routstr/sdk/confidentialQualifier");
 
-function setup(transport: (p: { baseUrl: string; returnChange?: boolean }) => Promise<Response>, receives = true) {
+function setup(transport: (p: { baseUrl: string; returnChange?: boolean }) => Promise<Response>, receives = true, receiveMs = 0) {
   const models: Record<string, Model[]> = {
     [A]: [
       {
@@ -78,6 +78,7 @@ function setup(transport: (p: { baseUrl: string; returnChange?: boolean }) => Pr
   });
   const received: string[] = [];
   vi.spyOn(client.getCashuSpender(), "receiveToken").mockImplementation(async (token: string) => {
+    if (receiveMs) await new Promise((r) => setTimeout(r, receiveMs));
     received.push(token);
     return receives
       ? { success: true, amount: 100, unit: "sat" as const }
@@ -186,6 +187,15 @@ describe("the change of an upstream error returned through a session", () => {
     const res = await route(client, true);
     expect(res.status).toBe(400);
     await vi.waitFor(() => expect(received).toEqual([CHANGE]));
+  });
+
+  it("is in the wallet when finalize() resolves (a script may exit right after it)", async () => {
+    const { client, stored, received } = setup(async () => upstreamError(Promise.resolve({ change: CHANGE }), true), true, 60);
+    const res = await route(client);
+    expect(res.status).toBe(400);
+    await (res as any).finalize();
+    expect(received).toEqual([CHANGE]);
+    expect(stored.has(DEPOSIT)).toBe(false);
   });
 
   it("leaves the deposit stored when nothing could be withdrawn", async () => {

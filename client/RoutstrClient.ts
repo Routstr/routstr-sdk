@@ -1237,7 +1237,8 @@ export class RoutstrClient {
             this._log("ERROR", "[RoutstrClient] accounting a confidential upstream error failed:", error);
             return 0;
           });
-          (prepared.response as any).finalize = () => accounting;
+          const change = (prepared.response as any).confidentialChangeReceived as Promise<unknown> | undefined;
+          (prepared.response as any).finalize = () => (change ? change.then(() => accounting) : accounting);
         }
         return prepared.response;
       }
@@ -2298,17 +2299,18 @@ export class RoutstrClient {
             status: response.status,
           });
           (response as any).passthrough = true;
-          // A passthrough is never finalized, so a one-off bearer's change
-          // is taken here: the transport withdrew what the node left of the
-          // deposit, and the bearer's stored copy is spent. A stream's
-          // settlement resolves after its body; a failed check still
-          // carries the change.
+          // A one-off bearer's change is taken here: the transport withdrew
+          // what the node left of the deposit, and the bearer's stored copy
+          // is spent. A stream's settlement resolves after its body; a failed
+          // check still carries the change. The receive is kept on the
+          // response: its finalize() resolves only once the change is in the
+          // wallet (a caller may exit right after it).
           if (this.mode === "xcashu") {
             const headerChange = response.headers.get("x-cashu") ?? undefined;
             const settled = (response as any).confidentialSettled as
               | Promise<{ change?: unknown } | undefined>
               | undefined;
-            void Promise.resolve(settled)
+            (response as any).confidentialChangeReceived = Promise.resolve(settled)
               .then(
                 (s) => s?.change,
                 (e: { cashuChange?: unknown } | undefined) => e?.cashuChange
