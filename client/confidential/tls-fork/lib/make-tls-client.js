@@ -411,6 +411,12 @@ export function makeTLSClient({ host, verifyServerCertificate = true, rootCAs, l
                         if (connTlsVersion !== 'TLS1_3' || !handshakeDone) {
                             throw new Error('Unexpected KeyUpdate');
                         }
+                        // FORK PATCH (TLS-23): a KeyUpdate ends its record
+                        // (RFC 8446 §5.1): bytes after it came under the old
+                        // key and would be read as if under the new one.
+                        if (handshakePacketStream.length) {
+                            throw new Error('handshake bytes after a KeyUpdate in its record');
+                        }
                         if (content.length !== 1
                             || (content[0] !== KEY_UPDATE_TYPE_MAP.UPDATE_NOT_REQUESTED
                                 && content[0] !== KEY_UPDATE_TYPE_MAP.UPDATE_REQUESTED)) {
@@ -603,6 +609,10 @@ export function makeTLSClient({ host, verifyServerCertificate = true, rootCAs, l
         logger[level === 'WARNING' ? 'warn' : 'error']({ level, description }, msg);
         if (level === 'FATAL'
             || description === 'CLOSE_NOTIFY') {
+            // FORK PATCH (TLS-23): ended at once, so that records queued
+            // behind the alert (read in the same call) are dropped; end()
+            // first waits for the queue, which ran them.
+            ended = true;
             end(level === 'FATAL'
                 ? new Error(`Fatal alert: ${description}`)
                 : undefined);

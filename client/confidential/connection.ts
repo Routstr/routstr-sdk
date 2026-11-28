@@ -109,7 +109,7 @@ import {
   type Disclosure,
 } from "./receipt";
 import {
-  countKeyUpdates,
+  KeyUpdateCounter,
   cryptoRandom,
   KEPT_SERVER_RECORDS,
   MAX_PENDING_TLS_BYTES,
@@ -794,6 +794,8 @@ export class ConfidentialConnection {
   private hsCipher = 0;
   private postHandshake = false;
   private serverPost: ServerPostRecord[] = [];
+  /** KeyUpdates in the server's post-handshake handshake records, across record boundaries. */
+  private keyUpdates = new KeyUpdateCounter();
   private curAbs = -1;
   /** Inner plaintext of post-handshake server records that may hold an error head, by index. */
   private plain = new Map<number, Uint8Array>();
@@ -1787,7 +1789,7 @@ export class ConfidentialConnection {
         }
         this.serverPost.push({
           data: ctx.contentType === "APPLICATION_DATA",
-          keyUpdates: ctx.contentType === "HANDSHAKE" ? countKeyUpdates(rec.content) : 0,
+          keyUpdates: ctx.contentType === "HANDSHAKE" ? this.keyUpdates.push(rec.content) : 0,
         });
       },
       onRecvCertificates: ({ certificates }: { certificates: { internal: { rawData: ArrayBuffer } }[] }) => {

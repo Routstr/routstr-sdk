@@ -59,11 +59,12 @@ async function issue(opts: {
   /** The subject's key (default P-256) and the issuer's signing algorithm. */
   keyAlg?: object;
   signAlg?: object;
+  /** The subject's key pair, when it is given rather than generated. */
+  keys?: CryptoKeyPair;
 }): Promise<Issued> {
-  const keys = (await crypto.subtle.generateKey((opts.keyAlg ?? ALG) as never, true, [
-    "sign",
-    "verify",
-  ])) as CryptoKeyPair;
+  const keys =
+    opts.keys ??
+    ((await crypto.subtle.generateKey((opts.keyAlg ?? ALG) as never, true, ["sign", "verify"])) as CryptoKeyPair);
   const extensions: x509.Extension[] = [];
   if (opts.ca !== undefined) {
     extensions.push(new x509.BasicConstraintsExtension(opts.ca, opts.pathLength, true));
@@ -1064,7 +1065,8 @@ describe("tls-fork ServerHello boundary and TLS 1.3 strictness (TLS-18, TLS-19)"
       expect(client.hasEnded()).toBe(false);
       expect(handshakes()).toBe(1);
     }
-  });
+    // A short r or s is one signature in about 128: a few hundred tries.
+  }, 60_000);
 
   it("accepts an RSA-PSS signature at the length of the modulus only", async () => {
     // One RSA signature in 256 begins with a zero byte, and WebCrypto on
@@ -1129,6 +1131,8 @@ describe("tls-fork ServerHello boundary and TLS 1.3 strictness (TLS-18, TLS-19)"
       const ls = sig[5 + lr];
       return lr < 48 || ls < 48;
     };
+    // One subject key for every try: only the issuer's signature varies.
+    const keys = (await crypto.subtle.generateKey(ALG as never, true, ["sign", "verify"])) as CryptoKeyPair;
     let end: Issued;
     do {
       end = await issue({
@@ -1139,10 +1143,11 @@ describe("tls-fork ServerHello boundary and TLS 1.3 strictness (TLS-18, TLS-19)"
         eku: [SERVER_AUTH],
         san: [HOST],
         signAlg: P384,
+        keys,
       });
     } while (!isShort(end));
     await expect(verify([end], ca)).resolves.not.toThrow();
-  });
+  }, 60_000);
 });
 
 // ---------------------------------------------------------------------------
@@ -1290,6 +1295,34 @@ describe("tls-fork application data and plaintext records (TLS-15, TLS-16)", () 
     );
   });
 
+  it("TLS-23: a KeyUpdate whose header is split across two records rotates the read key", async () => {
+    const { client, post } = await completed();
+    const sAp0 = (client.getKeys() as { serverSecret: Uint8Array }).serverSecret;
+    const ku = hsMsg(24, [0]);
+    await client.handleReceivedBytes(await post.seal(ku.slice(0, 2)));
+    await client.handleReceivedBytes(await post.seal(ku.slice(2)));
+    expect(client.hasEnded()).toBe(false);
+    expect(Array.from((client.getKeys() as { serverSecret: Uint8Array }).serverSecret)).not.toEqual(Array.from(sAp0));
+  });
+
+  it("TLS-23: refuses handshake bytes after a KeyUpdate in its record", async () => {
+    const { client, post } = await completed();
+    await expect(
+      client.handleReceivedBytes(await post.seal(concatenateUint8Arrays([hsMsg(24, [0]), hsMsg(24, [0])]))),
+    ).rejects.toThrow(/after a KeyUpdate/);
+    expect(client.hasEnded()).toBe(true);
+  });
+
+  it("TLS-23: drops records read in the same call behind a close_notify or a fatal alert", async () => {
+    for (const alert of [[0x01, 0x00], [0x02, 0x28]]) {
+      const { client, post, appData } = await completed();
+      const both = concatenateUint8Arrays([await post.seal(new Uint8Array(alert), 0, 0x15), await post.seal(FORGED, 0, 0x17)]);
+      await client.handleReceivedBytes(both).catch(() => {});
+      expect(appData).toEqual([]);
+      expect(client.hasEnded()).toBe(true);
+    }
+  });
+
   it("a framing-1.1 connection hands nothing to the caller from a record under s_hs", async () => {
     // The connection's own TLS client (as connection.ts builds it), with the
     // 2PC hooks answering as the two-party key schedule would.
@@ -1394,5 +1427,27 @@ describe("tls-fork record layer and certificate hashes (TLS-22)", () => {
     const sha1 = await chain("SHA-1");
     expect((sha1.leaf.cert.signatureAlgorithm as { hash?: { name?: string } }).hash?.name).toBe("SHA-1");
     await expect(verify([sha1.leaf], sha1.rsaRoot)).rejects.toThrow(/Unsupported hash algorithm: SHA-1/);
+  });
+});
+
+describe("KeyUpdates counted per server record (the epoch a disclosure names)", () => {
+  it("counts a KeyUpdate in the record that ends it, across record boundaries", async () => {
+    const { KeyUpdateCounter } = await import("../../client/confidential/wire");
+    const ku = hsMsg(24, [0]);
+    const ticket = hsMsg(4, new Uint8Array(40).fill(7));
+    // In one record, after a ticket, two in one record.
+    expect(new KeyUpdateCounter().push(ku)).toBe(1);
+    expect(new KeyUpdateCounter().push(concatenateUint8Arrays([ticket, ku]))).toBe(1);
+    // Split at every offset of a ticket followed by a KeyUpdate.
+    const all = concatenateUint8Arrays([ticket, ku]);
+    for (let a = 1; a < all.length; a++) {
+      const c = new KeyUpdateCounter();
+      const counts = [c.push(all.slice(0, a)), c.push(all.slice(a))];
+      expect(counts, `split at ${a}`).toEqual([0, 1]);
+    }
+    // A ticket whose body continues in the next record: a 24 inside it is no KeyUpdate.
+    const c = new KeyUpdateCounter();
+    const tricky = hsMsg(4, Uint8Array.from([24, 0, 0, 1, 0, 24, 0, 0, 1, 0]));
+    expect([c.push(tricky.slice(0, 6)), c.push(tricky.slice(6)), c.push(ku)]).toEqual([0, 0, 1]);
   });
 });

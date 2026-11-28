@@ -104,7 +104,7 @@ terminal path. Best effort only: JavaScript cannot erase copies the runtime
 or the caller made (WebCrypto's key material, garbage-collected buffers, the
 hex strings passed to `cu-2pc`/`cu-prover`).
 
-## Security patches (TLS-01 … TLS-22)
+## Security patches (TLS-01 … TLS-23)
 
 Marked in-source with `// FORK PATCH (TLS-xx)`. The `.js` files are
 identical in the SDK fork (`routstr-sdk/client/confidential/tls-fork`) and the
@@ -153,9 +153,10 @@ reference client (`crypto/client/vendor/tls`); only `.d.ts` import extensions di
   are skipped.
 - **TLS-08, KeyUpdate** (`make-tls-client.js`). A received KeyUpdate is
   accepted only after the TLS 1.3 handshake, with a 1-byte body of 0 or 1.
-  `update_requested` (1) is a protocol error that ends the client. There is no
-  automatic response, because the session's key epochs are fixed
-  by the protocol. With 0, the server keys rotate as before.
+  The server keys rotate for either value. There is no automatic response,
+  because the protocol fixes the client's key epochs: after `update_requested`
+  (1) the client owes a KeyUpdate of its own, so its next write throws (a
+  request still being written cannot complete); reading continues.
 - **TLS-09, AIA** (`verifyCertificateChain`). Issuer certificates are fetched
   from AIA only when the caller passes `fetchCertificateBytes`. By default,
   as in this SDK, the chain must be complete from the server-sent
@@ -305,6 +306,16 @@ reference client (`crypto/client/vendor/tls`); only `.d.ts` import extensions di
   too); trust anchors are not checked by their own signature, so a root
   self-signed with SHA-1 still anchors a path. None of the three is in the
   transcript, and an honest provider sends none of them.
+- **TLS-23, handshake fragments and alerts** (`utils/packets.js`
+  `readWithLength`; `make-tls-client.js` `processRecord`, `handleAlert`). A
+  handshake message header split across records (a record ending 1 to 3
+  bytes into it) threw a RangeError and ended the client; it now waits for
+  the rest, as a split body did. A KeyUpdate must end its record (RFC 8446
+  §5.1): bytes after it came under the old key. A fatal alert or close_notify
+  marks the client ended at once, so records read in the same call behind it
+  are dropped (`end()` waits for the record queue, which ran them). The
+  clients count a KeyUpdate in the record that ends it, across records
+  (`KeyUpdateCounter`), for the epoch a disclosure names.
 
 Not done: revocation. Neither this client nor the sidecar (rustls/webpki
 with no CRLs) checks CRLs or OCSP; a revoked but unexpired provider

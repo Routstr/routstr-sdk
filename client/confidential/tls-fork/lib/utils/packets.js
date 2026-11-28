@@ -27,6 +27,12 @@ export function packWith3ByteLength(data) {
     ]);
 }
 export function readWithLength(data, lengthBytes = 2) {
+    // FORK PATCH (TLS-23): a length field not yet complete (a handshake
+    // message header split across records) is "more bytes needed", as a
+    // short body is; reading it threw a RangeError and ended the client.
+    if (data.length < lengthBytes) {
+        return undefined;
+    }
     const dataView = uint8ArrayToDataView(data);
     // FORK PATCH (TLS-17): a 3-byte length is read in full. The top byte
     // was skipped, so a handshake message header with any top byte parsed
