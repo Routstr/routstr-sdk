@@ -774,6 +774,23 @@ describe("v3 transport: pre-warm (§9.2)", () => {
   });
 });
 
+describe("the offer cache", () => {
+  it("verifies a cached offer without sig_payload again (the envelope is the signed text)", async () => {
+    vi.spyOn(twopc, "requireHelperBinaries").mockImplementation(() => {});
+    const offer = signedV3Offer(ONLY_11);
+    delete offer.sig_payload;
+    let fetches = 0;
+    globalThis.fetch = (async () => {
+      fetches++;
+      return new Response(JSON.stringify(offer), { status: 200 });
+    }) as typeof fetch;
+    const url = freshNode();
+    await qualifyConfidentialNode(url, "cheap", base as never);
+    await qualifyConfidentialNode(url, "cheap", base as never);
+    expect(fetches).toBe(1);
+  });
+});
+
 describe("a node whose offer cannot be fetched (finding 21)", () => {
   it("is not asked again while it cools down: later requests fail over without waiting for it", async () => {
     vi.spyOn(twopc, "requireHelperBinaries").mockImplementation(() => {});

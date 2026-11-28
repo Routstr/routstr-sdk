@@ -154,6 +154,9 @@ describe("http 2: the offer's h2 block", () => {
     expect(() => checkH2Offer({ ...offer, h2: { ...offer.h2, max_requests: 100000 } }, bases)).toThrow();
     // The probe must sit under an API base the caller trusts for the host.
     expect(() => checkH2Offer(offer, ["/v1"])).toThrow();
+    // "Bearer " and the key fit the head's one-byte HPACK string length.
+    expect(() => checkH2Offer({ ...offer, key_length: 119 }, bases)).not.toThrow();
+    expect(() => checkH2Offer({ ...offer, key_length: 120 }, bases)).toThrow(/key_length/);
   });
 
   it("fills the block's defaults and holds the connection lifetime to its range", () => {

@@ -314,7 +314,8 @@ function coolingError(key: string, cool: { until: number; at: number; error: Err
 }
 
 /** Signed offers by node; every use re-verifies it under the caller's policy. */
-const offerCache = new Map<string, { offer: VerifiedOffer; at: number }>();
+/** Offers as the nodes sent them (a verified offer is not an offer: it is verified again from these). */
+const offerCache = new Map<string, { raw: unknown; at: number }>();
 
 /** The announced keys for `baseUrl`, when its scheme authenticates the server. */
 async function discoveredPins(
@@ -351,7 +352,7 @@ async function verifiedOffer(
   if (!fresh && hit && Date.now() - hit.at < 30_000) {
     // Signature, pin, version and trusted host are checked again for *this*
     // call: a cached offer accepted under a looser policy must not leak.
-    offer = verifyConfidentialOffer(hit.offer, policy);
+    offer = verifyConfidentialOffer(hit.raw, policy);
   } else {
     // A node whose offer could not be fetched lately is not asked again
     // until its cooldown ends: each request would otherwise wait for it
@@ -363,8 +364,10 @@ async function verifiedOffer(
       throw coolingError(key, cool);
     }
     try {
-      offer = await fetchConfidentialOffer(key, policy);
+      let raw: unknown;
+      offer = await fetchConfidentialOffer(key, { ...policy, onVerified: (r) => (raw = r) });
       offerUnreachable.delete(key);
+      offerCache.set(key, { raw, at: Date.now() });
     } catch (error) {
       if (error instanceof OfferUnavailableError) {
         const failures = (cool?.failures ?? 0) + 1;
@@ -380,7 +383,6 @@ async function verifiedOffer(
       }
       throw error;
     }
-    offerCache.set(key, { offer, at: Date.now() });
   }
   // Pinned keys authenticate the offer, not the connection: the session
   // carries the node credential, which plain http would expose on the wire.

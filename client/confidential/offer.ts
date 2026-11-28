@@ -339,6 +339,9 @@ function isObject(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
+/** The credential alphabet the π_NK circuit is fixed to (zkbench `SUPPORTED_KEY_ALPHABET`). */
+export const KEY_ALPHABET = "[A-Za-z0-9_-]";
+
 /** Structural validation. Throws `OfferMalformedError`. */
 export function validateOfferShape(offer: unknown): asserts offer is ConfidentialOffer {
   if (!isObject(offer)) throw new OfferMalformedError("offer is not an object");
@@ -382,6 +385,17 @@ export function validateOfferShape(offer: unknown): asserts offer is Confidentia
   }
   if (typeof offer.head_template !== "string" || !offer.head_template) {
     throw new OfferMalformedError("offer.head_template is not a non-empty string");
+  }
+  // The credential's shape, checked before anything is spent on the node
+  // (π_NK checks it again against the record).
+  if (typeof offer.key_length !== "number" || !Number.isSafeInteger(offer.key_length) || offer.key_length <= 0) {
+    throw new OfferMalformedError("offer.key_length is not a positive integer");
+  }
+  if (!offer.head_template.includes(`{KEY:${offer.key_length}}`)) {
+    throw new OfferMalformedError(`offer.head_template does not carry {KEY:${offer.key_length}}`);
+  }
+  if (offer.key_alphabet !== undefined && offer.key_alphabet !== KEY_ALPHABET) {
+    throw new OfferMalformedError(`offer.key_alphabet ${JSON.stringify(offer.key_alphabet)} is not ${KEY_ALPHABET} (the only one π_NK proves)`);
   }
   // The node chooses every pinned value of the chat suffix: only a block
   // within the policy is accepted, and suffix_keys must list its keys. (An
@@ -869,6 +883,8 @@ export async function fetchConfidentialOffer(
     fetchImpl?: typeof fetch;
     /** How long the node may take to send its offer (default 10 s). */
     timeoutMs?: number;
+    /** Given the offer as the node sent it, once it verified (to verify it again later). */
+    onVerified?: (raw: unknown) => void;
   } = {},
 ): Promise<VerifiedOffer> {
   const base = baseUrl.replace(/\/$/, "");
@@ -903,5 +919,7 @@ export async function fetchConfidentialOffer(
   if (!resp.ok) {
     throw new OfferUnavailableError(`${url} returned HTTP ${resp.status}`);
   }
-  return verifyConfidentialOffer(json, options);
+  const verified = verifyConfidentialOffer(json, options);
+  options.onVerified?.(json);
+  return verified;
 }

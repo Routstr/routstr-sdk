@@ -423,6 +423,9 @@ export function checkH2Offer(offer: any, apiBases: string[]): H2OfferBlock {
   if (!(Number.isSafeInteger(life) && life >= 60 && life <= 86400)) fail('offer_malformed: h2 max_lifetime_s')
   const host = offer.upstream_host
   if (typeof host !== 'string' || host.length >= 127 || !/^[A-Za-z0-9.-]+$/.test(host)) fail('offer_malformed: upstream_host')
+  // "Bearer " and the key as one HPACK string with a one-byte length (the head).
+  const keyLen = offer.key_length
+  if (keyLen !== undefined && !(Number.isSafeInteger(keyLen) && keyLen > 0 && keyLen + 7 < 127)) fail('offer_malformed: key_length does not fit the connection head')
   // The request kinds: chat, or chat and images (absent: chat only).
   const kinds = b.kinds === undefined ? ['chat'] : b.kinds
   if (

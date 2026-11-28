@@ -1181,11 +1181,21 @@ describe("confidential session fee and surcharge in the offer", () => {
     notary_pubkey: "ab".repeat(32),
     max_tokens_cap: 4096,
     key_length: 42,
-    head_template: "POST /",
+    head_template: "POST / HTTP/1.1\r\nAuthorization: Bearer {KEY:42}\r\n\r\n",
     suffix_keys: ["model", "max_tokens", "max_completion_tokens", "n", "stream", "stream_options", "venice_parameters"],
     chat: VENICE_CHAT,
     price_list: {},
   };
+
+  it("refuses a credential shape π_NK cannot prove, before anything is spent", () => {
+    expect(() => validateOfferShape(shape)).not.toThrow();
+    for (const key_length of [0, -1, 1.5, "42", undefined]) {
+      expect(() => validateOfferShape({ ...shape, key_length }), String(key_length)).toThrow(/key_length/);
+    }
+    expect(() => validateOfferShape({ ...shape, key_length: 41 })).toThrow(/\{KEY:41\}/);
+    expect(() => validateOfferShape({ ...shape, key_alphabet: "[A-Za-z0-9]" })).toThrow(/key_alphabet/);
+    expect(() => validateOfferShape({ ...shape, key_alphabet: "[A-Za-z0-9_-]" })).not.toThrow();
+  });
 
   it("refuses suffix_keys other than the ones the chat block pins", () => {
     for (const keys of [[], ["model", "max_tokens", "stream"], [...shape.suffix_keys].reverse()]) {
