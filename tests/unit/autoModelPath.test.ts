@@ -294,6 +294,27 @@ describe("resolveRequestContext model-path selection", () => {
     }
   });
 
+  it("does not pin a confidential request to a forced node's model path (the session names the model itself)", async () => {
+    const fetchMock = stubPathsFetch({
+      [NODE_A]: pathsPayload([{ path: DEEPSEEK_SELECTOR, completion: 0.0013 }]),
+    });
+    const deps = makeDeps({
+      [`${NODE_A}/`]: [{ ...makeModel(), confidential_upstream: { v: 3, offer_url: "/v1/confidential/offer" } } as Model],
+    });
+
+    const ctx = await resolveRequestContext({
+      modelId: DEEPSEEK_AUTO_MODEL_ID,
+      autoModelPath: true,
+      forcedProvider: NODE_A,
+      requireConfidential: true,
+      ...deps,
+    });
+
+    expect(ctx.baseUrl).toBe(`${NODE_A}/`);
+    expect(ctx.modelPath).toBeUndefined();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it("does not pin when the caller forced a non-whitelisted node", async () => {
     const fetchMock = stubPathsFetch({});
     const deps = makeDeps({

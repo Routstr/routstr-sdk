@@ -275,8 +275,11 @@ export async function resolveRequestContext(
     // selector is resolved from that node's own advertised paths, so the node
     // is guaranteed to accept it. An absent/empty node allowlist admits every
     // node; a listed node is matched by canonical URL identity (sameNodeUrl),
-    // which folds host case but keeps path/query case significant.
+    // which folds host case but keeps path/query case significant. Not for a
+    // confidential request: the session names the model itself, and the
+    // offer is qualified for the model the caller asked for.
     if (
+      !requireConfidential &&
       autoModelPath === true &&
       !hasModelPathHeader(inputHeaders) &&
       typeof modelId === "string" &&
