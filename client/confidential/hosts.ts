@@ -28,7 +28,16 @@
  *   - a bare `*` or `**` (match-everything would defeat the check);
  *   - patterns with empty labels (`..`, `a..b`), a leading/trailing `.` left
  *     after normalization, or any `/`, `:`, `@`, `*` inside a label other than
- *     a whole-label `*`/`**` (so `api.*.com`, `*foo.com`, `foo.*` are invalid).
+ *     a whole-label `*`/`**` (so `*foo.com` and `foo*.com` are invalid);
+ *   - a pattern of wildcards only (`*.*`, `**.*`), which matches every host
+ *     of that many labels.
+ *
+ * A whole-label wildcard elsewhere is allowed, inside (`api.*.example.com`)
+ * or last (`foo.*`, which matches `foo` under any top-level domain).
+ *
+ * A candidate hostname is matched only when it is a hostname: labels of
+ * letters, digits, `-` and `_`, none empty, at most 63 bytes each and 253 in
+ * all (so `.example.com`, `*.example.com`, `a@b.example.com` match nothing).
  *
  * The matcher is intentionally the only implementation: routstrd imports it
  * from the SDK and unit-tests it there (see routstrd tests) so node and daemon
@@ -74,6 +83,15 @@ function isPlainLabel(label: string): boolean {
   return label.length > 0 && label !== "*" && label !== "**";
 }
 
+const HOST_LABEL = /^[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?$/;
+
+/** The labels of a normalized candidate hostname, or null when it is not one. */
+function hostLabels(h: string): string[] | null {
+  if (!h || h.length > 253) return null;
+  const labels = h.split(".");
+  return labels.every((l) => HOST_LABEL.test(l)) ? labels : null;
+}
+
 function validateLabelChars(label: string, pattern: string): void {
   if (/[/:@\s]/.test(label)) {
     throw new InvalidHostPatternError(pattern, `label ${JSON.stringify(label)} contains a reserved character`);
@@ -113,6 +131,9 @@ export function parseTrustedHostPattern(pattern: string): string[] {
   if (labels.length === 1 && (labels[0] === "*" || labels[0] === "**")) {
     throw new InvalidHostPatternError(pattern, "bare wildcard matches every host");
   }
+  if (!labels.some(isPlainLabel)) {
+    throw new InvalidHostPatternError(pattern, "a pattern of wildcards only matches every host of its length");
+  }
   return labels;
 }
 
@@ -147,10 +168,10 @@ function matchLabels(hostLabels: string[], patLabels: string[]): boolean {
 
 /** Match one normalized hostname against one pattern. */
 export function matchHostname(host: string, pattern: string): boolean {
-  const h = normalizeHostname(host);
-  if (!h) return false;
+  const labels = hostLabels(normalizeHostname(host));
+  if (!labels) return false;
   const patLabels = parseTrustedHostEntry(pattern).labels;
-  return matchLabels(h.split("."), patLabels);
+  return matchLabels(labels, patLabels);
 }
 
 /**
@@ -182,9 +203,8 @@ export class TrustedHostMatcher {
   }
 
   matches(host: string): boolean {
-    const h = normalizeHostname(host);
-    if (!h) return false;
-    const labels = h.split(".");
+    const labels = hostLabels(normalizeHostname(host));
+    if (!labels) return false;
     return this.parsed.some((p) => matchLabels(labels, p as string[]));
   }
 
@@ -193,9 +213,8 @@ export class TrustedHostMatcher {
    * allows `DEFAULT_API_BASES`); empty when no entry matches.
    */
   apiBases(host: string): string[] {
-    const h = normalizeHostname(host);
-    if (!h) return [];
-    const labels = h.split(".");
+    const labels = hostLabels(normalizeHostname(host));
+    if (!labels) return [];
     const out = new Set<string>();
     this.parsed.forEach((p, i) => {
       if (!matchLabels(labels, p as string[])) return;

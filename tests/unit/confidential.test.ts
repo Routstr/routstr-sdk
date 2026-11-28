@@ -387,6 +387,20 @@ describe("trusted hostname matcher", () => {
     expect(() => parseTrustedHostPattern("http://x.com")).toThrow();
     expect(() => parseTrustedHostPattern("x.com:443")).toThrow();
     expect(() => parseTrustedHostPattern("a@b.com")).toThrow();
+    expect(() => parseTrustedHostPattern("*.*")).toThrow();
+    expect(() => parseTrustedHostPattern("**.*")).toThrow();
+  });
+
+  it("matches only a hostname, never a pattern or a string with reserved characters", () => {
+    const m = new TrustedHostMatcher(["**.example.com", "api.venice.ai"]);
+    expect(m.matches("a.example.com")).toBe(true);
+    expect(m.matches("a.b.example.com")).toBe(true);
+    for (const bad of [".example.com", "*.example.com", "**.example.com", "evil.com@a.example.com", "a..example.com", "a b.example.com", "a:443.example.com", `${"a".repeat(64)}.example.com`]) {
+      expect(m.matches(bad), bad).toBe(false);
+      expect(m.apiBases(bad), bad).toEqual([]);
+      expect(matchHostname(bad, "**.example.com"), bad).toBe(false);
+    }
+    expect(m.matches("API.Venice.AI.")).toBe(true);
   });
 
   it("accepts a whole-label wildcard in the middle or at the end", () => {
