@@ -1,0 +1,122 @@
+{
+ "about": "The framing \"1.1\" usage disclosure window R (PROTOCOL-V3.md §5.4, §12.8): which suffix of a chunked SSE response a client discloses to the node in plaintext. R holds the usage event's line and data: [DONE] and nothing before that line: it starts at the LF before the event's `data: ` (the LF that ends the chunk-size line when a chunk starts with it). When a chunk boundary splits those six bytes, no window holds the event alone, and the client discloses nothing (r null). `response` is the whole HTTP/1.1 response; `r` the window as text, a suffix of it. The sidecar's validate_r accepts every non-null r (relay/src/main.rs test). Shared by crypto/client, routstr-sdk and routstr-confidential-web (byte-identical copies).",
+ "cases": [
+  {
+   "name": "one chunk, usage event inside it",
+   "response": "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n136\r\ndata: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"SECRET_ONE\"}}]}\n\ndata: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"SECRET_TWO\"}}]}\n\ndata: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n\r\n0\r\n\r\n",
+   "r": "\ndata: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n\r\n0\r\n\r\n"
+  },
+  {
+   "name": "usage event in its own chunk",
+   "response": "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n4e\r\ndata: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"SECRET_ONE\"}}]}\n\n\r\n4e\r\ndata: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"SECRET_TWO\"}}]}\n\n\r\n8c\r\ndata: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\n\r\ne\r\ndata: [DONE]\n\n\r\n0\r\n\r\n",
+   "r": "\ndata: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\n\r\ne\r\ndata: [DONE]\n\n\r\n0\r\n\r\n"
+  },
+  {
+   "name": "usage event and [DONE] in one chunk",
+   "response": "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n9c\r\ndata: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"SECRET_ONE\"}}]}\n\ndata: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"SECRET_TWO\"}}]}\n\n\r\n9a\r\ndata: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n\r\n0\r\n\r\n",
+   "r": "\ndata: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n\r\n0\r\n\r\n"
+  },
+  {
+   "name": "the whole stream is the usage event",
+   "response": "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n9a\r\ndata: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n\r\n0\r\n\r\n",
+   "r": "\ndata: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n\r\n0\r\n\r\n"
+  },
+  {
+   "name": "[DONE] split across chunks",
+   "response": "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\ne3\r\ndata: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"SECRET_ONE\"}}]}\n\ndata: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\ndata: [DO\r\n5\r\nNE]\n\n\r\n0\r\n\r\n",
+   "r": "\ndata: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\ndata: [DO\r\n5\r\nNE]\n\n\r\n0\r\n\r\n"
+  },
+  {
+   "name": "usage event split across three chunks",
+   "response": "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n6c\r\ndata: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"SECRET_ONE\"}}]}\n\ndata: {\"id\":\"c1\",\"object\":\"cha\r\n28\r\nt.completion.chunk\",\"created\":1,\"model\":\r\n54\r\n\"m\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n\r\n0\r\n\r\n",
+   "r": "\ndata: {\"id\":\"c1\",\"object\":\"cha\r\n28\r\nt.completion.chunk\",\"created\":1,\"model\":\r\n54\r\n\"m\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n\r\n0\r\n\r\n"
+  },
+  {
+   "name": "boundary at usage event -2 (\"}]}\"|\"\\n\\nd\")",
+   "response": "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n9a\r\ndata: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"SECRET_ONE\"}}]}\n\ndata: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"SECRET_TWO\"}}]}\r\n9c\r\n\n\ndata: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n\r\n0\r\n\r\n",
+   "r": "\ndata: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n\r\n0\r\n\r\n"
+  },
+  {
+   "name": "boundary at usage event -1 (\"]}\\n\"|\"\\nda\")",
+   "response": "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n9b\r\ndata: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"SECRET_ONE\"}}]}\n\ndata: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"SECRET_TWO\"}}]}\n\r\n9b\r\n\ndata: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n\r\n0\r\n\r\n",
+   "r": "\ndata: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n\r\n0\r\n\r\n"
+  },
+  {
+   "name": "boundary at usage event +0 (\"}\\n\\n\"|\"dat\")",
+   "response": "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n9c\r\ndata: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"SECRET_ONE\"}}]}\n\ndata: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"SECRET_TWO\"}}]}\n\n\r\n9a\r\ndata: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n\r\n0\r\n\r\n",
+   "r": "\ndata: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n\r\n0\r\n\r\n"
+  },
+  {
+   "name": "boundary at usage event +1 (\"\\n\\nd\"|\"ata\")",
+   "note": "the boundary splits `data: `: no window holds the event alone",
+   "response": "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n9d\r\ndata: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"SECRET_ONE\"}}]}\n\ndata: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"SECRET_TWO\"}}]}\n\nd\r\n99\r\nata: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n\r\n0\r\n\r\n",
+   "r": null
+  },
+  {
+   "name": "boundary at usage event +2 (\"\\nda\"|\"ta:\")",
+   "note": "the boundary splits `data: `: no window holds the event alone",
+   "response": "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n9e\r\ndata: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"SECRET_ONE\"}}]}\n\ndata: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"SECRET_TWO\"}}]}\n\nda\r\n98\r\nta: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n\r\n0\r\n\r\n",
+   "r": null
+  },
+  {
+   "name": "boundary at usage event +3 (\"dat\"|\"a: \")",
+   "note": "the boundary splits `data: `: no window holds the event alone",
+   "response": "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n9f\r\ndata: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"SECRET_ONE\"}}]}\n\ndata: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"SECRET_TWO\"}}]}\n\ndat\r\n97\r\na: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n\r\n0\r\n\r\n",
+   "r": null
+  },
+  {
+   "name": "boundary at usage event +4 (\"ata\"|\": {\")",
+   "note": "the boundary splits `data: `: no window holds the event alone",
+   "response": "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\na0\r\ndata: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"SECRET_ONE\"}}]}\n\ndata: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"SECRET_TWO\"}}]}\n\ndata\r\n96\r\n: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n\r\n0\r\n\r\n",
+   "r": null
+  },
+  {
+   "name": "boundary at usage event +5 (\"ta:\"|\" {\\\"\")",
+   "note": "the boundary splits `data: `: no window holds the event alone",
+   "response": "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\na1\r\ndata: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"SECRET_ONE\"}}]}\n\ndata: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"SECRET_TWO\"}}]}\n\ndata:\r\n95\r\n {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n\r\n0\r\n\r\n",
+   "r": null
+  },
+  {
+   "name": "boundary at usage event +6 (\"a: \"|\"{\\\"i\")",
+   "response": "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\na2\r\ndata: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"SECRET_ONE\"}}]}\n\ndata: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"SECRET_TWO\"}}]}\n\ndata: \r\n94\r\n{\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n\r\n0\r\n\r\n",
+   "r": "\ndata: \r\n94\r\n{\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n\r\n0\r\n\r\n"
+  },
+  {
+   "name": "boundary at usage event +7 (\": {\"|\"\\\"id\")",
+   "response": "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\na3\r\ndata: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"SECRET_ONE\"}}]}\n\ndata: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"SECRET_TWO\"}}]}\n\ndata: {\r\n93\r\n\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n\r\n0\r\n\r\n",
+   "r": "\ndata: {\r\n93\r\n\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n\r\n0\r\n\r\n"
+  },
+  {
+   "name": "boundary at usage event +8 (\" {\\\"\"|\"id\\\"\")",
+   "response": "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\na4\r\ndata: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"SECRET_ONE\"}}]}\n\ndata: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"SECRET_TWO\"}}]}\n\ndata: {\"\r\n92\r\nid\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n\r\n0\r\n\r\n",
+   "r": "\ndata: {\"\r\n92\r\nid\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n\r\n0\r\n\r\n"
+  },
+  {
+   "name": "a chunk of `dat` alone starts the usage event",
+   "response": "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n4e\r\ndata: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"SECRET_ONE\"}}]}\n\n\r\n3\r\ndat\r\n97\r\na: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n\r\n0\r\n\r\n",
+   "r": "3\r\ndat\r\n97\r\na: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n\r\n0\r\n\r\n"
+  },
+  {
+   "name": "content and a split usage event in one data line pair (single LF)",
+   "note": "the boundary splits `data: `",
+   "response": "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n4e\r\ndata: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"SECRET_B\"}}]}\ndat\r\n97\r\na: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n\r\n0\r\n\r\n",
+   "r": null
+  },
+  {
+   "name": "content, then the usage event after a single LF: only its line",
+   "response": "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\ne5\r\ndata: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"SECRET_C\"}}]}\ndata: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n\r\n0\r\n\r\n",
+   "r": "\ndata: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n\r\n0\r\n\r\n"
+  },
+  {
+   "name": "usage reported on every chunk (Cloudflare): only the last event",
+   "response": "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n10c\r\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"SECRET_D\"}}],\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":1}}\n\ndata: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n\r\n0\r\n\r\n",
+   "r": "\ndata: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n\r\n0\r\n\r\n"
+  },
+  {
+   "name": "content after the usage event",
+   "note": "the last event is not a usage event",
+   "response": "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\ne8\r\ndata: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\ndata: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"SECRET_ONE\"}}]}\n\ndata: [DONE]\n\n\r\n0\r\n\r\n",
+   "r": null
+  }
+ ]
+}

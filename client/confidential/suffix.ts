@@ -475,18 +475,25 @@ export function usageEventProblem(ev: unknown): string | null {
   return null;
 }
 
-function endsWithUsageEvent(joined: Uint8Array): boolean {
+/**
+ * The usage event of a disclosure window's SSE data, when that data is
+ * exactly `data: ` + the event's line + a blank line + `data: [DONE]` (no
+ * byte of an earlier line: the window is disclosed to the node in
+ * plaintext), else null. Vectors: crypto/conformance/usage-window-vectors.json.
+ */
+function usageWindowEvent(joined: Uint8Array): unknown | null {
   const text = Buffer.from(joined).toString("utf8");
-  const tail = "data: [DONE]\n\n";
-  if (!text.endsWith(tail)) return false;
-  const before = text.slice(0, text.length - tail.length);
-  const idx = before.lastIndexOf("data: ");
-  const evText = (idx >= 0 ? before.slice(idx + 6) : before).trim();
-  if (!evText) return false;
+  const tail = "\n\ndata: [DONE]\n\n";
+  if (!text.startsWith("data: ") || !text.endsWith(tail) || text.length < 6 + tail.length) return null;
+  const line = text.slice(6, text.length - tail.length);
+  if (line.includes("\n") || line.includes("\r")) return null;
+  const evText = line.trim();
+  if (!evText) return null;
   try {
-    return usageEventProblem(parseUsageEvent(evText)) === null;
+    const ev = parseUsageEvent(evText);
+    return usageEventProblem(ev) === null ? ev : null;
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -531,23 +538,19 @@ export function extractUsageDisclosure(responseBytes: Uint8Array): Uint8Array | 
     if (body[i] !== 10 || body[i + 1] !== 100) continue;
     const r = body.subarray(i);
     const joined = dechunkDisclosure(r);
-    if (joined && endsWithUsageEvent(joined) && startsWithOneEvent(joined)) return r;
+    if (joined && usageWindowEvent(joined) !== null) return r;
     if (body.length - i > 1 << 16) break;
   }
+  // A chunk that starts with the usage event's line. When a chunk boundary
+  // splits its `data: `, no window holds the event alone: none is returned
+  // (a window from an earlier chunk would carry the answer to the node).
   for (let i = all.length - 1; i >= 0; i--) {
     const r = body.subarray(all[i]!.start);
     const chunks = parseChunks(r);
     if (!chunks) continue;
-    const joined = concat(...chunks.map((c) => c.data));
-    if (endsWithUsageEvent(joined)) return r;
+    if (usageWindowEvent(concat(...chunks.map((c) => c.data))) !== null) return r;
   }
   return null;
-}
-
-/** The data is the usage event, then `[DONE]`, and nothing before them. */
-function startsWithOneEvent(joined: Uint8Array): boolean {
-  const text = Buffer.from(joined).toString("utf8");
-  return text.startsWith("data: ") && text.indexOf("\n\ndata: ") === text.lastIndexOf("\n\ndata: ");
 }
 
 function findBodyStart(b: Uint8Array): number {
@@ -567,21 +570,11 @@ export interface UpstreamUsageEvent {
 
 export function usageEventFromDisclosure(r: Uint8Array): UpstreamUsageEvent | null {
   // Decode the chunk framing first: an event may be split across HTTP chunks
-  // (the provider or a CDN chunks wherever it likes). Fall back to the raw text
-  // for an unchunked window.
+  // (the provider or a CDN chunks wherever it likes).
   const joined = dechunkDisclosure(r);
-  const text = joined ? Buffer.from(joined).toString("utf8") : Buffer.from(r).toString("utf8");
-  const tail = "data: [DONE]\n\n";
-  const before = text.endsWith(tail) ? text.slice(0, text.length - tail.length) : text;
-  const idx = before.lastIndexOf("data: ");
-  const seg = idx >= 0 ? before.slice(idx + 6) : before;
-  try {
-    const parsed = JSON.parse(seg.split("\r\n")[0]!.trim());
-    if (typeof parsed?.model !== "string" || !parsed?.usage) return null;
-    return parsed as UpstreamUsageEvent;
-  } catch {
-    return null;
-  }
+  const ev = joined ? (usageWindowEvent(joined) as UpstreamUsageEvent | null) : null;
+  if (typeof ev?.model !== "string" || !ev.usage) return null;
+  return ev;
 }
 
 /**
