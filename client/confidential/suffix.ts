@@ -553,11 +553,22 @@ export function extractUsageDisclosure(responseBytes: Uint8Array): Uint8Array | 
   return null;
 }
 
+/** Where the body starts: past the final head, after any 1xx interim heads (101 is final). */
 function findBodyStart(b: Uint8Array): number {
-  for (let i = 0; i + 3 < b.length; i++) {
-    if (b[i] === 13 && b[i + 1] === 10 && b[i + 2] === 13 && b[i + 3] === 10) return i + 4;
+  let off = 0;
+  for (;;) {
+    let end = -1;
+    for (let i = off; i + 3 < b.length; i++) {
+      if (b[i] === 13 && b[i + 1] === 10 && b[i + 2] === 13 && b[i + 3] === 10) {
+        end = i + 4;
+        break;
+      }
+    }
+    if (end < 0) return 0;
+    const status = /^HTTP\/1\.\d (\d{3}) /.exec(String.fromCharCode(...b.subarray(off, off + 13)));
+    if (!status || status[1]![0] !== "1" || status[1] === "101") return end;
+    off = end;
   }
-  return 0;
 }
 
 /** Parse the usage event out of a disclosure window (the node's pricing key). */

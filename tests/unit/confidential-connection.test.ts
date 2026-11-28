@@ -79,10 +79,12 @@ const tlsFake = vi.hoisted(() => {
 vi.mock("../../client/confidential/tls-fork/lib/index.js", () => ({ makeTLSClient: tlsFake.makeTLSClient }));
 // The proof parameters are checked by their own tests (confidential-params,
 // confidential-h2); here every statement the fake node names is accepted.
+/** A test may look at what the π_WIN parameter check is given (its record lookup). */
+const piWinHook = vi.hoisted(() => ({ check: undefined as undefined | ((o: any) => void) }));
 vi.mock("../../client/confidential/h2", async (orig) => ({
   ...(await orig<typeof import("../../client/confidential/h2")>()),
   checkPiNKParamsH2: () => {},
-  checkPiWinParams: () => ({ windows: 1, ctBytes: 0 }),
+  checkPiWinParams: (_p: unknown, o: unknown) => (piWinHook.check?.(o), { windows: 1, ctBytes: 0 }),
   checkPiWinFinalRecord: () => ({ windows: 1, ctBytes: 0 }),
 }));
 vi.mock("../../client/confidential/params", async (orig) => ({
@@ -660,6 +662,25 @@ describe("framing 2: requests on one connection", () => {
     expect(node.log).toContain("disclose_head");
     expect(conn.idle).toBe(false);
     conn.close();
+  });
+
+  it("an error head after an interim 1xx head is disclosed from its record's plaintext", async () => {
+    const looked: number[] = [];
+    piWinHook.check = (o) => {
+      for (const seq of o.covered ?? []) {
+        if (!o.lookup(seq)) throw new Error(`no plaintext kept for record ${seq}`);
+        looked.push(seq);
+      }
+    };
+    try {
+      const conn = await connection("2", { respond2: (_n, s) => [headStatus(s, 103, false), headStatus(s, 429, true)] });
+      const r = await conn.request(chatRequest()).done;
+      expect(r.status).toBe(429);
+      expect(node.log).toContain("disclose_head");
+      expect(looked.length).toBeGreaterThan(0);
+    } finally {
+      piWinHook.check = undefined;
+    }
   });
 
   it("an error head followed by RST_STREAM(NO_ERROR) in the same record is still disclosed (finding 18)", async () => {

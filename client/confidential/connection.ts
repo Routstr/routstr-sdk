@@ -1779,9 +1779,10 @@ export class ConfidentialConnection {
         }
         this.curAbs = this.hsCipher + this.serverPost.length;
         // Only a record that may hold the response head is kept in plaintext
-        // (an error head is disclosed from it).
+        // (an error head is disclosed from it): before the final head too
+        // when an interim 1xx head came first.
         const cur = this.cur;
-        if (this.framing === "2" && ctx.plaintext && cur && (cur.status === undefined || cur.status >= 400)) {
+        if (this.framing === "2" && ctx.plaintext && cur && (cur.status === undefined || cur.status < 200 || cur.status >= 400)) {
           this.plain.set(this.curAbs, ctx.plaintext);
         }
         this.serverPost.push({
