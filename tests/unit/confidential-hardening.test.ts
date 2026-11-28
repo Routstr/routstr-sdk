@@ -419,6 +419,23 @@ describe("unflushed bytes to the helper processes", () => {
     expect(killed()).toBe(1);
   });
 
+  it("a 2PC step or a proof that times out fails the session, killing its process", async () => {
+    const two = fakeChild(true);
+    const s = new TwoPcSession({ binaryPath: "/fake/cu-2pc", spawnImpl: (() => two.child) as never, webSocketImpl: fakeSocketClass() as never });
+    s.start("ws://node/twopc");
+    await tick();
+    await expect(s.keyShare(30)).rejects.toThrow(/timeout waiting for 2PC key_share/);
+    expect(s.failed).toBe(true);
+    expect(two.killed()).toBeGreaterThanOrEqual(1);
+    const zk = fakeChild(true);
+    const c = new ProofChannel({ binaryPath: "/fake/cu-prover", spawnImpl: (() => zk.child) as never, webSocketImpl: fakeSocketClass() as never });
+    c.start("ws://node/zk?proof=zkchan");
+    await tick();
+    await expect(c.run("prove", "pi_win", {}, {}, 30)).rejects.toThrow(/timed out/);
+    expect(c.failed).toBe(true);
+    expect(zk.killed()).toBeGreaterThanOrEqual(1);
+  });
+
   it("per-proof prover: fails the proof past 32 MiB unread", async () => {
     const { child, killed } = fakeChild(false);
     const Ws = fakeSocketClass();

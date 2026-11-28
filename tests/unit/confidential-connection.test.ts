@@ -61,6 +61,11 @@ const tlsFake = vi.hoisted(() => {
             pending = pending.slice(5 + len);
             const type = inner[inner.length - 1];
             const content = inner.slice(0, inner.length - 1);
+            if (type === 0x15) {
+              // An alert (close_notify): the provider closed the connection.
+              o.onTlsEnd?.();
+              continue;
+            }
             o.onRead({ content }, { type: "ciphertext", contentType: type === 0x17 ? "APPLICATION_DATA" : "HANDSHAKE", plaintext: inner });
             if (type === 0x17) o.onApplicationData(content);
           }
@@ -170,6 +175,12 @@ interface Script {
   beforeRequestOk?: (n: number, stream: number) => Uint8Array[];
   /** Framing "2": provider records sent (once) when a `release` does not cover every record yet. */
   partialRelease?: () => Uint8Array[];
+  /** Framing "2": the response is an error head whose HEADERS frame a KeyUpdate record splits. */
+  keyUpdateInHead?: number;
+  /** Framing "2": the provider closes the connection (close_notify) after its response records. */
+  closeAfterResponse?: boolean;
+  /** Framing "2": the node sends the request's records batch twice. */
+  repeatBatch?: boolean;
   /** `request_ok.reserved_msats`, when the node announces one. */
   reservedMsats?: number;
   /** The `ready` the node sends, from the honest one. */
@@ -219,12 +230,19 @@ class FakeNode {
     this.later(() => this.ws.onmessage?.({ data: JSON.stringify(obj) }));
   }
 
-  /** One server record whose inner plaintext is `content` ‖ 0x17. */
-  record(content: Uint8Array): void {
-    const payload = cat(content, [0x17], new Uint8Array(16));
+  /** One server record whose inner plaintext is `content` ‖ `type` (0x17: application data). */
+  record(content: Uint8Array, type = 0x17): void {
+    const payload = cat(content, [type], new Uint8Array(16));
     const rec = cat([0x17, 3, 3, payload.length >> 8, payload.length & 0xff], payload);
     this.serverRecs.push(payload);
     this.sentBytes.update(rec);
+    this.later(() => this.ws.onmessage?.({ data: rec.slice().buffer }));
+  }
+
+  /** A close_notify alert record (inner type 0x15). */
+  alert(): void {
+    const payload = cat([0x01, 0x00], [0x15], new Uint8Array(16));
+    const rec = cat([0x17, 3, 3, payload.length >> 8, payload.length & 0xff], payload);
     this.later(() => this.ws.onmessage?.({ data: rec.slice().buffer }));
   }
 
@@ -291,7 +309,15 @@ class FakeNode {
         this.text({ type: "body_released", n: cur.n });
         cur.sK = this.serverRecs.length;
         const stream = 2 * cur.n + 1;
+        if (this.script.keyUpdateInHead !== undefined) {
+          const h = headStatus(stream, this.script.keyUpdateInHead, true);
+          this.record(h.slice(0, 6));
+          this.record(Uint8Array.from([24, 0, 0, 1, 0]), 0x16);
+          this.record(h.slice(6));
+          return;
+        }
         for (const c of (this.script.respond2 ?? ((_n, s) => chat2xx(s)))(cur.n, stream)) this.record(c);
+        if (this.script.closeAfterResponse) this.alert();
         return;
       }
       case "disclose":
@@ -441,7 +467,9 @@ class FakeNode {
       // As the sidecar: the request's records are proven once they are all in.
       const inner = rec.subarray(5, rec.length - 16);
       if (Buffer.from(inner.subarray(0, inner.length - 1)).toString().endsWith(cur.suffix)) {
-        this.text({ type: "zk_params", proof: "pi_win", purpose: "records", first_seq: this.proven, count: this.seqs - this.proven, params: {} });
+        const batch = { type: "zk_params", proof: "pi_win", purpose: "records", first_seq: this.proven, count: this.seqs - this.proven, params: {} };
+        this.text(batch);
+        if (this.script.repeatBatch) this.text(batch);
         this.proven = this.seqs;
       }
     }
@@ -529,6 +557,8 @@ class FakeWs {
 }
 
 const proofs: string[] = [];
+/** How long each proof the stand-in proof channel runs takes (ms). */
+let proofDelayMs = 0;
 function newConnection(framing: "2" | "1.1", script: Script = {}, timeouts: Record<string, number> = {}): ConfidentialConnection {
   node = new FakeNode(script);
   const offer = v3OfferFields({
@@ -572,6 +602,7 @@ function newConnection(framing: "2" | "1.1", script: Script = {}, timeouts: Reco
         },
         async run(_cmd: string, proof: string) {
           proofs.push(proof);
+          if (proofDelayMs) await new Promise((r) => setTimeout(r, proofDelayMs));
           return { ms: 0 };
         },
         async topup() {
@@ -680,6 +711,44 @@ describe("framing 2: requests on one connection", () => {
       expect(looked.length).toBeGreaterThan(0);
     } finally {
       piWinHook.check = undefined;
+    }
+  });
+
+  it("the provider closing before the response ended fails the request at once, not at the idle limit", async () => {
+    const conn = newConnection("2", { respond2: (_n, s) => [head200(s), frame(FRAME.DATA, 0, s, enc(SSE_TEXT))], closeAfterResponse: true }, { responseIdle: 20_000 });
+    await conn.connect();
+    const t0 = Date.now();
+    await expect(conn.request(chatRequest()).done).rejects.toThrow(/closed the connection before the response/);
+    expect(Date.now() - t0).toBeLessThan(5_000);
+  });
+
+  it("a kept connection holds no server record of a settled request", async () => {
+    const conn = await connection("2");
+    await conn.request(chatRequest()).done;
+    expect(conn.idle).toBe(true);
+    expect((conn as any).serverRecords.size).toBe(0);
+    // The next request is still disclosed and settled.
+    expect((await conn.request(chatRequest()).done).n).toBe(2);
+    conn.close();
+  });
+
+  it("an error head split by a KeyUpdate record is not disclosed (one π_WIN covers one key epoch)", async () => {
+    const conn = await connection("2", { keyUpdateInHead: 429 });
+    await expect(conn.request(chatRequest()).done).rejects.toThrow(/record without response bytes sits inside it/);
+  });
+
+  it("a records batch the node repeats is not proven twice", async () => {
+    piWinHook.check = (o) => {
+      for (const seq of o.covered ?? []) if (!o.lookup(seq)) throw new Error(`record ${seq} is not ours to prove`);
+    };
+    try {
+      proofDelayMs = 30;
+      const conn = await connection("2", { repeatBatch: true });
+      await conn.request(chatRequest()).done.catch(() => {});
+      expect(proofs.filter((p) => p === "pi_win")).toHaveLength(1);
+    } finally {
+      piWinHook.check = undefined;
+      proofDelayMs = 0;
     }
   });
 
@@ -1613,6 +1682,14 @@ describe("SETTINGS acknowledgements", () => {
     expect(sent).toEqual(["ping_ack", "settings_ack"]);
     conn.onFrame(settings);
     expect(sent).toEqual(["ping_ack", "settings_ack", "settings_ack"]);
+  });
+  it("a PING off stream 0 or of another length than 8 bytes is a connection error, never acknowledged", () => {
+    for (const [stream, len] of [[1, 8], [0, 7], [0, 9]] as const) {
+      const conn = newConnection("2") as any;
+      const sent = acks(conn);
+      expect(() => conn.onFrame({ type: PING, flags: 0, stream, payload: new Uint8Array(len), off: 0 }), `${stream}/${len}`).toThrow(/PING/);
+      expect(sent).toEqual([]);
+    }
   });
   it("a body_released for a request we have not released changes nothing", () => {
     const conn = newConnection("2") as any;

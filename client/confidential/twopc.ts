@@ -336,10 +336,9 @@ export class TwoPcSession {
       return Promise.resolve(q);
     }
     return new Promise((res, rej) => {
-      const t = setTimeout(() => {
-        this.waiters.delete(ev);
-        rej(new ProverError(`timeout waiting for 2PC ${ev}`));
-      }, ms);
+      // The 2PC cannot go on after a step timed out: it fails, and its
+      // process and socket go (this wait rejects with it).
+      const t = setTimeout(() => this.fail(new ProverError(`timeout waiting for 2PC ${ev}`)), ms);
       this.waiters.set(ev, {
         res: (m) => {
           clearTimeout(t);

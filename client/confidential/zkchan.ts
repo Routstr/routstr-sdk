@@ -285,10 +285,9 @@ export class ProofChannel {
     this.used = true;
     const id = this.nextId++;
     const p = new Promise<ProofChannelResult>((res, rej) => {
-      const t = setTimeout(() => {
-        this.pending.delete(id);
-        rej(new ProverError(`proof channel: ${proof} timed out (${ms}ms)`));
-      }, ms);
+      // A proof that timed out leaves the channel in an unknown state: it
+      // fails, and its process and socket go (this proof rejects with it).
+      const t = setTimeout(() => this.fail(new ProverError(`proof channel: ${proof} timed out (${ms}ms)`)), ms);
       this.pending.set(id, {
         res: (m) => {
           clearTimeout(t);
