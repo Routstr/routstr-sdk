@@ -385,9 +385,17 @@ export class ConnectionPool<C extends ConnLike = ConfidentialConnection> {
     const deadline = Date.now() + this.opt("acquireTimeoutMs");
     for (;;) {
       if (signal?.aborted) throw signal.reason ?? new DOMException("aborted", "AbortError");
-      // Dead connections first (one may have ended without our noticing yet).
+      // Dead connections first (one may have ended without our noticing yet,
+      // or stopped being reusable, as after a GOAWAY): closed, not only
+      // forgotten, so that nothing of theirs outlives the pool's hold on them.
       for (const e of [...this.entries]) {
-        if ((e.state === "idle" && !e.conn.idle) || (e.state === "armed" && !e.conn.armed)) this.remove(e);
+        if (e.state === "armed" && !e.conn.armed) {
+          this.noteFull(e);
+          this.log(`armed sid=${e.conn.sid.slice(0, 8)} is no longer usable`);
+          this.unusedDepositMsats += e.conn.depositMsat;
+          this.backoff(e.key);
+          this.retireQuietly(e);
+        } else if (e.state === "idle" && !e.conn.idle) this.retireQuietly(e);
       }
       const mineOf = (e: Entry<C>) => e.key === key && e.conn.framing === framing;
       // `reuse: none` is enforced here too, not only when a request ends: an
@@ -446,13 +454,15 @@ export class ConnectionPool<C extends ConnLike = ConfidentialConnection> {
       }
       if (mine < this.opt("maxConnectionsPerKey")) {
         if (this.entries.length >= this.opt("maxConnections")) {
-          // Make room: a spare of another key, else the idle connection that waited longest.
-          const victim =
-            this.entries.find((e) => e.state === "armed" && e.key !== key) ??
-            this.entries
-              .filter((e) => e.state === "idle")
-              .sort((a, b) => a.conn.tLastSettled - b.conn.tLastSettled)[0];
-          if (victim) this.retire(victim, "making room for another key");
+          // Make room: the idle connection that waited longest (one that
+          // settled a request first: closing it costs nothing), else a spare
+          // of another key (closing it charges its deposit).
+          const idle = this.entries
+            .filter((e) => e.state === "idle")
+            .sort((a, b) => Number(b.conn.settled > 0) - Number(a.conn.settled > 0) || a.conn.tLastSettled - b.conn.tLastSettled)[0];
+          const spare = idle ? undefined : this.entries.find((e) => e.state === "armed" && e.key !== key);
+          if (idle) this.retire(idle, "making room for another key");
+          else if (spare) this.retireSpare(spare, "making room for another key");
         }
         if (this.entries.length < this.opt("maxConnections")) {
           // The key's node (from `noteRequest`): a connection opened here can

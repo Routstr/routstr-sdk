@@ -1204,6 +1204,57 @@ describe("http 2: the connection pool", () => {
       pool.close();
     });
 
+    it("at maxConnections another key's settled idle connection makes room before a spare (it costs no deposit)", async () => {
+      const pool = new ConnectionPool<FakeConn>({ ...quiet, maxConnections: 2 }, prewarm);
+      const conns: FakeConn[] = [];
+      await request(pool, "a", "1.1", conns);
+      await tick();
+      await request(pool, "b", "2", conns);
+      await tick();
+      expect(pool.snapshot().map((s) => [s.key, s.state])).toEqual([["a", "armed"], ["b", "idle"]]);
+      const spare = conns[1]!;
+      const idle = conns[2]!;
+      const c = await pool.acquire("c", "2", (f) => (conns.push(new FakeConn(f)), conns[conns.length - 1]!));
+      expect(idle.dead?.message).toBe("making room for another key");
+      expect(spare.dead).toBeUndefined();
+      expect(pool.unusedDepositMsats).toBe(0);
+      c.release(false);
+      pool.close();
+    });
+
+    it("at maxConnections with no idle connection, a spare that makes room is counted as an unused deposit", async () => {
+      const pool = new ConnectionPool<FakeConn>({ ...quiet, maxConnections: 2 }, prewarm);
+      const conns: FakeConn[] = [];
+      await request(pool, "a", "1.1", conns);
+      await tick();
+      const held = await request(pool, "b", "2", conns, { hold: true });
+      await tick();
+      expect(pool.snapshot().map((s) => [s.key, s.state])).toEqual([["a", "armed"], ["b", "busy"]]);
+      const spare = conns[1]!;
+      const c = await pool.acquire("c", "2", (f) => (conns.push(new FakeConn(f)), conns[conns.length - 1]!));
+      expect(spare.dead?.message).toMatch(/armed and unused: making room for another key/);
+      expect(pool.unusedDepositMsats).toBe(spare.depositMsat);
+      c.release(false);
+      held.finish();
+      pool.close();
+    });
+
+    it("an idle connection that stopped being reusable (GOAWAY) is closed when found, not only forgotten", async () => {
+      const pool = new ConnectionPool<FakeConn>(quiet);
+      const conns: FakeConn[] = [];
+      await request(pool, "k", "2", conns);
+      const c1 = conns[0]!;
+      expect(pool.snapshot().map((s) => s.state)).toEqual(["idle"]);
+      // What a GOAWAY does: the connection is no longer usable, nothing ended it yet.
+      c1.requests = c1.maxRequests;
+      expect(c1.idle).toBe(false);
+      const next = await pool.acquire("k", "2", (f) => (conns.push(new FakeConn(f)), conns[conns.length - 1]!));
+      expect(next.conn).not.toBe(c1);
+      expect(c1.dead).toBeDefined();
+      next.release(false);
+      pool.close();
+    });
+
     it("forgets the state of one-off keys and of keys it never pre-warms (finding 25)", async () => {
       const pool = new ConnectionPool<FakeConn>(quiet, prewarm);
       const conns: FakeConn[] = [];
