@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Local model-path policy
+
+- A local kind-38427 whitelist overrides the advertiser per model, including
+  aliases, rather than replacing the entire advertised whitelist. Clearing
+  the local policy restores the advertiser's policy, or leaves no whitelist.
+- Both bundled discovery adapters persist the two signed documents separately
+  so the same policy and its source survive an offline restart.
+
 ### Unresolved refunds quarantine their API key
 
 - A refund that fails without a definitive answer (the 30 s timeout, a lost

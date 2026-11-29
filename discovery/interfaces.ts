@@ -8,6 +8,12 @@ import type { ModelIdMappings } from "../core/modelMappings";
 import type { ModelPathWhitelist } from "../core/modelPathWhitelist";
 export { ProviderInfo };
 
+/** Independently accepted signed documents, not signatures over the merged projection. */
+export interface ModelPathWhitelistEvents {
+  advertised: import("applesauce-core/helpers").NostrEvent | null;
+  local: import("applesauce-core/helpers").NostrEvent | null;
+}
+
 /**
  * Discovery adapter for managing cached provider and model data
  * Abstracts localStorage operations so discovery logic is testable and reusable
@@ -164,9 +170,13 @@ export interface DiscoveryAdapter {
   setModelPathWhitelist(mappings: ModelPathWhitelist | null): void;
   /** Persist the last accepted signed snapshot even without a SQLite event store. */
   getModelIdMappingsEvent(): import("applesauce-core/helpers").NostrEvent | null;
+  /** Compatibility snapshot: local if present, otherwise advertised. */
   getModelPathWhitelistEvent(): import("applesauce-core/helpers").NostrEvent | null;
   setModelIdMappingsEvent(event: import("applesauce-core/helpers").NostrEvent): void;
   setModelPathWhitelistEvent(event: import("applesauce-core/helpers").NostrEvent | null): void;
+  /** Implement both to retain both signed tiers across offline restarts. Null is legacy/unmigrated. */
+  getModelPathWhitelistEvents?(): ModelPathWhitelistEvents | null;
+  setModelPathWhitelistEvents?(events: ModelPathWhitelistEvents): void;
   getModelIdMappingsLastUpdate?(): number | null;
   getModelPathWhitelistLastUpdate?(): number | null;
   setModelIdMappingsLastUpdate?(timestamp: number): void;

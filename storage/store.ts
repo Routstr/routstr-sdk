@@ -1,6 +1,6 @@
 import { CREDENTIAL_KEYS, isCredentialStorageKey } from "./credentialKeys";
 import { createStore, type StoreApi } from "zustand/vanilla";
-import type { DiscoveryAdapter } from "../discovery/interfaces";
+import type { DiscoveryAdapter, ModelPathWhitelistEvents } from "../discovery/interfaces";
 import type { CachedReceiveTokenWrite, StorageAdapter } from "../wallet/interfaces";
 import type { ProviderInfo, Model } from "../core";
 import type { ModelIdMappings } from "../core/modelMappings";
@@ -66,6 +66,7 @@ export interface SdkStorageStore extends SdkStorageState {
   ) => void;
   updateXcashuTokenTryCount: (token: string, tryCount: number) => void;
   setModelIdMappingsEvent: (value: import("applesauce-core/helpers").NostrEvent) => void;
+  setModelPathWhitelistEvents: (value: ModelPathWhitelistEvents) => void;
   setModelPathWhitelistEvent: (value: import("applesauce-core/helpers").NostrEvent | null) => void;
   setModelIdMappings: (value: ModelIdMappings | null) => void;
   setModelPathWhitelist: (value: ModelPathWhitelist | null) => void;
@@ -152,6 +153,7 @@ const createEmptyStore = (
     xcashuTokens: {},
     modelIdMappingsEvent: null,
     modelPathWhitelistEvent: null,
+    modelPathWhitelistEvents: null,
     modelIdMappings: null,
     modelPathWhitelist: null,
     lastModelIdMappingsUpdate: null,
@@ -329,6 +331,10 @@ const createEmptyStore = (
       void driver.setItem(SDK_STORAGE_KEYS.MODEL_ID_MAPPINGS_EVENT, value);
       set({ modelIdMappingsEvent: value });
     },
+    setModelPathWhitelistEvents: (value) => {
+      void driver.setItem(SDK_STORAGE_KEYS.MODEL_PATH_WHITELIST_EVENTS, value);
+      set({ modelPathWhitelistEvents: value });
+    },
     setModelPathWhitelistEvent: (value) => {
       void driver.setItem(SDK_STORAGE_KEYS.MODEL_PATH_WHITELIST_EVENT, value);
       set({ modelPathWhitelistEvent: value });
@@ -496,6 +502,7 @@ const hydrateStoreFromDriver = async (
     rawXcashuTokens,
     rawModelIdMappingsEvent,
     rawModelPathWhitelistEvent,
+    rawModelPathWhitelistEvents,
     rawModelIdMappings,
     rawModelPathWhitelist,
     rawLastModelIdMappingsUpdate,
@@ -565,6 +572,7 @@ const hydrateStoreFromDriver = async (
     >(SDK_STORAGE_KEYS.XCASHU_TOKENS, {}),
     driver.getItem<import("applesauce-core/helpers").NostrEvent | null>(SDK_STORAGE_KEYS.MODEL_ID_MAPPINGS_EVENT, null),
     driver.getItem<import("applesauce-core/helpers").NostrEvent | null>(SDK_STORAGE_KEYS.MODEL_PATH_WHITELIST_EVENT, null),
+    driver.getItem<ModelPathWhitelistEvents | null>(SDK_STORAGE_KEYS.MODEL_PATH_WHITELIST_EVENTS, null),
     driver.getItem<ModelIdMappings | null>(SDK_STORAGE_KEYS.MODEL_ID_MAPPINGS, null),
     driver.getItem<ModelPathWhitelist | null>(SDK_STORAGE_KEYS.MODEL_PATH_WHITELIST, null),
     driver.getItem<number | null>(SDK_STORAGE_KEYS.LAST_MODEL_ID_MAPPINGS_UPDATE, null),
@@ -737,6 +745,7 @@ const hydrateStoreFromDriver = async (
     xcashuTokens,
     modelIdMappingsEvent: rawModelIdMappingsEvent,
     modelPathWhitelistEvent: rawModelPathWhitelistEvent,
+    modelPathWhitelistEvents: rawModelPathWhitelistEvents,
     modelIdMappings: rawModelIdMappings,
     modelPathWhitelist: rawModelPathWhitelist,
     lastModelIdMappingsUpdate: rawLastModelIdMappingsUpdate,
@@ -849,6 +858,8 @@ export const createDiscoveryAdapterFromStore = (
   setBaseUrlsLastUpdate: (timestamp) =>
     store.getState().setBaseUrlsLastUpdate(timestamp),
   getModelIdMappingsEvent: () => store.getState().modelIdMappingsEvent,
+  getModelPathWhitelistEvents: () => store.getState().modelPathWhitelistEvents,
+  setModelPathWhitelistEvents: (events) => store.getState().setModelPathWhitelistEvents(events),
   getModelPathWhitelistEvent: () => store.getState().modelPathWhitelistEvent,
   setModelIdMappingsEvent: (event) => store.getState().setModelIdMappingsEvent(event),
   setModelPathWhitelistEvent: (event) => store.getState().setModelPathWhitelistEvent(event),
