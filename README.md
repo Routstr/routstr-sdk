@@ -277,38 +277,6 @@ spender from the already-configured client so it keeps that client's transport.
 Do not run recovery sweeps concurrently with active payments. Alternate-mint
 top-up retries require successful recovery of the first token.
 
-The repository script `scripts/refund-all.ts` requires exactly one transport
-choice. Add `--xcashu` for the outgoing-token ledger; without it the script
-recovers cached receive tokens and sweeps API keys. An optional positional mint
-URL overrides the default.
-
-- `--client-factory ./local-refund-client.ts` runs an attested sweep. Use a
-  Node.js TypeScript runner (e.g. `tsx`, not Bun) and only load an
-  operator-trusted local module: it can execute arbitrary code. Export a named
-  `createRefundClient`, and use the CLI-supplied constructor and adapters so
-  the client uses the same SDK instance, wallet, and credential store:
-
-  ```ts
-  import type { RefundClientFactory } from "./scripts/refund-all";
-
-  export const createRefundClient: RefundClientFactory = ({
-    NodeRoutstrClient, walletAdapter, storageAdapter, discoveryAdapter,
-  }) => {
-    // Your trusted local setup: build a ModelManager on this adapter and
-    // load independently verified pins, policy, and appraiser as above.
-    const { modelManager, enclava } = myLocalPins(discoveryAdapter);
-    return new NodeRoutstrClient(walletAdapter, storageAdapter, discoveryAdapter,
-      "min", "apikeys", { modelManager, enclava });
-  };
-  ```
-
-  The script requires a pin and successful identity priming for every provider
-  in the chosen sweep. It refuses an uncovered target instead of using ambient
-  fetch. A mixed store must be split or swept by the app with an appropriate
-  configured client; do not opt out to make a pinned sweep succeed.
-- `--allow-unpinned` explicitly opts into an ordinary, unattested sweep. Use
-  it only on a store you intend to sweep without Enclava pins.
-
 ### Nostr model ID mapping snapshots
 
 Model aliases are resolved using signed kind `38426` events with the `d` tag

@@ -16,9 +16,6 @@
   individual automatic deposits to pinned origins (default: no new deposits),
   not cumulative spending. API-key bootstrap and recovery remain after the
   removal of per-request X-Cashu.
-- `scripts/refund-all.ts` requires an operator-trusted local `--client-factory`
-  with pins for the sweep targets, or an explicit `--allow-unpinned` opt-out.
-  Pins belong to the client, not the persisted wallet store.
 
 ### Unresolved refunds quarantine their API key
 
@@ -32,7 +29,7 @@
   (`TopUpResult.refundPending`), a dead bootstrap key is not replaced with a
   fresh deposit, and the key is not removed. Unpinned requests skip a provider
   whose bootstrap key is both invalid and refund-pending. To retry the refund, call
-  `CashuSpender.refundProviders(mintUrl)` or run `scripts/refund-all.ts`; the SDK does
+  `CashuSpender.refundProviders(mintUrl)` on the configured client; the SDK does
   not schedule API-key sweeps. The quarantine lifts when the payout token is
   durably ours, the node confirms a paid Lightning refund, or it reports no
   recoverable payout (no balance, balance too small, in-flight requests, or a
