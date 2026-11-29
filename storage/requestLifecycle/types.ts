@@ -19,6 +19,7 @@ export interface RequestLifecycleSummary {
   path: string;
   requestedModelId?: string;
   stream?: boolean;
+  /** `"xcashu"` only appears on rows recorded before that mode was removed. */
   mode?: "xcashu" | "apikeys";
   clientId?: string;
   startedAt: number;
@@ -115,6 +116,7 @@ export interface BeginRequestLifecycleOptions {
   clientId?: string;
   callerRequestId?: string;
   stream?: boolean;
+  /** Deprecated: new rows are always `"apikeys"`. */
   mode?: "xcashu" | "apikeys";
   logger?: SdkLogger;
 }

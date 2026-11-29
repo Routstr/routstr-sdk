@@ -103,6 +103,8 @@ export interface XCashuTokenEntry {
 }
 
 export interface RecoveryCredential {
+  /** `"xcashu"` only appears in records persisted before that mode was
+   *  removed; new credentials are always `"apikeys"`. */
   mode: "xcashu" | "apikeys";
   baseUrl: string;
   token: string;

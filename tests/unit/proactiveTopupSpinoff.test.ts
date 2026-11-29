@@ -88,8 +88,7 @@ const localInsufficientBalanceBody = JSON.stringify({
 
 function createClient(
   storageOverrides: Partial<StorageAdapter> = {},
-  providerManagerOverrides: Record<string, unknown> = {},
-  mode: "apikeys" | "xcashu" = "apikeys"
+  providerManagerOverrides: Record<string, unknown> = {}
 ) {
   const updateApiKeyBalance = vi.fn();
   const storage = {
@@ -109,7 +108,7 @@ function createClient(
     storage,
     createDiscovery(),
     "ERROR",
-    mode,
+    "apikeys",
     { providerManager }
   );
   return { client, providerManager, updateApiKeyBalance };
@@ -286,16 +285,6 @@ describe("RoutstrClient proactive (pre-request) topup", () => {
     expect(topUp).not.toHaveBeenCalled();
   });
 
-  it("does not spin off in xcashu mode", async () => {
-    const { client } = createClient({}, {}, "xcashu");
-    const topUp = vi.spyOn(client.getBalanceManager(), "topUp");
-
-    topUpIfNeeded(client);
-    await new Promise((r) => setTimeout(r, 10));
-
-    expect(topUp).not.toHaveBeenCalled();
-  });
-
   it("does not reject when an awaited topup fails", async () => {
     const { client } = createClient();
     const balanceManager = client.getBalanceManager();
@@ -428,7 +417,6 @@ describe("RoutstrClient proactive (pre-request) topup", () => {
       API_KEY,
       402,
       "req-402",
-      undefined,
       localInsufficientBalanceBody,
       0
     );

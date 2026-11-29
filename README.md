@@ -68,12 +68,14 @@ const client = new RoutstrClient(
 await client.fetchAIResponse(fetchOptions, streamingCallbacks);
 ```
 
-## Client Modes
+## Payment mode
 
-The `RoutstrClient` supports two modes via the constructor `mode` parameter (defaults to `"xcashu"` if unspecified):
+The client always settles requests with the provider's API key. The old
+per-request `X-Cashu` mode was removed.
 
-- `"xcashu"` — Default mode. Uses standard Cashu token spending with refunds.
-- `"apikeys"` — Uses API key authentication instead of Cashu tokens; no token spending or refund flow.
+The constructor's `mode` argument is retained for signature compatibility and
+only accepts `"apikeys"`; `getMode()` always returns `"apikeys"`. Pass it
+explicitly if you already do, or omit it:
 
 ```ts
 const client = new RoutstrClient(
@@ -81,10 +83,8 @@ const client = new RoutstrClient(
   storageAdapter,
   providerRegistry,
   "min", // alertLevel
-  "xcashu" // mode (optional, defaults to "xcashu")
+  "apikeys" // deprecated: the only accepted value
 );
-
-const currentMode = client.getMode(); // Returns the active mode
 ```
 
 ## Exponential model cooldowns
@@ -148,13 +148,15 @@ original tokens already have xcashu records, then schedules a tracked cleanup
 write. A failed cleanup does not stop startup: a subsequent `flush()` retries
 the hydrated value, and payments remain blocked until persistence succeeds.
 
-The xcashu list currently holds provider IOUs, temporary wallet handover copies,
-and top-up tokens. Refund sweeps treat these entries through the same recovery
-path; there is no token-purpose field yet. **API-key mode does not automatically
-sweep this list.** Applications must call `refundXcashuTokens` or use
-`scripts/refund-all.ts --xcashu`; default script mode handles cached receive tokens
-and API keys. Do not run recovery sweeps concurrently with active payments.
-Alternate-mint top-up retries require successful recovery of the first token.
+The `xcashuTokens` list is the outgoing-token ledger. It holds temporary wallet
+handover copies and top-up tokens, plus provider IOUs left by older clients that
+used the removed per-request `X-Cashu` mode. Refund sweeps treat these entries
+through the same recovery path; there is no token-purpose field yet. **The
+client does not automatically sweep this list.** Applications must call
+`refundXcashuTokens` or use `scripts/refund-all.ts --xcashu`; default script mode
+handles cached receive tokens and API keys. Do not run recovery sweeps
+concurrently with active payments. Alternate-mint top-up retries require
+successful recovery of the first token.
 
 ### Nostr model ID mapping snapshots
 

@@ -142,7 +142,6 @@ describe("RoutstrClient pinned-provider failover", () => {
       TOKEN,
       400,
       "req-1",
-      undefined,
       UPSTREAM_ERROR_BODY
     );
 
@@ -162,7 +161,6 @@ describe("RoutstrClient pinned-provider failover", () => {
       TOKEN,
       400,
       "req-1",
-      undefined,
       UPSTREAM_ERROR_BODY
     );
 

@@ -76,8 +76,8 @@ export interface FetchOptions {
   routstrPubkey?: string;
   /** Nostr pubkey for routstr-21 models (38423) and model ID mappings (38426). Falls back to routstrPubkey. */
   routstrModelsPubkey?: string;
-  /** Client mode (xcashu or apikeys) */
-  mode?: "xcashu" | "apikeys";
+  /** @deprecated Only `"apikeys"` is accepted. */
+  mode?: RoutstrClientMode;
 
   /** Optional: max tokens for the completion */
   maxTokens?: number;

@@ -74,15 +74,11 @@ async function ensureRequestsDir(): Promise<void> {
 function parseArgs(argv: string[]): {
   port: number;
   provider: string | null;
-  mode: "xcashu" | "apikeys";
   requestResponseLogDir?: string;
 } {
   const portFlagIndex = argv.findIndex((arg) => arg === "--port");
   const providerFlagIndex = argv.findIndex(
     (arg) => arg === "--provider" || arg === "-p"
-  );
-  const modeFlagIndex = argv.findIndex(
-    (arg) => arg === "--mode" || arg === "-m"
   );
   const requestResponseLogDirFlagIndex = argv.findIndex(
     (arg) => arg === "--request-response-log-dir" || arg === "--rr-log-dir"
@@ -94,17 +90,12 @@ function parseArgs(argv: string[]): {
       : 8008;
   const provider =
     providerFlagIndex !== -1 ? argv[providerFlagIndex + 1]?.trim() : null;
-  const modeArg = modeFlagIndex !== -1 ? argv[modeFlagIndex + 1]?.trim() : null;
-  const mode: "xcashu" | "apikeys" =
-    modeArg === "xcashu"
-      ? modeArg
-      : "apikeys";
   const requestResponseLogDir =
     requestResponseLogDirFlagIndex !== -1
       ? argv[requestResponseLogDirFlagIndex + 1]?.trim() || DEFAULT_REQUEST_RESPONSE_LOG_DIR
       : process.env.ROUTSTR_REQUEST_RESPONSE_LOG_DIR;
 
-  return { port, provider, mode, requestResponseLogDir };
+  return { port, provider, requestResponseLogDir };
 }
 
 async function readBody(req: IncomingMessage): Promise<string> {
@@ -271,7 +262,7 @@ function toForwardHeaders(
 }
 
 async function main(): Promise<void> {
-  const { port, provider, mode, requestResponseLogDir } = parseArgs(process.argv);
+  const { port, provider, requestResponseLogDir } = parseArgs(process.argv);
   const requestResponseLogSink = requestResponseLogDir
     ? new FileRequestResponseLogSink({ dir: requestResponseLogDir })
     : undefined;
@@ -451,7 +442,6 @@ async function main(): Promise<void> {
           headers: forwardedHeaders,
           forcedProvider,
           debugLevel: "DEBUG",
-          mode,
           walletAdapter,
           storageAdapter,
           discoveryAdapter,
@@ -530,7 +520,7 @@ async function main(): Promise<void> {
 
   server.listen(port, async () => {
     await ensureRequestsDir();
-    console.log(`Routstr daemon listening on http://localhost:${port} (mode: ${mode})`);
+    console.log(`Routstr daemon listening on http://localhost:${port} (API-key mode)`);
     if (requestResponseLogDir) {
       console.log(`Request/response logs: ${requestResponseLogDir}`);
     }

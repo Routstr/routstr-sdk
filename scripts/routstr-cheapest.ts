@@ -323,7 +323,7 @@ async function main(): Promise<void> {
       storageAdapter,
       discoveryAdapter,
       alertLevel,
-      "xcashu"
+      "apikeys"
     );
     const logger = consoleLogger.child("routstr-cheapest");
 

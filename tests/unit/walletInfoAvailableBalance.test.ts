@@ -138,7 +138,6 @@ async function handle402(client: RoutstrClient, retryCount = 0) {
     API_KEY,
     402,
     "req-402",
-    undefined,
     localInsufficientBalanceBody,
     retryCount
   );

@@ -21,6 +21,7 @@ import {
   RoutstrClient,
   type DebugLevel,
   type RequestResponseLogSink,
+  type RoutstrClientMode,
 } from "./RoutstrClient";
 import type { UsageTrackingDriver } from "../storage/usageTracking";
 import type { SdkStore } from "../storage/store";
@@ -74,8 +75,8 @@ export interface ResolveContextInput {
   modelManager?: ModelManager;
   /** Optional: set RoutstrClient debug level. */
   debugLevel?: DebugLevel;
-  /** Optional: client mode (xcashu or apikeys). */
-  mode?: "xcashu" | "apikeys";
+  /** @deprecated Only `"apikeys"` is accepted. */
+  mode?: RoutstrClientMode;
   /** Optional: explicit usage tracking driver. */
   usageTrackingDriver?: UsageTrackingDriver;
   /** Optional: explicit SDK store (for using correct DB path). */

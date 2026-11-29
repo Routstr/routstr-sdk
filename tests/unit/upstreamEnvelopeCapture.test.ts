@@ -87,7 +87,7 @@ describe("upstream error envelope capture", () => {
     await (client as any)._makeRequest(params);
 
     expect(handled).toHaveBeenCalledTimes(1);
-    const envelope: UpstreamEnvelope = handled.mock.calls[0][7];
+    const envelope: UpstreamEnvelope = handled.mock.calls[0][6];
     expect(envelope.status).toBe(400);
     expect(envelope.statusText).toBe("Bad Request");
     expect(envelope.headers["x-routstr-request-id"])
@@ -99,7 +99,7 @@ describe("upstream error envelope capture", () => {
     expect(envelope.headers).not.toHaveProperty("content-length");
 
     // The body still reaches the existing handler unchanged.
-    expect(handled.mock.calls[0][5]).toBe(upstreamBody);
+    expect(handled.mock.calls[0][4]).toBe(upstreamBody);
   });
 
   it("skips the envelope entirely on a 200 response", async () => {

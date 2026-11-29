@@ -95,7 +95,6 @@ const createStorage = (): StorageAdapter =>
 /** A client with every collaborator stubbed, built without running the ctor. */
 function makeClient(deps: { usageTrackingDriver?: unknown; sdkStore?: unknown } = {}) {
   const client = Object.create(RoutstrClient.prototype) as any;
-  client.mode = "apikeys";
   client.debugLevel = "ERROR";
   client.logger = {
     log: () => {},

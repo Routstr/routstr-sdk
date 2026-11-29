@@ -9,7 +9,6 @@ const params = {
 };
 function client() {
   const c: any = Object.create(RoutstrClient.prototype);
-  c.mode = "apikeys";
   c.logger = { error() {}, log() {}, warn() {} };
   return c;
 }

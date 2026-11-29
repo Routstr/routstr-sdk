@@ -206,8 +206,7 @@ describe("RoutstrClient._handleErrorResponse — apikeys bootstrap, 503 mint_unr
       errorParams(BOOTSTRAP_TOKEN),
       BOOTSTRAP_TOKEN,
       503,
-      "req-503",
-      undefined, // no x-cashu refund header for mint_unreachable
+      "req-503", // no x-cashu refund header for mint_unreachable
       MINT_UNREACHABLE_BODY,
       0
     );
@@ -272,7 +271,6 @@ describe("RoutstrClient._handleErrorResponse — apikeys bootstrap, 503 mint_unr
       BOOTSTRAP_TOKEN,
       503,
       "req-503",
-      undefined,
       MINT_UNREACHABLE_BODY,
       0
     );
@@ -284,43 +282,6 @@ describe("RoutstrClient._handleErrorResponse — apikeys bootstrap, 503 mint_unr
     expect(storage.removedApiKeys).toEqual([]);
   });
 
-  it("xcashu mode: same restore, removes the xcashu IOU, never touches apiKeys (regression guard)", async () => {
-    const storage = createStorage(null);
-    const providerManager = failoverProviderManager();
-    const client = new RoutstrClient(
-      createWallet(),
-      storage,
-      createDiscovery(),
-      "ERROR",
-      "xcashu",
-      { providerManager }
-    );
-    const receiveSpy = vi.spyOn(client.getCashuSpender(), "receiveToken");
-    vi.spyOn(client as any, "_spendToken").mockResolvedValue({
-      token: "cashu_fresh_failover_token",
-      tokenBalance: 1000,
-      tokenBalanceUnit: "sat",
-      tokenBalanceUnknown: false,
-    });
-    const makeRequestSpy = vi
-      .spyOn(client as any, "_makeRequest")
-      .mockResolvedValue(new Response("ok", { status: 200 }));
-
-    const response = await (client as any)._handleErrorResponse(
-      errorParams(BOOTSTRAP_TOKEN),
-      BOOTSTRAP_TOKEN,
-      503,
-      "req-503",
-      undefined,
-      MINT_UNREACHABLE_BODY,
-      0
-    );
-
-    expect(response.status).toBe(200);
-    expect(receiveSpy).toHaveBeenCalledWith(BOOTSTRAP_TOKEN);
-    expect(storage.removedXcashu).toEqual([[BASE_URL, BOOTSTRAP_TOKEN]]);
-    expect(storage.removedApiKeys).toEqual([]);
-  });
 });
 
 describe("RoutstrClient._spendToken — apikeys bootstrap key validation", () => {

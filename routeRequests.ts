@@ -20,6 +20,7 @@ import {
   type RoutstrResponse,
   type DebugLevel,
   type RequestResponseLogSink,
+  type RoutstrClientMode,
 } from "./client/RoutstrClient";
 import type { UsageTrackingDriver } from "./storage/usageTracking";
 import type { SdkStore } from "./storage/store";
@@ -101,8 +102,8 @@ export interface RouteRequestOptions {
   modelManager?: ModelManager;
   /** Optional: set RoutstrClient debug level */
   debugLevel?: DebugLevel;
-  /** Optional: client mode (xcashu or apikeys) */
-  mode?: "xcashu" | "apikeys";
+  /** @deprecated Only `"apikeys"` is accepted. */
+  mode?: RoutstrClientMode;
   /** Optional: explicit usage tracking driver */
   usageTrackingDriver?: UsageTrackingDriver;
   /** Optional: explicit SDK store (for using correct DB path) */

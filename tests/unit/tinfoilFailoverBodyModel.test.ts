@@ -133,7 +133,7 @@ function makeClient() {
     createStorage(),
     createDiscovery(),
     "ERROR",
-    "xcashu"
+    "apikeys"
   );
 }
 
@@ -206,7 +206,6 @@ describe("Tinfoil model id across provider failover", () => {
       TOKEN,
       429,
       "req-1",
-      undefined,
       RATE_LIMITED_BODY
     );
 
@@ -245,7 +244,6 @@ describe("Tinfoil model id across provider failover", () => {
       TOKEN,
       429,
       "req-1",
-      undefined,
       RATE_LIMITED_BODY
     );
 

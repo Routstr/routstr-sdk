@@ -194,7 +194,7 @@ describe("per-route model-path pricing", () => {
         createStorage(),
         createRegistry(),
         "ERROR",
-        "xcashu"
+        "apikeys"
       );
       const spendArgs: Array<{ amount: number }> = [];
       vi.spyOn(client as any, "_spendToken").mockImplementation(

@@ -99,23 +99,6 @@ describe("payment recovery foreground deadline", () => {
     expect(ctx.receiveToken).toHaveBeenCalledTimes(1);
   });
 
-  it("preserves distinct refund proofs even when already aborted", async () => {
-    const ctx = setup();
-    const controller = new AbortController(); controller.abort();
-    const flush = gate<void>();
-    vi.mocked(ctx.storage.flush!).mockReturnValueOnce(flush.promise);
-    const client = Object.create(RoutstrClient.prototype);
-    client.mode = "xcashu";
-    client.cashuSpender = ctx.spender;
-    client.storageAdapter = ctx.storage;
-    const params = { signal: controller.signal, baseUrl, token: xcashu.token };
-    await expect(client._handleErrorResponse(params, xcashu.token, 500, undefined, "cashu-refund")).rejects.toMatchObject({ name: "AbortError" });
-    expect(ctx.storage.getCachedReceiveTokens()).toMatchObject([{ token: "cashu-refund", cleanup: [xcashu] }]);
-    expect(ctx.storage.flush).toHaveBeenCalledOnce();
-    expect(ctx.receiveToken).not.toHaveBeenCalled();
-    flush.resolve();
-  });
-
   it.each(["cashu-refund", xcashu.token])("cleans up the original IOU when a cached retry succeeds after restart (%s)", async (refund) => {
     const driver = createMemoryDriver({});
     const initial = createSdkStore({ driver });

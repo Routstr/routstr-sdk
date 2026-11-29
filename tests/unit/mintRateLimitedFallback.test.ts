@@ -204,8 +204,7 @@ describe("RoutstrClient._handleErrorResponse — 503 cashu_mint_rate_limited", (
       { ...errorParams(BOOTSTRAP_TOKEN), pinnedProvider },
       BOOTSTRAP_TOKEN,
       503,
-      "req-503",
-      undefined, // no X-Cashu refund header in apikeys mode
+      "req-503", // no X-Cashu refund header in apikeys mode
       RATE_LIMITED_BODY,
       0
     );
@@ -231,52 +230,6 @@ describe("RoutstrClient._handleErrorResponse — 503 cashu_mint_rate_limited", (
     expect(retryParams.token).toBe("cashu_fresh_failover_token");
     expect(retryParams.excludeMints).toEqual([MINT_URL]);
     expect(retryParams.selectedMintUrl).toBe(FALLBACK_MINT_URL);
-  });
-
-  it("xcashu: receives the refund header and retries the same provider with the throttled mint excluded", async () => {
-    const storage = createStorage(null);
-    const providerManager = failoverProviderManager();
-    const client = new RoutstrClient(
-      createWallet(),
-      storage,
-      createDiscovery(),
-      "ERROR",
-      "xcashu",
-      { providerManager }
-    );
-    const receiveSpy = vi.spyOn(client.getCashuSpender(), "receiveToken");
-    const spendSpy = vi
-      .spyOn(client as any, "_spendToken")
-      .mockResolvedValue(freshSpend());
-    const makeRequestSpy = vi
-      .spyOn(client as any, "_makeRequest")
-      .mockResolvedValue(new Response("ok", { status: 200 }));
-
-    const response = await (client as any)._handleErrorResponse(
-      errorParams("cashu_original_token"),
-      "cashu_original_token",
-      503,
-      "req-503",
-      REFUND_TOKEN,
-      RATE_LIMITED_BODY,
-      0
-    );
-
-    expect(response.status).toBe(200);
-    // The refund token is claimed first, and the original IOU is dropped.
-    expect(receiveSpy).toHaveBeenCalledOnce();
-    expect(receiveSpy).toHaveBeenCalledWith(REFUND_TOKEN);
-    expect(storage.removedXcashu).toEqual([[BASE_URL, "cashu_original_token"]]);
-    expect(storage.removedApiKeys).toEqual([]);
-    expect(spendSpy).toHaveBeenCalledWith({
-      mintUrl: MINT_URL,
-      amount: 100,
-      baseUrl: BASE_URL,
-      excludeMints: [MINT_URL],
-    });
-    expect(providerManager.markFailed).not.toHaveBeenCalled();
-    expect(makeRequestSpy).toHaveBeenCalledOnce();
-    expect(makeRequestSpy.mock.calls[0][0].baseUrl).toBe(BASE_URL);
   });
 
   it("cools only the requested model and fails over when no alternative mint can fund it", async () => {
@@ -310,7 +263,6 @@ describe("RoutstrClient._handleErrorResponse — 503 cashu_mint_rate_limited", (
       BOOTSTRAP_TOKEN,
       503,
       "req-503",
-      undefined,
       RATE_LIMITED_BODY,
       0
     );
@@ -377,7 +329,6 @@ describe("RoutstrClient._handleErrorResponse — 503 cashu_mint_rate_limited", (
         token,
         503,
         "req-expensive",
-        undefined,
         RATE_LIMITED_BODY,
         0
       );
