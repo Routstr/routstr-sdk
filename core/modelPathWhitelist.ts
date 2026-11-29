@@ -46,7 +46,10 @@ export function modelPathPolicyFor(id: string, whitelist: ModelPathWhitelist,
 }
 
 export function parseModelPathWhitelist(content: string,
-  mappings: ModelIdMappings): ModelPathWhitelist {
+  mappings: ModelIdMappings,
+  // An independently verified, previously accepted signed snapshot remains in
+  // force if a later mapping makes formerly distinct keys collide.
+  options?: { retainAcceptedMappingCollisions: true }): ModelPathWhitelist {
   const value = JSON.parse(content);
   const object = (v: unknown): v is Record<string, unknown> =>
     v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -62,7 +65,7 @@ export function parseModelPathWhitelist(content: string,
       throw new Error("invalid model key");
     }
     const canonical = canonicalizeModelPathKey(key, mappings);
-    if (canonicalKeys.has(canonical)) throw new Error("colliding model keys");
+    if (canonicalKeys.has(canonical) && !options?.retainAcceptedMappingCollisions) throw new Error("colliding model keys");
     canonicalKeys.add(canonical);
     if (!object(policy) || !Array.isArray(policy.routes) || !policy.routes.length ||
         policy.routes.length > 200) throw new Error("invalid routes");

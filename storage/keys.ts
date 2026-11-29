@@ -15,6 +15,7 @@ export const SDK_STORAGE_KEYS = {
   CHILD_KEYS: "child_keys",
   XCASHU_TOKENS: "xcashu_tokens",
   MODEL_ID_MAPPINGS_EVENT: "modelIdMappingsEvent",
+  MODEL_PATH_WHITELIST_EVENTS: "modelPathWhitelistEvents",
   MODEL_PATH_WHITELIST_EVENT: "modelPathWhitelistEvent",
   MODEL_ID_MAPPINGS: "modelIdMappings",
   MODEL_PATH_WHITELIST: "modelPathWhitelist",

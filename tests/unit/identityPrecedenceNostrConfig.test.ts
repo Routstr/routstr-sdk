@@ -4,10 +4,12 @@ import { finalizeEvent, getPublicKey } from "applesauce-core/helpers";
 import type { NostrEvent } from "applesauce-core/helpers";
 import { of } from "rxjs";
 import { ModelManager } from "../../discovery/ModelManager";
+import { modelPathPolicyFor } from "../../core/modelPathWhitelist";
 import {
   createDiscoveryAdapterFromStore,
   createMemoryDriver,
   createSdkStore,
+  createShardedDiscoveryAdapter,
 } from "../../storage";
 
 /**
@@ -55,14 +57,17 @@ const whitelistEvent = (models: unknown, sk = external, created_at = now()) =>
 
 async function open(options: {
   identityPubkey?: string;
+  sharded?: boolean;
   saved?: NostrEvent[];
   driver?: ReturnType<typeof createMemoryDriver>;
   identitySigner?: (template: { kind: number; created_at: number; tags: string[][]; content: string }) => NostrEvent;
 } = {}) {
   const driver = options.driver ?? createMemoryDriver();
-  const { store, hydrate } = createSdkStore({ driver });
-  await hydrate;
-  const adapter = createDiscoveryAdapterFromStore(store);
+  const adapter = options.sharded ? await createShardedDiscoveryAdapter({ driver }) : await (async () => {
+    const { store, hydrate } = createSdkStore({ driver });
+    await hydrate;
+    return createDiscoveryAdapterFromStore(store);
+  })();
   const eventStore = new EventStore();
   for (const row of options.saved ?? []) eventStore.add(row);
   const manager = new ModelManager(adapter, {
@@ -90,22 +95,16 @@ describe("identity-preferred Nostr config", () => {
   afterEach(() => { relay.events = []; relay.filters = []; relay.published = []; vi.restoreAllMocks(); });
 
   it("prefers the configured identity over the external author", async () => {
-    const { manager } = await open({ identityPubkey });
-    relay.events = [
-      whitelistEvent(externalPolicy, external, now() - 10),
-      whitelistEvent(identityPolicy, identity, now() - 20),
-    ];
+    const { manager } = await open({ identityPubkey, saved: [whitelistEvent(identityPolicy, identity, now() - 20)] });
+    relay.events = [whitelistEvent(externalPolicy, external, now() - 10)];
     expect(await manager.fetchModelPathWhitelist(true)).toEqual(identityPolicy);
   });
 
   it("does not let an external publication newer than ours win", async () => {
     // The whole point of configuring an identity: our explicit choice is not
     // undone by the advertiser publishing afterwards.
-    const { manager } = await open({ identityPubkey });
-    relay.events = [
-      whitelistEvent(identityPolicy, identity, now() - 100),
-      whitelistEvent(externalPolicy, external, now() - 5),
-    ];
+    const { manager } = await open({ identityPubkey, saved: [whitelistEvent(identityPolicy, identity, now() - 100)] });
+    relay.events = [whitelistEvent(externalPolicy, external, now() - 5)];
     expect(await manager.fetchModelPathWhitelist(true)).toEqual(identityPolicy);
   });
 
@@ -138,7 +137,9 @@ describe("identity-preferred Nostr config", () => {
     // our own pubkey would publish the operator's routing preferences.
     const { manager } = await open({ identityPubkey });
     relay.events = [whitelistEvent(identityPolicy, identity, now())];
-    await manager.fetchModelPathWhitelist(true);
+    // The mock can deliver unsolicited relay events; that must not make them local.
+    expect(await manager.fetchModelPathWhitelist(true)).toEqual({});
+    expect(manager.getLocalModelPathWhitelist()).toEqual({});
     const whitelistFilters = relay.filters.filter(f => f.kinds.includes(38427));
     expect(whitelistFilters.length).toBeGreaterThan(0);
     for (const filter of whitelistFilters) {
@@ -181,6 +182,90 @@ describe("writing the local policy through the identity", () => {
     expect(await manager.fetchModelPathWhitelist(true)).toEqual(identityPolicy);
   });
 
+  it("keeps unrelated advertised keys when writing a local policy", async () => {
+    const { manager } = await open({ identityPubkey, identitySigner: signer(identity) });
+    const advertised = { "model-b": policy("https://external.example/v1") };
+    relay.events = [whitelistEvent(advertised, external, now() - 10)];
+    expect(await manager.fetchModelPathWhitelist(true)).toEqual(advertised);
+    expect(await manager.setModelPathWhitelistFromIdentity(identityPolicy)).toEqual({
+      ...advertised, ...identityPolicy,
+    });
+    expect(manager.getLocalModelPathWhitelist()).toEqual(identityPolicy);
+  });
+
+  it("clears the effective projection when no advertised document exists", async () => {
+    const { manager } = await open({ identityPubkey, identitySigner: signer(identity) });
+    expect(await manager.setModelPathWhitelistFromIdentity(identityPolicy)).toEqual(identityPolicy);
+    expect(await manager.setModelPathWhitelistFromIdentity({})).toEqual({});
+    expect(manager.getModelPathWhitelist()).toEqual({});
+    expect(manager.getLocalModelPathWhitelist()).toEqual({});
+  });
+
+  it("shadows an advertised alias with the local policy for the same model", async () => {
+    const { manager } = await open({ identityPubkey, identitySigner: signer(identity) });
+    const mappings = finalizeEvent({ kind: 38426, created_at: now(),
+      tags: [["d", "model-id-mappings"]], content: JSON.stringify({ mappings: { alias: "model-a" } }) }, external);
+    const advertised = { alias: policy("https://external.example/v1"), "model-b": policy("https://external.example/v1") };
+    relay.events = [mappings, whitelistEvent(advertised)];
+    await manager.fetchModelPathWhitelist(true);
+    const effective = await manager.setModelPathWhitelistFromIdentity(identityPolicy);
+    expect(effective).toEqual({ ...identityPolicy, "model-b": advertised["model-b"] });
+    expect(modelPathPolicyFor("alias", effective, manager.getModelIdMappings())).toEqual(identityPolicy["model-a"]);
+    expect(await manager.setModelPathWhitelistFromIdentity({})).toEqual(advertised);
+  });
+
+  for (const sharded of [false, true]) {
+    it(`reads both tiers and clears offline after hydration (${sharded})`, async () => {
+      const options = { identityPubkey, identitySigner: signer(identity), sharded };
+      const first = await open(options);
+      const advertised = { ...externalPolicy, "model-b": policy("https://external.example/v1") };
+      const advertisedEvent = whitelistEvent(advertised, external, now() - 5);
+      relay.events = [advertisedEvent];
+      await first.manager.setModelPathWhitelistFromIdentity(identityPolicy);
+      await flush();
+      relay.events = [whitelistEvent({ older: policy("https://older.example/v1") }, external, now() - 50)];
+      const restarted = await open({ ...options, driver: first.driver });
+      expect(restarted.manager.getModelPathWhitelist()).toEqual({ ...advertised, ...identityPolicy });
+      expect(await restarted.manager.fetchModelPathWhitelist(true)).toEqual({ ...advertised, ...identityPolicy });
+      relay.events = [];
+      expect(await restarted.manager.setModelPathWhitelistFromIdentity({})).toEqual(advertised);
+      expect(restarted.manager.getLocalModelPathWhitelist()).toEqual({});
+      expect(restarted.adapter.getModelPathWhitelistEvent()?.id).toBe(advertisedEvent.id);
+      await flush();
+      const clearedRestart = await open({ ...options, driver: first.driver });
+      expect(clearedRestart.manager.getModelPathWhitelist()).toEqual(advertised);
+      expect(clearedRestart.manager.getLocalModelPathWhitelist()).toEqual({});
+    });
+  }
+
+  it("applies a newer advertiser snapshot without deleting the local tier", async () => {
+    const { manager, adapter } = await open({ identityPubkey, identitySigner: signer(identity) });
+    const advertised = { "model-b": policy("https://external.example/v1") };
+    relay.events = [whitelistEvent(advertised, external, now() - 10)];
+    await manager.setModelPathWhitelistFromIdentity(identityPolicy);
+    const kill = whitelistEvent({}, external, now());
+    relay.events = [kill];
+    expect(await manager.fetchModelPathWhitelist(true)).toEqual(identityPolicy);
+    relay.events = [];
+    expect(await manager.setModelPathWhitelistFromIdentity({})).toEqual({});
+    expect(adapter.getModelPathWhitelistEvent()?.id).toBe(kill.id);
+    expect(adapter.getModelPathWhitelist()).toEqual({});
+  });
+
+  it("keeps locally authored policy separate when the two configured keys match", async () => {
+    const { manager } = await open({ identityPubkey: externalPubkey, identitySigner: signer(external) });
+    const advertised = { "model-b": policy("https://external.example/v1") };
+    relay.events = [whitelistEvent(advertised, external, now() - 10)];
+    await manager.fetchModelPathWhitelist(true);
+    expect(manager.getLocalModelPathWhitelist()).toEqual({});
+    expect(await manager.setModelPathWhitelistFromIdentity(identityPolicy)).toEqual({
+      ...advertised, ...identityPolicy,
+    });
+    expect(manager.getLocalModelPathWhitelist()).toEqual(identityPolicy);
+    relay.events = [];
+    expect(await manager.setModelPathWhitelistFromIdentity({})).toEqual(advertised);
+  });
+
   it("clears the local document so the external author applies again", async () => {
     const { manager } = await open({ identityPubkey, identitySigner: signer(identity) });
     relay.events = [whitelistEvent(externalPolicy, external, now())];
@@ -221,10 +306,15 @@ describe("writing the local policy through the identity", () => {
 
   it("broadcasts only when publishing is requested explicitly", async () => {
     const { manager } = await open({ identityPubkey, identitySigner: signer(identity) });
-    await manager.setModelPathWhitelistFromIdentity(identityPolicy);
+    const advertised = { "model-b": policy("https://external.example/v1") };
+    relay.events = [whitelistEvent(advertised)];
+    expect(await manager.setModelPathWhitelistFromIdentity(identityPolicy)).toEqual({ ...advertised, ...identityPolicy });
+    relay.filters = [];
     await manager.publishModelPathWhitelist();
+    expect(relay.filters).toEqual([]);
     expect(relay.published).toHaveLength(1);
     expect(relay.published[0]?.pubkey).toBe(identityPubkey);
+    expect(JSON.parse(relay.published[0]!.content).models).toEqual(identityPolicy);
   });
 });
 

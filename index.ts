@@ -11,6 +11,7 @@ export * from "./core";
 // Discovery module (model and mint discovery)
 export {
   type DiscoveryAdapter,
+  type ModelPathWhitelistEvents,
   ModelManager,
   DEFAULT_ENABLED_REVIEW_LABELS,
   type ModelManagerConfig,

@@ -2,9 +2,19 @@
 
 ## Unreleased
 
+### Model-path cache
+
 - Clearing the model-path cache now prevents older pending requests from
   repopulating it. Failed per-model lookups no longer return routes that
   reached the one-hour stale limit.
+
+### Local model-path policy
+
+- A local kind-38427 whitelist overrides the advertiser per model, including
+  aliases, rather than replacing the entire advertised whitelist. Clearing
+  the local policy restores the advertiser's policy, or leaves no whitelist.
+- Both bundled discovery adapters persist the two signed documents separately
+  so the same policy and its source survive an offline restart.
 
 ### Unresolved refunds quarantine their API key
 

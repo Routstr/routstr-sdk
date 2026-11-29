@@ -260,12 +260,15 @@ already has a first-class local override. Kinds `38423` (curated models) and
 `38426` (model-id mappings) are excluded because nothing can write a local
 version of them — see the note below.
 
-- **Precedence outranks newness.** Your local document wins even when the
-  advertiser publishes a newer one; within each tier the usual newest-wins rule
-  still applies, so a stale local document does not shadow a newer local one.
-  `setModelPathWhitelistFromIdentity({})` clears the local document and falls back
-  to the advertiser.
-- **The widening is store-read only.** Relay queries stay author-scoped, so a local
+- **Local wins per model.** Your whitelist overrides the advertiser only for
+  models it names (including mappings/aliases of those models). The other models
+  continue to use the advertiser's whitelist. Each tier tracks its own latest
+  signed document. `setModelPathWhitelistFromIdentity({})` clears the local
+  document and falls back to the advertiser, or to no whitelist if none exists.
+  Both bundled adapters retain both signed documents across restarts. Custom
+  adapters can opt in with `getModelPathWhitelistEvents` and
+  `setModelPathWhitelistEvents`.
+- **The local tier is store-read only.** Relay queries stay author-scoped, so a local
   preference never depends on relay availability and is not published by the act
   of setting it.
 - **Trust is explicit, not inferred.** An unknown author is still rejected. Naming
