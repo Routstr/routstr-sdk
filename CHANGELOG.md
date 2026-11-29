@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+### Node-only Enclava provider attestation
+
+- `NodeRoutstrClient` gates pinned origins for inference and wallet info,
+  top-up, and refund. `teeRequired: true` restricts routing and failover to
+  pinned origins. Each sensitive request is bound to the TLS connection used
+  to send it; redirects are not followed.
+- Share a `ModelManager` with normal discovery and prime the signed provider
+  identity before routing. Completed successful appraisals are not cached;
+  concurrent same-peer work can be shared. Responses and usage rows can carry
+  locally recorded appraisal hashes.
+- Public catalog and mint-discovery reads remain unattested. The client caps
+  individual automatic deposits to pinned origins (default: no new deposits),
+  not cumulative spending. API-key bootstrap and recovery remain after the
+  removal of per-request X-Cashu.
+- `scripts/refund-all.ts` requires an operator-trusted local `--client-factory`
+  with pins for the sweep targets, or an explicit `--allow-unpinned` opt-out.
+  Pins belong to the client, not the persisted wallet store.
+
 ### Unresolved refunds quarantine their API key
 
 - A refund that fails without a definitive answer (the 30 s timeout, a lost
