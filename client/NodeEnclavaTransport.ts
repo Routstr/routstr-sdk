@@ -1,0 +1,416 @@
+import { readFile } from "node:fs/promises";
+import { Agent, request } from "node:https";
+import type { IncomingMessage } from "node:http";
+import { isIP } from "node:net";
+import { checkServerIdentity, connect, type TLSSocket } from "node:tls";
+import type { NostrEvent } from "applesauce-core/helpers";
+import {
+  attestEnclavaProvider,
+  createModuleEnclavaAppraiser,
+  DEFAULT_ENCLAVA_FETCH_TIMEOUT_MS,
+  MAX_ENCLAVA_PROOF_BUNDLE_BYTES,
+  spkiSha256FromPeerCertificate,
+  type EnclavaAppraiser,
+  type EnclavaPolicy,
+  type EnclavaWasmVerifier,
+} from "./EnclavaAttest";
+import { verifyEnclavaListing, verifyEnclavaRelease } from "./EnclavaRelease";
+import { setAttestationMetadata } from "./attestationMetadata";
+import { ProviderDeadlineError, ProviderPrewriteError, type ProviderFetch } from "./ProviderFetch";
+
+export function createNodeEnclavaAppraiser(verifier: EnclavaWasmVerifier, wasmFile: string | URL | Uint8Array): EnclavaAppraiser {
+  const init = verifier.default;
+  if (!init) throw new Error("Expected the Enclava web WASM initializer");
+  const pinnedBytes = wasmFile instanceof Uint8Array ? new Uint8Array(wasmFile) : undefined;
+  return createModuleEnclavaAppraiser({
+    verify_bundle: verifier.verify_bundle.bind(verifier),
+    default: async () => init({ module_or_path: pinnedBytes ?? await readFile(wasmFile as string | URL) }),
+  });
+}
+
+const REQUIRED_CHECKS = [
+  "binding.challenge_nonce", "binding.target_origin", "binding.tls_leaf_certificate", "binding.report_data",
+  "amd.certificate_chain", "amd.report_signature", "amd.vcek_binding", "amd.revocation.freshness",
+  "amd.measurement", "amd.tcb", "amd.guest_policy", "artifacts.signatures", "artifacts.relationships",
+  "artifacts.descriptor_measurement", "supply_chain.image_policy", "supply_chain.portable_integrity",
+  "supply_chain.signatures", "platform.runtime_class", "platform.sidecars", "platform.release", "deployment.identity",
+];
+const BUFFER_LIMIT = 16 * 1024 * 1024;
+
+export interface EnclavaProviderConfig {
+  coordinate: string;
+  origin: string;
+  releasePubkey: string;
+  imageRepository: string;
+  policy: EnclavaPolicy;
+  appraiser: EnclavaAppraiser;
+  /** Synchronously read current, already-loaded, review-admitted identity; throw if not admitted. */
+  resolveIdentity(): { announcement: NostrEvent; release: NostrEvent };
+  ca?: string;
+  /** Request budget through response headers, excluding stream consumption. */
+  timeoutMs?: number;
+  /** Independent budget for proof retrieval and for each appraiser invocation. */
+  proofTimeoutMs?: number;
+  /** Negative cache TTL; completed PASS results are never cached by this transport. */
+  failureTtlMs?: number;
+}
+
+export class EnclavaProviderPrewriteError extends ProviderPrewriteError {
+  constructor(
+    readonly code: "ENCLAVA_IDENTITY_UNAVAILABLE" | "ENCLAVA_IDENTITY_MISMATCH" |
+      "ENCLAVA_POLICY_MISMATCH" | "ENCLAVA_CHANNEL_UNVERIFIED",
+    message: string,
+    cause?: unknown,
+  ) {
+    super(message, { cause });
+    this.name = "EnclavaProviderPrewriteError";
+  }
+}
+
+function inTime<T>(pending: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+    if (signal.aborted) abort();
+    pending.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+  });
+}
+
+function openSocket(url: URL, ca: string | undefined, signal: AbortSignal): Promise<TLSSocket> {
+  signal.throwIfAborted();
+  const hostname = url.hostname.replace(/^\[|\]$/g, "");
+  return new Promise((resolve, reject) => {
+    const socket = connect({ host: hostname, port: Number(url.port || 443),
+      servername: isIP(hostname) ? undefined : hostname, ca, rejectUnauthorized: true,
+      checkServerIdentity: (_, cert) => checkServerIdentity(hostname, cert), ALPNProtocols: ["http/1.1"] });
+    const abort = () => socket.destroy();
+    signal.addEventListener("abort", abort, { once: true });
+    socket.on("error", reject); // Until HTTP owns the socket there is no other error listener.
+    socket.once("close", () => {
+      signal.removeEventListener("abort", abort);
+      reject(signal.aborted ? signal.reason : new Error("TLS connection closed"));
+    });
+    socket.once("secureConnect", () => {
+      if (!socket.authorized || (socket.alpnProtocol && socket.alpnProtocol !== "http/1.1")) {
+        socket.destroy();
+        reject(new Error("Expected an authorized HTTPS/1.1 connection"));
+        return;
+      }
+      socket.disableRenegotiation();
+      resolve(socket);
+    });
+  });
+}
+
+function sameOriginUrl(input: RequestInfo | URL, origin: string): URL {
+  const url = new URL(input instanceof Request ? input.url : input);
+  if (url.protocol !== "https:" || url.origin !== origin || url.username || url.password || url.hash) {
+    throw new Error("Expected a same-origin HTTPS request without userinfo or fragment");
+  }
+  return url;
+}
+
+const HOP_HEADERS = /^(host|connection|keep-alive|content-length|transfer-encoding|upgrade|expect|te|trailer|proxy-.*|accept-encoding)$/i;
+const FETCH_INIT_FIELDS = new Set(["method", "headers", "body", "signal", "redirect"]);
+
+async function consumeRequestBody(
+  body: ReadableStream<Uint8Array>,
+  signal: AbortSignal,
+  checkBudget: () => void,
+): Promise<Buffer> {
+  const reader = body.getReader();
+  let buffer = Buffer.alloc(0);
+  let length = 0;
+  try {
+    for (;;) {
+      checkBudget();
+      const next = await inTime(reader.read(), signal);
+      if (next.done) return buffer.subarray(0, length);
+      if (!ArrayBuffer.isView(next.value) || Object.prototype.toString.call(next.value) !== "[object Uint8Array]") {
+        throw new Error("Enclava request body must contain byte chunks");
+      }
+      const end = length + next.value.byteLength;
+      if (end > BUFFER_LIMIT) throw new Error(`Enclava request exceeds ${BUFFER_LIMIT} bytes`);
+      if (end > buffer.byteLength) {
+        const larger = Buffer.allocUnsafe(Math.min(BUFFER_LIMIT, Math.max(4096, buffer.byteLength * 2, end)));
+        buffer.copy(larger, 0, 0, length);
+        buffer = larger;
+      }
+      buffer.set(next.value, length);
+      length = end;
+    }
+  } finally {
+    void reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+}
+
+function toResponseStream(
+  incoming: IncomingMessage,
+  limit: number,
+  cleanup: () => void,
+): ReadableStream<Uint8Array> {
+  const iterator = incoming[Symbol.asyncIterator]();
+  let length = 0;
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const next = await iterator.next();
+        if (next.done) {
+          controller.close();
+          cleanup();
+          return;
+        }
+        length += next.value.byteLength;
+        if (length > limit) throw new Error(`Enclava response exceeds ${limit} bytes`);
+        controller.enqueue(next.value);
+      } catch (error) {
+        controller.error(error);
+        cleanup();
+      }
+    },
+    cancel: cleanup,
+  });
+}
+
+/** Own the exact socket until EOF, cancellation or failure, not just until headers. */
+function send(
+  socket: TLSSocket,
+  url: URL,
+  args: { method: string; headers: Record<string, string>; body?: Buffer; rejectRedirect?: boolean;
+    limit?: number; onHeaders?: () => void; beforeWrite?: () => void },
+  signal: AbortSignal,
+): Promise<Response> {
+  const agent = new Agent({ keepAlive: false, maxSockets: 1 });
+  const cleanup = () => { agent.destroy(); socket.destroy(); };
+  let used = false;
+  agent.createConnection = () => {
+    if (used || socket.destroyed || !socket.writable || socket.readableEnded) {
+      throw new Error("Attested connection unavailable; will not reconnect");
+    }
+    used = true;
+    return socket;
+  };
+  return new Promise<Response>((resolve, reject) => {
+    const fail = (error: unknown) => { cleanup(); reject(error); };
+    try {
+      signal.throwIfAborted();
+      const req = request(url, {
+        agent, signal, method: args.method,
+        headers: { ...args.headers, connection: "close", "accept-encoding": "identity",
+          ...(args.body === undefined ? {} : { "content-length": args.body.byteLength }) },
+      }, incoming => {
+        try {
+          const status = incoming.statusCode!;
+          const encoding = incoming.headers["content-encoding"]?.trim().toLowerCase();
+          if (encoding !== undefined && encoding !== "identity") {
+            throw new Error("Encoded responses are unsupported in the Enclava transport");
+          }
+          if (args.rejectRedirect && status >= 300 && status < 400 && status !== 304) {
+            throw new Error("Redirects are forbidden in the Enclava transport");
+          }
+          const headers = new Headers();
+          for (let i = 0; i < incoming.rawHeaders.length; i += 2) {
+            headers.append(incoming.rawHeaders[i], incoming.rawHeaders[i + 1]);
+          }
+          const bodyless = args.method === "HEAD" || [204, 205, 304].includes(status);
+          const isSse = /^text\/event-stream(?:;|$)/i.test(headers.get("content-type") ?? "");
+          const limit = args.limit ?? (isSse ? Infinity : BUFFER_LIMIT);
+          if (!bodyless && Number(headers.get("content-length")) > limit) {
+            throw new Error(`Enclava response exceeds ${limit} bytes`);
+          }
+          // Ensure a socket failure after headers can't become an unhandled Node
+          // error even if constructing the Response below fails before attachment.
+          incoming.on("error", fail);
+          const response = new Response(bodyless ? null : toResponseStream(incoming, limit, cleanup), {
+            status, statusText: incoming.statusMessage, headers,
+          });
+          args.onHeaders?.();
+          resolve(response);
+          if (bodyless) cleanup();
+        } catch (error) {
+          fail(error);
+        }
+      });
+      req.once("error", fail);
+      req.once("upgrade", (_response, upgraded) => {
+        upgraded.destroy();
+        fail(new Error("Protocol upgrades are unsupported in the Enclava transport"));
+      });
+      req.once("socket", assigned => {
+        try {
+          if (assigned !== socket || socket.destroyed || !socket.writable || socket.readableEnded) {
+            throw new Error("Attested connection closed before write");
+          }
+          signal.throwIfAborted();
+          args.beforeWrite?.();
+          req.end(args.body);
+        } catch (error) {
+          fail(error);
+        }
+      });
+    } catch (error) {
+      fail(error);
+    }
+  });
+}
+
+function duration(value: number, name: string, min: number): number {
+  if (!Number.isSafeInteger(value) || value < min || value > 2_147_483_647) {
+    throw new Error(`Invalid Enclava ${name}`);
+  }
+  return value;
+}
+
+/** One TLS socket per sensitive request. Never hand bytes to HTTP before appraisal. */
+export function createEnclavaProviderFetch(config: EnclavaProviderConfig): ProviderFetch {
+  if (typeof process === "undefined" || process.release?.name !== "node" || process.versions.bun) {
+    throw new Error("Enclava TLS binding requires Node.js");
+  }
+  const { origin, coordinate, releasePubkey, imageRepository, ca, appraiser } = config;
+  const resolveIdentity = config.resolveIdentity.bind(config);
+  if (new URL(origin).origin !== origin || new URL(origin).protocol !== "https:") {
+    throw new Error("Expected a canonical HTTPS origin");
+  }
+  if (typeof appraiser !== "function") throw new Error("A trusted Enclava appraiser is required");
+  const policy = typeof config.policy === "string" ? config.policy : new Uint8Array(config.policy);
+  const parsed = JSON.parse(typeof policy === "string" ? policy : new TextDecoder("utf-8", { fatal: true }).decode(policy));
+  const checks = parsed?.required_checks;
+  const digests = parsed?.target?.image_digests;
+  if (parsed?.schema_version !== "enclava-trust-policy-v1" || parsed?.transport?.require_tls_channel_spki !== true ||
+      !Array.isArray(digests) || digests.length !== 1 || !/^sha256:[0-9a-f]{64}$/.test(digests[0]) || !Array.isArray(checks) ||
+      checks.some(check => typeof check !== "string") || REQUIRED_CHECKS.some(check => !checks.includes(check))) {
+    throw new Error("Pinned Enclava policy must require TLS binding, one image digest, and all baseline checks");
+  }
+  const expectedDigest = digests[0];
+  const required = new Set<string>([...checks, "transport.tls_channel_spki"]);
+  const timeoutMs = duration(config.timeoutMs ?? 60_000, "request timeout", 1);
+  const proofTimeoutMs = duration(config.proofTimeoutMs ?? DEFAULT_ENCLAVA_FETCH_TIMEOUT_MS, "proof timeout", 1);
+  const failureTtlMs = duration(config.failureTtlMs ?? 5_000, "failure TTL", 0);
+
+  const readVerifiedIdentity = () => {
+    let identity: ReturnType<typeof resolveIdentity>;
+    try {
+      identity = resolveIdentity();
+    } catch (error) {
+      if (error instanceof ProviderPrewriteError) throw error;
+      throw new EnclavaProviderPrewriteError("ENCLAVA_IDENTITY_UNAVAILABLE", "No admitted Enclava identity in discovery", error);
+    }
+    let claim: ReturnType<typeof verifyEnclavaListing>;
+    let imageDigest: string;
+    try {
+      claim = verifyEnclavaListing(identity.announcement, coordinate, origin);
+      ({ imageDigest } = verifyEnclavaRelease(identity.release, claim.releaseId, releasePubkey, imageRepository));
+    } catch (error) {
+      throw new EnclavaProviderPrewriteError("ENCLAVA_IDENTITY_MISMATCH", "Enclava identity does not match the configured pins", error);
+    }
+    if (imageDigest !== expectedDigest) {
+      throw new EnclavaProviderPrewriteError("ENCLAVA_POLICY_MISMATCH", "Release image digest does not match pinned policy");
+    }
+    return claim;
+  };
+
+  // These functions must be stable for the attestation cache/deduplication key.
+  // Neither may capture the abort signal or budget of a sensitive request.
+  const fetchProof: typeof fetch = async (input, init) => {
+    const url = sameOriginUrl(input, origin);
+    const signal = init?.signal ?? AbortSignal.timeout(proofTimeoutMs);
+    const socket = await openSocket(url, ca, signal);
+    return send(socket, url, { method: "GET", headers: { accept: new Headers(init?.headers).get("accept") ?? "" },
+      limit: MAX_ENCLAVA_PROOF_BUNDLE_BYTES, rejectRedirect: true }, signal);
+  };
+  const boundedAppraiser: EnclavaAppraiser = async input => {
+    const deadline = performance.now() + proofTimeoutMs;
+    const signal = AbortSignal.timeout(proofTimeoutMs);
+    const appraisal = await inTime(Promise.resolve().then(() => appraiser(input)), signal);
+    if (performance.now() >= deadline) throw new Error("Enclava appraiser exceeded its proof budget");
+    return appraisal;
+  };
+
+  return async function providerFetch(input, init) {
+    const callerSignal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+    const startedAt = performance.now();
+    const deadline = new AbortController();
+    const timeout = new Error(`Enclava request exceeded its ${timeoutMs} ms headers budget`);
+    const timer = setTimeout(() => deadline.abort(timeout), timeoutMs);
+    timer.unref();
+    const signal = callerSignal ? AbortSignal.any([callerSignal, deadline.signal]) : deadline.signal;
+    const checkBudget = () => {
+      signal.throwIfAborted();
+      // A synchronous WASM appraisal can block the timer callback.
+      if (performance.now() - startedAt >= timeoutMs) throw timeout;
+    };
+    let socket: TLSSocket | undefined;
+    let submitted = false;
+    try {
+      signal.throwIfAborted();
+      const url = sameOriginUrl(input, origin);
+      if (init && (Object.keys(init).some(name => !FETCH_INIT_FIELDS.has(name)) || init.redirect === "follow" ||
+          init.body instanceof ReadableStream)) {
+        throw new Error("Unsupported fetch options or streaming init.body for the Enclava transport");
+      }
+      // A Request (e.g. the sealed EHBP payload) has a stream even when it
+      // originated from a finite byte buffer. Read it with a strict byte cap.
+      const outbound = new Request(input, { ...init, signal, redirect: "manual" });
+      if (outbound.method.toUpperCase() === "CONNECT") throw new Error("HTTP tunnels are unsupported");
+      const headers = outbound.headers;
+      const nominated = new Set(headers.get("connection")?.split(",").map(value => value.trim().toLowerCase()));
+      const wireHeaders: Record<string, string> = Object.create(null);
+      headers.forEach((value, name) => {
+        if (!HOP_HEADERS.test(name) && !nominated.has(name)) wireHeaders[name] = value;
+      });
+      const body = outbound.body ? await consumeRequestBody(outbound.body, signal, checkBudget) : undefined;
+      checkBudget();
+      const identity = readVerifiedIdentity();
+      checkBudget();
+      socket = await openSocket(url, ca, signal);
+      const cert = socket.getPeerX509Certificate();
+      if (!cert) throw new Error("TLS peer has no certificate");
+      const spki = await inTime(spkiSha256FromPeerCertificate(cert), signal);
+      const result = await inTime(attestEnclavaProvider({ origin, policy, channelSpkiSha256: spki,
+        appraiser: boundedAppraiser, fetchImpl: fetchProof, timeoutMs: proofTimeoutMs,
+        // CE-v1 does not expose a verified earliest evidence expiry. Share
+        // concurrent work but require a fresh proof for subsequent requests.
+        ttlMs: 0, failureTtlMs, dedupeInFlight: true,
+      }), signal);
+      const appraisal = result.appraisal;
+      if (appraisal.challenge_nonce !== result.challengeNonce || appraisal.target_origin !== origin ||
+          appraisal.bundle_sha256 !== result.bundleSha256 || appraisal.policy_sha256 !== result.policySha256 ||
+          !appraisal.checks || [...required].some(id => {
+            const found = appraisal.checks!.filter(check => check?.id === id);
+            return found.length !== 1 || found[0].outcome !== "PASS" ||
+              (id === "transport.tls_channel_spki" && (found[0].observed !== spki || found[0].expected !== spki));
+          })) throw new Error("Enclava appraisal lacks the required bindings or passing checks");
+      const response = await send(socket, url, {
+        method: outbound.method, headers: wireHeaders, body,
+        rejectRedirect: (init?.redirect ?? (input instanceof Request ? input.redirect : undefined)) === "error",
+        onHeaders: () => clearTimeout(timer),
+        beforeWrite: () => {
+          // Admission may have changed while waiting for appraisal. Read the
+          // current local state on the same stack as req.end(), without yielding.
+          const current = readVerifiedIdentity();
+          if (current.announcementId !== identity.announcementId || current.releaseId !== identity.releaseId) {
+            throw new EnclavaProviderPrewriteError("ENCLAVA_IDENTITY_MISMATCH", "Enclava identity changed during appraisal");
+          }
+          checkBudget();
+          submitted = true;
+        },
+      }, signal);
+      setAttestationMetadata(response, { bundle_sha256: result.bundleSha256, policy_sha256: result.policySha256,
+        channel_spki_sha256: spki });
+      socket = undefined; // The response body now owns cleanup.
+      return response;
+    } catch (error) {
+      if (callerSignal?.aborted && signal.reason === callerSignal.reason) {
+        const reason = callerSignal.reason;
+        if (submitted || !(reason instanceof ProviderDeadlineError)) throw reason;
+        error = reason;
+      }
+      if (submitted || error instanceof ProviderPrewriteError) throw error;
+      throw new EnclavaProviderPrewriteError("ENCLAVA_CHANNEL_UNVERIFIED", "Enclava request failed before sending provider bytes", error);
+    } finally {
+      clearTimeout(timer);
+      socket?.destroy();
+    }
+  };
+}
