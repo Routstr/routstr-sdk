@@ -30,7 +30,8 @@ import type { SdkStore } from "../storage/store";
 import { CashuSpender } from "../wallet/CashuSpender";
 import { BalanceManager } from "../wallet/BalanceManager";
 import { ProviderManager, completionCapFromBody } from "./ProviderManager";
-import { MODEL_PATH_HEADER, canonicalModelPath, modelPathCandidateKey, selectorModelId } from "../utils/modelPaths";
+import { MODEL_PATH_HEADER, canonicalModelPath, getNodeModelPathsForModel, modelPathCandidateKey, selectorModelId } from "../utils/modelPaths";
+import { isVeniceImageRoute, normalizeVeniceImageResponse, veniceImageRequest } from "./veniceImages";
 import type { ModelPathSatsPricing } from "../utils/modelPaths";
 import {
   ProviderError,
@@ -1436,6 +1437,29 @@ export class RoutstrClient {
       throw new DOMException("The operation was aborted.", "AbortError");
     }
 
+    // Translate per attempt: failover must keep the caller's original body
+    // and decide again using the next node's route, not the last one's dialect.
+    let native = !tinfoilEnabled ? veniceImageRequest(method, path, body) : undefined;
+    let wireHeaders = headers;
+    if (native) {
+      const pinned = this._findModelPathHeader(headers);
+      if (pinned !== undefined) {
+        if (!isVeniceImageRoute(pinned) || selectorModelId(pinned) !== native.model) native = undefined;
+      } else {
+        const routes = await awaitWithAbort(getNodeModelPathsForModel(baseUrl, native.model), signal);
+        const advertised = routes?.data.flatMap(entry => entry.paths) ?? [];
+        const match = advertised.find(route => selectorModelId(route.path) === native?.model);
+        // Don't override ranking on mixed nodes. Pin the verified route only
+        // for this wire attempt; SDK-controlled failover remains available.
+        if (match && advertised.every(route => isVeniceImageRoute(route.path))) {
+          wireHeaders = { ...headers, [MODEL_PATH_HEADER]: match.path };
+        } else {
+          native = undefined;
+        }
+      }
+    }
+    const wirePath = native?.path ?? path;
+
     // Local budgets for this attempt. `signal` from here on is the composed
     // one, so the fetch AND the body read are both bounded: a provider that
     // accepts the connection and then goes quiet no longer holds the request
@@ -1458,7 +1482,7 @@ export class RoutstrClient {
       // attempt, because a failover target publishes its own effort map.
       const attemptBody = tinfoilEnabled
         ? applyTinfoilReasoningEffort(body, params.selectedModel?.reasoning)
-        : body;
+        : native?.body ?? body;
       const requestBodyText =
         attemptBody === undefined || method === "GET"
           ? undefined
@@ -1475,14 +1499,15 @@ export class RoutstrClient {
       params.transportState.errorCode = undefined;
     }
     const attempt = await params.lifecycle?.beginAttempt({ baseUrl,
-      modelId: params.selectedModel?.id, modelPath: this._findModelPathHeader(params.baseHeaders),
+      modelId: params.selectedModel?.id, modelPath: this._findModelPathHeader(wireHeaders),
       kind: params.attemptKind });
     if (params.transportState) params.transportState.attemptId = attempt?.attemptId;
     params = { ...params, attemptKind: undefined, reservationWait: params.reservationWait ?? {} };
     let headersReceived = false;
+    let readingSuccessfulNativeResponse = false;
     const releaseHold = trackInFlight(providerKey(baseUrl, token), signal);
     try {
-      const url = `${baseUrl.replace(/\/$/, "")}${path}`;
+      const url = `${baseUrl.replace(/\/$/, "")}${wirePath}`;
       let requestLogId: string | undefined;
       try { requestLogId = await this.requestResponseLogSink?.logRequest?.({
         requestId: params.lifecycle?.requestId,
@@ -1490,9 +1515,9 @@ export class RoutstrClient {
         ordinal: attempt?.ordinal,
         method,
         url,
-        path,
+        path: wirePath,
         baseUrl,
-        headers,
+        headers: wireHeaders,
         body: attemptBody,
         rawBody: requestBodyText,
       }); } catch { this._log("ERROR", "Request response log sink failed"); }
@@ -1514,14 +1539,14 @@ export class RoutstrClient {
               url,
               {
                 method,
-                headers,
+                headers: wireHeaders,
                 body: requestBodyText,
                 signal: attemptSignal,
               }
             )
           : await fetch(url, {
               method,
-              headers,
+              headers: wireHeaders,
               body: requestBodyText,
               signal: attemptSignal,
             });
@@ -1699,6 +1724,15 @@ export class RoutstrClient {
         void this.requestResponseLogSink?.logResponseBody?.(requestLogId, response.clone());
       }
 
+      if (native) {
+        readingSuccessfulNativeResponse = true;
+        const normalized = await normalizeVeniceImageResponse(response);
+        if (normalized !== response) {
+          for (const key of Object.keys(response)) (normalized as any)[key] = (response as any)[key];
+          response = normalized;
+        }
+        readingSuccessfulNativeResponse = false;
+      }
       (response as any).releaseHold = releaseHold;
       // The response may still be streaming, so the deadline handle (and its
       // composed signal) must outlive this call: the per-chunk re-arm and the
@@ -1710,6 +1744,15 @@ export class RoutstrClient {
       return response;
     } catch (error: any) {
       releaseHold();
+      if (readingSuccessfulNativeResponse) {
+        // The node has already accepted the generation; never buy it again
+        // because the successful response could not be read.
+        deadline.dispose();
+        if (attempt) await params.lifecycle?.updateAttempt(attempt.attemptId, {
+          endedAt: Date.now(), outcome: "stream_error", failurePhase: "stream", errorType: error?.name,
+        });
+        throw error;
+      }
       if (attempt && !headersReceived) await params.lifecycle?.updateAttempt(attempt.attemptId, {
         endedAt: Date.now(), outcome: signal?.aborted || error?.name === "AbortError" ? "aborted" : "failed",
         failurePhase: "network", errorType: error?.name,

@@ -47,6 +47,12 @@
 - `scripts/routstr-daemon.ts` no longer accepts `--mode`; the daemon always
   runs in API-key mode.
 
+### Venice native image routing
+
+- Route image generations with native sizing options through Venice's native
+  endpoint when the model path is known to be Venice. Translate `n` to
+  `variants` and return the usual `data[].b64_json` response to callers.
+
 ## 0.5.2
 
 ### Provider session headers
