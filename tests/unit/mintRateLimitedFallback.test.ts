@@ -204,7 +204,7 @@ describe("RoutstrClient._handleErrorResponse — 503 cashu_mint_rate_limited", (
       { ...errorParams(BOOTSTRAP_TOKEN), pinnedProvider },
       BOOTSTRAP_TOKEN,
       503,
-      "req-503", // no X-Cashu refund header in apikeys mode
+      "req-503",
       RATE_LIMITED_BODY,
       0
     );

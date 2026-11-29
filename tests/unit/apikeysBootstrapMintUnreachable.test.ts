@@ -206,7 +206,7 @@ describe("RoutstrClient._handleErrorResponse — apikeys bootstrap, 503 mint_unr
       errorParams(BOOTSTRAP_TOKEN),
       BOOTSTRAP_TOKEN,
       503,
-      "req-503", // no x-cashu refund header for mint_unreachable
+      "req-503",
       MINT_UNREACHABLE_BODY,
       0
     );

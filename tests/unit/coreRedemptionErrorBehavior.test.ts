@@ -197,6 +197,14 @@ describe("RoutstrClient redemption recovery and provider failover", () => {
       const receive = vi
         .spyOn(client.getCashuSpender(), "receiveToken")
         .mockResolvedValue({ success: false, amount: 0, unit: "sat", message: "nope" });
+      // API-key recovery reads the provider balance and may call its refund
+      // endpoint. Keep the test on the unit boundary instead of real HTTP.
+      vi.spyOn(client.getBalanceManager(), "getTokenBalance").mockResolvedValue({
+        amount: 0, reserved: 0, unit: "sat", balanceUnknown: false,
+      } as any);
+      vi.spyOn(client.getBalanceManager(), "refundApiKey").mockResolvedValue({
+        success: false, message: "refund failed",
+      } as any);
       const token = `cashu_${code}`;
 
       const promise = (client as any)._handleErrorResponse(

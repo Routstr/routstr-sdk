@@ -291,7 +291,8 @@ async function main(): Promise<void> {
       0
     );
 
-    if (totalBalance <= 0) {
+    const storedProviderKey = storageAdapter.getApiKey(baseUrl);
+    if (totalBalance <= 0 && !storedProviderKey) {
       console.error(
         "Wallet balance is empty. Add a mint and fund it before running this script."
       );

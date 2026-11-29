@@ -6,11 +6,11 @@
  * handle-core-error-codes task:
  *
  * - `RoutstrClient._handleErrorResponse` detects `mint_error`, does NOT treat
- *   the token as spent (it was never consumed — the mint rejected the melt),
- *   lets the xcashu reclaim path restore the sats, skips the pointless refund
- *   against the same failing mint, fails over to the next provider, and
- *   throws `MintError` (not a generic `ProviderError`/`FailoverError`) when
- *   every provider is exhausted.
+ *   the credential as spent (it was never consumed — the mint rejected the
+ *   melt), lets the bootstrap-token recovery path restore the sats, skips the
+ *   pointless refund against the same failing mint, fails over to the next
+ *   provider, and throws `MintError` (not a generic
+ *   `ProviderError`/`FailoverError`) when every provider is exhausted.
  * - `MintError` class carries the base URL, 422 status, mint URL, stable
  *   code, parsed error, and request ID.
  */
@@ -238,6 +238,12 @@ describe("untrusted source mint failover", () => {
       "apikeys"
     );
     const spendSpy = vi.spyOn(client as any, "_spendToken");
+    vi.spyOn(client.getBalanceManager(), "getTokenBalance").mockResolvedValue({
+      amount: 0, reserved: 0, unit: "sat", balanceUnknown: false,
+    } as any);
+    vi.spyOn(client.getBalanceManager(), "refundApiKey").mockResolvedValue({
+      success: false, message: "refund failed",
+    } as any);
 
     await expect(
       (client as any)._handleErrorResponse(
@@ -252,7 +258,78 @@ describe("untrusted source mint failover", () => {
 
     expect(spendSpy).not.toHaveBeenCalled();
     expect(removedXcashu).toEqual([]);
+    // The failed bootstrap token never matched the stored canonical key, so
+    // that key must survive for the next request.
+    expect(storage.getApiKey(BASE_URL)?.key).toBe(API_KEY);
   });
+});
+
+describe("bootstrap mint retry", () => {
+  it.each([
+    ["cashu_foreign_mint_swap_failed", MINT_ERROR_BODY, 422],
+    ["cashu_untrusted_source_mint", UNTRUSTED_MINT_BODY, 400],
+  ])(
+    "recovers the bootstrap token and retries the selected mint's exclusion (%s)",
+    async (_code, errorBody, status) => {
+      const bootstrap = "cashu_bootstrap_token";
+      const { storage, removedApiKeys } = createStorage({
+        getApiKey: (baseUrl: string) =>
+          baseUrl === BASE_URL
+            ? { key: bootstrap, baseUrl: BASE_URL, balance: 100, lastUsed: null }
+            : null,
+      });
+      const client = new RoutstrClient(
+        createWallet(),
+        storage,
+        createDiscovery(),
+        "ERROR",
+        "apikeys"
+      );
+      vi.spyOn(client.getBalanceManager(), "getTokenBalance").mockResolvedValue({
+        amount: 100, reserved: 0, unit: "sat", balanceUnknown: false,
+      } as any);
+      vi.spyOn(client.getBalanceManager(), "refundApiKey").mockResolvedValue({
+        success: false, message: "refund failed",
+      } as any);
+      const spendSpy = vi.spyOn(client as any, "_spendToken").mockResolvedValue({
+        token: "cashu_fresh",
+        tokenBalance: 100,
+        tokenBalanceUnit: "sat",
+        tokenBalanceUnknown: false,
+        selectedMintUrl: FALLBACK_MINT_URL,
+      });
+      const requestSpy = vi
+        .spyOn(client as any, "_makeRequest")
+        .mockResolvedValue(new Response("ok", { status: 200 }));
+
+      const response = await (client as any)._handleErrorResponse(
+        { ...errorParams(bootstrap), selectedMintUrl: SECOND_MINT_URL },
+        bootstrap,
+        status,
+        "req-mint-retry",
+        errorBody,
+        0
+      );
+
+      expect(response.status).toBe(200);
+      // The selected mint is what failed; the default mint must not be
+      // excluded in its place.
+      expect(spendSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          baseUrl: BASE_URL,
+          excludeMints: [SECOND_MINT_URL],
+        })
+      );
+      expect(requestSpy).toHaveBeenCalledOnce();
+      expect(requestSpy.mock.calls[0][0]).toMatchObject({
+        baseUrl: BASE_URL,
+        token: "cashu_fresh",
+        excludeMints: [SECOND_MINT_URL],
+      });
+      // Successful recovery of the bootstrap credential removes that key.
+      expect(removedApiKeys).toEqual([BASE_URL]);
+    }
+  );
 });
 
 describe("MintError class", () => {
