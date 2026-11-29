@@ -970,12 +970,18 @@ export class BalanceManager {
     }
   }
 
-  private async _clearSettledTopUp(baseUrl: string, token: string, requestId?: string): Promise<void> {
+  private async _clearSettledTopUp(baseUrl: string, token: string, requestId?: string, wasDispatched = true): Promise<void> {
     try {
       this.storageAdapter.removeXcashuToken(baseUrl, token);
       this._setTopUpPending(baseUrl, token, false);
       await this.storageAdapter.flush?.();
     } catch (error) {
+      if (!wasDispatched) {
+        // No provider mutation and the wallet has the proofs again. Do not
+        // recreate a payment quarantine for an unsent local storage failure.
+        this.logger.error("Could not durably clear unsent top-up token", error);
+        return;
+      }
       // The payment/recovery already settled. Keep funding closed until the
       // ledger can be reconciled; do not re-submit or try to receive again.
       try {
@@ -1062,7 +1068,10 @@ export class BalanceManager {
       const operationId = this._beginProviderWalletOperation(options.baseUrl, "topup");
       let skipped = false;
       try {
-        return await this._topUpImpl({ ...options, amount });
+        return await this._topUpImpl({
+          baseUrl: options.baseUrl, mintUrl: options.mintUrl, token: options.token, amount, signal: options.signal,
+          ...(options.maxDepositSats === undefined ? {} : { maxDepositSats: options.maxDepositSats }),
+        });
       } catch (error) {
         skipped = error instanceof ProviderPrewriteError;
         throw error;
@@ -1324,7 +1333,7 @@ export class BalanceManager {
       this.logger.log(`topup error for ${baseUrl}: ${error}`);
       if (cashuToken) {
         if (await this._recoverFailedTopUp(cashuToken)) {
-          await this._clearSettledTopUp(baseUrl, cashuToken, requestId);
+          await this._clearSettledTopUp(baseUrl, cashuToken, requestId, dispatchPossible && !(error instanceof ProviderPrewriteError));
         } else if (dispatchPossible && !(error instanceof ProviderPrewriteError)) {
           throw new ProviderTopUpUnresolvedError(baseUrl, requestId);
         } else {
