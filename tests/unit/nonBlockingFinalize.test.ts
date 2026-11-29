@@ -36,7 +36,6 @@ function deferred<T>(): Deferred<T> {
 
 function makeClient(options: { balanceRead?: Deferred<any> } = {}) {
   const c: any = Object.create(RoutstrClient.prototype);
-  c.mode = "apikeys";
   c.logger = { log() {}, warn() {}, error() {}, child() { return this; } };
 
   const rows: any[] = [];
@@ -62,8 +61,6 @@ function makeClient(options: { balanceRead?: Deferred<any> } = {}) {
     response: new Response(answerBody, { headers: JSON_HEADERS }),
     tokenUsed: KEY,
     baseUrlUsed: baseUrl,
-    tokenBalanceInSats: 200,
-    tokenBalanceUnknown: false,
     modelId: "some-model",
     clientApiKey: undefined,
     usagePromise: Promise.resolve({}),
@@ -134,24 +131,6 @@ describe("non-streaming accounting is not on the response path", () => {
     expect(await response.finalize()).toBe(0);
     expect(rows[0].satsCost).toBe(0);
     expect(rows[0]).not.toHaveProperty("reportedSatsCost");
-  });
-
-  it("keeps xcashu refund-based accounting unchanged", async () => {
-    const { client, rows } = makeClient();
-    client.mode = "xcashu";
-    client.cashuSpender = { receiveToken: vi.fn(async () => ({ success: true, amount: 150, unit: "sat" })) };
-    client.storageAdapter.removeXcashuToken = vi.fn();
-    const prepare = client._prepareRoutedRequestWithMintFailover.getMockImplementation()!;
-    client._prepareRoutedRequestWithMintFailover.mockImplementation(async () => {
-      const result = await prepare();
-      result.response.headers.set("x-cashu", "refund-token");
-      return result;
-    });
-    const response = await client.routeRequest(params);
-    expect(await response.finalize()).toBe(50); // 200 deposited minus 150 refunded
-    expect(rows[0].satsCost).toBe(50); // refund, not body cost 0.125
-    expect(client.balanceManager.getTokenBalance).not.toHaveBeenCalled();
-    expect(client.cashuSpender.receiveToken).toHaveBeenCalledWith("refund-token");
   });
 
   it("leaves the body untouched for the caller, and still accounts from it", async () => {

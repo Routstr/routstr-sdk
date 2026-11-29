@@ -150,7 +150,7 @@ function makeClient(discovery?: DiscoveryAdapter) {
     createStorage(),
     discovery ?? createDiscovery(),
     "ERROR",
-    "xcashu"
+    "apikeys"
   );
 }
 
@@ -190,7 +190,6 @@ describe("RoutstrClient pinned model-path failover", () => {
         TOKEN,
         404,
         "req-1",
-        undefined,
         INVALID_MODEL_PATH_BODY
       )
     ).rejects.toThrow();
@@ -211,7 +210,6 @@ describe("RoutstrClient pinned model-path failover", () => {
         TOKEN,
         404,
         "req-1",
-        undefined,
         INVALID_MODEL_PATH_BODY
       )
     ).rejects.toThrow();
@@ -259,7 +257,6 @@ describe("RoutstrClient pinned model-path failover", () => {
       TOKEN,
       404,
       "req-1",
-      undefined,
       INVALID_MODEL_PATH_BODY
     );
 
@@ -331,7 +328,6 @@ describe("RoutstrClient pinned model-path failover", () => {
       TOKEN,
       404,
       "req-1",
-      undefined,
       INVALID_MODEL_PATH_BODY
     );
 
@@ -356,7 +352,6 @@ describe("RoutstrClient pinned model-path failover", () => {
         TOKEN,
         404,
         "req-1",
-        undefined,
         INVALID_MODEL_PATH_BODY
       )
     ).rejects.toThrow();
@@ -401,7 +396,6 @@ describe("RoutstrClient pinned model-path failover", () => {
       TOKEN,
       402,
       "req-1",
-      undefined,
       JSON.stringify({
         error:
           "Insufficient credit on credit id 38b602db: this request requires a minimum balance of $0.0104 and your current balance is -$0.0004",
@@ -441,7 +435,6 @@ describe("RoutstrClient pinned model-path failover", () => {
         TOKEN,
         404,
         "req-1",
-        undefined,
         INVALID_MODEL_PATH_BODY
       )
     ).rejects.toThrow();
@@ -461,9 +454,9 @@ describe("RoutstrClient pinned model-path failover", () => {
     (client as any).walletAdapter.getBalances = async () => ({
       [MINT_URL]: 500,
     });
-    // The xcashu recovery preamble only reclaims tokens with a `cashu`
-    // prefix (RoutstrClient._handleErrorResponse), so the mocked spend must
-    // return one — like the real _spendToken does.
+    // The bootstrap-token recovery preamble only reclaims credentials with a
+    // `cashu` prefix (RoutstrClient._handleErrorResponse), so the mocked spend
+    // must return one — like a fresh API-key deposit does.
     vi.spyOn(client as any, "_spendToken").mockImplementation(async (params) => ({
       token: params.baseUrl === BASE_URL ? "cashu_first_token" : "cashu_fresh_token",
       selectedMintUrl: MINT_URL,
@@ -539,10 +532,13 @@ describe("RoutstrClient pinned model-path failover", () => {
     for (const headers of [firstHeaders, secondHeaders]) {
       expect(headers.get("x-session-id")).toBe("stable-session");
       expect(headers.get("x-client-request-id")).toBe("caller-request-id");
-      expect(headers.has("authorization")).toBe(false);
+      // The caller's Authorization never replaces the SDK payment credential.
+      expect(headers.get("authorization")).not.toContain("caller-key");
     }
-    expect(firstHeaders.get("x-cashu")).toBe("cashu_first_token");
-    expect(secondHeaders.get("x-cashu")).toBe("cashu_fresh_token");
+    expect(firstHeaders.get("authorization")).toBe("Bearer cashu_first_token");
+    expect(secondHeaders.get("authorization")).toBe("Bearer cashu_fresh_token");
+    expect(firstHeaders.has("x-cashu")).toBe(false);
+    expect(secondHeaders.has("x-cashu")).toBe(false);
     // The failed node's selector is never forwarded; the retry pins the new
     // node's own selector.
     expect(secondHeaders.get("x-routstr-model-path")).toBe(NEXT_SELECTOR);
@@ -922,7 +918,6 @@ describe("RoutstrClient pinned model-path failover", () => {
         TOKEN,
         404,
         "req-1",
-        undefined,
         INVALID_MODEL_PATH_BODY
       )
     ).rejects.toThrow();

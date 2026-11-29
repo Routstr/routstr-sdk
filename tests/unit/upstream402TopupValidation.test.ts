@@ -126,7 +126,6 @@ async function handle402(client: RoutstrClient, body: string, retryCount = 0) {
     API_KEY,
     402,
     "req-402",
-    undefined,
     body,
     retryCount
   );
@@ -260,7 +259,6 @@ describe("RoutstrClient 402 top-up validation", () => {
       API_KEY,
       402,
       "req-402",
-      undefined,
       localInsufficientBalanceBody,
       0
     );
@@ -671,7 +669,7 @@ describe("RoutstrClient 402 top-up validation", () => {
       ...params,
       baseHeaders: {"x-routstr-model-path": "old-path"},
       autoModelPath: {selector: "old-path"},
-    }, API_KEY, 402, "req-402", undefined, localInsufficientBalanceBody, 0);
+    }, API_KEY, 402, "req-402", localInsufficientBalanceBody, 0);
     expect(response.status).toBe(200);
     expect(request).toHaveBeenCalledWith(expect.objectContaining({
       baseUrl: last, baseHeaders: {"x-routstr-model-path": "last-path"},

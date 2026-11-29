@@ -27,6 +27,22 @@
   with `ProviderError`; it fails over, since the key is preserved and a later sweep
   can reclaim the payout.
 
+### Removed the per-request `X-Cashu` payment mode
+
+- `RoutstrClient` no longer spends a fresh Cashu token per request or sends the
+  `X-Cashu` header. Requests always settle with the provider's API key.
+- Removed the xcashu error-recovery path: reading `x-cashu` refund headers,
+  receiving refund proofs before failing over, and the xcashu-only
+  `token_already_spent` / credential-purge branches. Bootstrap-token recovery
+  (a stored `cashu…` credential) still runs in API-key mode.
+- `mode` is now a deprecated single-value argument (`"apikeys"`); `getMode()`
+  always returns `"apikeys"`. Passing `"xcashu"` is a type error.
+- The `xcashuTokens` store and `refundXcashuTokens` sweep remain: API-key mode
+  still uses them as its outgoing-token ledger for bootstrap deposits and
+  top-ups, and they recover IOUs left by older xcashu-mode clients.
+- `scripts/routstr-daemon.ts` no longer accepts `--mode`; the daemon always
+  runs in API-key mode.
+
 ## 0.5.2
 
 ### Provider session headers

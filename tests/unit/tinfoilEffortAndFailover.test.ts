@@ -390,7 +390,6 @@ describe("_handleErrorResponse Tinfoil failover effort mapping", () => {
       KEY,
       400,
       "req-400",
-      undefined,
       upstreamBody,
       0,
     );

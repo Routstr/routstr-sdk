@@ -99,23 +99,6 @@ describe("payment recovery foreground deadline", () => {
     expect(ctx.receiveToken).toHaveBeenCalledTimes(1);
   });
 
-  it("preserves distinct refund proofs even when already aborted", async () => {
-    const ctx = setup();
-    const controller = new AbortController(); controller.abort();
-    const flush = gate<void>();
-    vi.mocked(ctx.storage.flush!).mockReturnValueOnce(flush.promise);
-    const client = Object.create(RoutstrClient.prototype);
-    client.mode = "xcashu";
-    client.cashuSpender = ctx.spender;
-    client.storageAdapter = ctx.storage;
-    const params = { signal: controller.signal, baseUrl, token: xcashu.token };
-    await expect(client._handleErrorResponse(params, xcashu.token, 500, undefined, "cashu-refund")).rejects.toMatchObject({ name: "AbortError" });
-    expect(ctx.storage.getCachedReceiveTokens()).toMatchObject([{ token: "cashu-refund", cleanup: [xcashu] }]);
-    expect(ctx.storage.flush).toHaveBeenCalledOnce();
-    expect(ctx.receiveToken).not.toHaveBeenCalled();
-    flush.resolve();
-  });
-
   it.each(["cashu-refund", xcashu.token])("cleans up the original IOU when a cached retry succeeds after restart (%s)", async (refund) => {
     const driver = createMemoryDriver({});
     const initial = createSdkStore({ driver });
@@ -229,5 +212,117 @@ describe("payment recovery foreground deadline", () => {
     await expect(client._handleErrorResponse({ signal: controller.signal }, "cashu-test", -1)).rejects.toMatchObject({ name: "AbortError" });
     expect(spend).not.toHaveBeenCalled();
     expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it("does not fund or dispatch when a pending bootstrap receive is aborted", async () => {
+    const ctx = setup();
+    const client = Object.create(RoutstrClient.prototype) as any;
+    client.cashuSpender = ctx.spender;
+    client.storageAdapter = ctx.storage;
+    client._log = () => {};
+    const spend = vi.fn();
+    const dispatch = vi.fn();
+    client._spendToken = spend;
+    client._makeRequest = dispatch;
+    const controller = new AbortController();
+    const params = {
+      signal: controller.signal,
+      baseUrl,
+      token: "cashu-bootstrap",
+      mintUrl: "https://mint.example",
+      path: "/v1/chat/completions",
+      method: "POST",
+      body: {},
+      headers: {},
+      baseHeaders: {},
+    };
+
+    const pending = client._handleErrorResponse(
+      params,
+      "cashu-bootstrap",
+      500,
+      "req-abort-during-recovery",
+      "{}",
+      0
+    );
+    await vi.waitFor(() => expect(ctx.receiveToken).toHaveBeenCalledTimes(1));
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    expect(spend).not.toHaveBeenCalled();
+    expect(dispatch).not.toHaveBeenCalled();
+    // The proofs stay cached for a later sweep; the abort did not discard them.
+    expect(ctx.storage.getCachedReceiveTokens()).toHaveLength(1);
+  });
+
+  it("keeps a timed-out bootstrap receive pending and fails over without a mint retry", async () => {
+    vi.useFakeTimers();
+    const ctx = setup();
+    const nextUrl = "https://next.example/";
+    const mint = "https://mint.example";
+    const model = {
+      id: "gpt-4o-mini",
+      name: "GPT-4o Mini",
+      sats_pricing: { prompt: 1, completion: 1, max_cost: 100 },
+    } as any;
+    const client = Object.create(RoutstrClient.prototype) as any;
+    client.cashuSpender = ctx.spender;
+    client.storageAdapter = ctx.storage;
+    client.walletAdapter = {
+      getBalances: async () => ({ [mint]: 1000 }),
+      getMintUnits: () => ({}),
+      getActiveMintUrl: () => mint,
+    };
+    client.discoveryAdapter = { getModelIdMappings: () => undefined };
+    client._log = () => {};
+    client.providerManager = {
+      markFailed: vi.fn(),
+      findNextBestProvider: vi.fn(() => nextUrl),
+      getModelForProvider: vi.fn(async () => model),
+      getRequiredSatsForModel: vi.fn(() => 100),
+      getModelPathProviderRanking: vi.fn(async () => []),
+    };
+    const spend = vi.fn(async () => ({
+      token: "cashu-fresh",
+      tokenBalance: 100,
+      tokenBalanceUnit: "sat",
+      tokenBalanceUnknown: false,
+    }));
+    const dispatch = vi.fn(async () => new Response("ok", { status: 200 }));
+    client._spendToken = spend;
+    client._makeRequest = dispatch;
+    client._withAuthAndTinfoilHeaders = () => ({});
+    const params = {
+      baseUrl,
+      token: "cashu-bootstrap",
+      mintUrl: mint,
+      path: "/v1/chat/completions",
+      method: "POST",
+      body: {},
+      headers: {},
+      baseHeaders: {},
+      requiredSats: 100,
+      selectedModel: model,
+    };
+
+    const pending = client._handleErrorResponse(
+      params,
+      "cashu-bootstrap",
+      500,
+      "req-timeout-recovery",
+      "{}",
+      0
+    );
+    await vi.advanceTimersByTimeAsync(10_000);
+    const response = await pending;
+
+    expect(response.status).toBe(200);
+    // No same-provider mint retry: every spend omits the exclusion list.
+    for (const [options] of spend.mock.calls) {
+      expect((options as any).excludeMints).toBeUndefined();
+    }
+    expect(dispatch).toHaveBeenCalledOnce();
+    expect(dispatch.mock.calls[0][0].baseUrl).toBe(nextUrl);
+    // Recovery remains pending rather than being discarded on timeout.
+    expect(ctx.storage.getCachedReceiveTokens()).toHaveLength(1);
   });
 });

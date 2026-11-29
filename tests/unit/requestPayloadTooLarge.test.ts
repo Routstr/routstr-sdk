@@ -134,7 +134,6 @@ async function handle413(
     API_KEY,
     413,
     "req-413",
-    undefined,
     body
   );
 }
@@ -219,14 +218,14 @@ describe("_handleErrorResponse with an oversized body", () => {
     const makeRequest = vi.spyOn(client as any, "_makeRequest").mockImplementation(
       async (next: any) => next.baseUrl === OTHER_URL
         ? (client as any)._handleErrorResponse(
-            next, next.token, 413, undefined, undefined, NGINX_BODY
+            next, next.token, 413, undefined, NGINX_BODY
           )
         : new Response("{}", { status: 200 })
     );
 
     const response = await (client as any)._handleErrorResponse(
       { ...params, autoModelPath: initial, baseHeaders: { "x-routstr-model-path": initial.selector } },
-      API_KEY, 413, undefined, undefined, CORE_BYTE_LIMIT_BODY, 0,
+      API_KEY, 413, undefined, CORE_BYTE_LIMIT_BODY, 0,
       { status: 413, headers: scope ? { "x-routstr-error-scope": scope } : {} }
     );
 

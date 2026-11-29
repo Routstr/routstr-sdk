@@ -51,7 +51,9 @@ export async function beginRequestLifecycle(
     clientId: options.clientId,
     callerRequestId: options.callerRequestId,
     stream: options.stream,
-    mode: options.mode,
+    // The deprecated `mode` input is ignored: every new row settles with an
+    // API key. Historical rows may still carry `"xcashu"`.
+    mode: "apikeys",
     startedAt: now,
     updatedAt: now,
     outcome: "in_progress",

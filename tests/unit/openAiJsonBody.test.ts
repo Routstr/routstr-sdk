@@ -12,7 +12,6 @@ import { RoutstrClient } from "../../client/RoutstrClient";
  */
 async function prepare(path: string, body: unknown) {
   const client = Object.create(RoutstrClient.prototype) as any;
-  client.mode = "xcashu";
   client._checkBalance = vi.fn().mockResolvedValue(undefined);
   client._log = vi.fn();
   client.providerManager = { getModelForProvider: vi.fn().mockResolvedValue(null) };

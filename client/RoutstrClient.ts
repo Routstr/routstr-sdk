@@ -20,6 +20,7 @@ import type { Model } from "../core/types";
 import { consoleLogger } from "../core/types";
 import { redactCredentials } from "../core/redact";
 import type {
+  RecoveryCredential,
   WalletAdapter,
   StorageAdapter,
 } from "../wallet/interfaces";
@@ -98,7 +99,12 @@ import { isOpenAiJsonBodyPath } from "../utils/openAiEndpoints";
  * RoutstrClient is the main SDK entry point
  */
 export type AlertLevel = "max" | "min";
-export type RoutstrClientMode = "xcashu" | "apikeys";
+/**
+ * @deprecated The client always settles with API keys. The `"xcashu"`
+ * per-request mode was removed; the alias remains so existing call sites
+ * still typecheck while they drop the argument.
+ */
+export type RoutstrClientMode = "apikeys";
 export type DebugLevel = "DEBUG" | "WARN" | "ERROR";
 
 const TOPUP_MARGIN = 1.4;
@@ -394,8 +400,7 @@ function rewrapRoutstrResponse(
   for (const key of [
     "requestId", "nodeRequestId", "upstreamResponseId", "satsSpent", "usage",
     "usageEntryId", "usagePromise", "baseUrl", "token", "selectedMintUrl",
-    "requestResponseLogId", "lifecycleAttemptId", "initialTokenBalanceInSats",
-    "initialTokenBalanceUnknown", "passthrough", "streamError",
+    "requestResponseLogId", "lifecycleAttemptId", "passthrough", "streamError",
   ]) {
     Object.defineProperty(target, key, {
       configurable: true,
@@ -512,7 +517,6 @@ export class RoutstrClient {
   private balanceManager: BalanceManager;
   private providerManager: ProviderManager;
   private alertLevel: AlertLevel;
-  private mode: RoutstrClientMode;
   private debugLevel: DebugLevel = "WARN";
   private usageTrackingDriver?: UsageTrackingDriver;
   private requestLifecycleDriver?: RequestLifecycleDriver;
@@ -532,7 +536,8 @@ export class RoutstrClient {
     private storageAdapter: StorageAdapter,
     private discoveryAdapter: DiscoveryAdapter,
     alertLevel: AlertLevel,
-    mode: RoutstrClientMode = "xcashu",
+    /** @deprecated Only `"apikeys"` is accepted; kept for signature compatibility. */
+    _mode: RoutstrClientMode = "apikeys",
     options: RoutstrClientConfig = {}
   ) {
     this.logger = (options.logger ?? consoleLogger).child("RoutstrClient");
@@ -551,7 +556,6 @@ export class RoutstrClient {
       this.logger
     );
     this.alertLevel = alertLevel;
-    this.mode = mode;
     this.usageTrackingDriver = options.usageTrackingDriver;
     this.requestLifecycleDriver = options.requestLifecycleDriver;
     this.sdkStore = options.sdkStore;
@@ -565,10 +569,10 @@ export class RoutstrClient {
   }
 
   /**
-   * Get the current client mode
+   * @deprecated The client has a single payment mode.
    */
   getMode(): RoutstrClientMode {
-    return this.mode;
+    return "apikeys";
   }
 
   /** The configured lifecycle driver, for wrappers creating an ingress context. */
@@ -649,7 +653,7 @@ export class RoutstrClient {
     const lifecycle = params.lifecycle ?? (params.trackLifecycle !== false && eligible
       ? await beginRequestLifecycle({ driver: params.requestLifecycleDriver ?? this.requestLifecycleDriver,
           method: params.method, path: params.path, modelId: params.modelId,
-          stream: Boolean((params.body as any)?.stream), mode: this.mode, logger: this.logger })
+          stream: Boolean((params.body as any)?.stream), mode: "apikeys", logger: this.logger })
       : undefined);
     const controller = new AbortController();
     const abort = () => controller.abort(params.signal?.reason);
@@ -859,7 +863,6 @@ export class RoutstrClient {
         const satsSpent = await this._handlePostResponseBalanceUpdate({
           token: prepared.tokenUsed,
           baseUrl: prepared.baseUrlUsed,
-          initialTokenBalance: prepared.tokenBalanceInSats,
           response: accountingResponse,
           responseBody: jsonBody,
           modelId: prepared.modelId,
@@ -1003,8 +1006,6 @@ export class RoutstrClient {
     response: Response;
     tokenUsed: string;
     baseUrlUsed: string;
-    tokenBalanceInSats: number;
-    tokenBalanceUnknown: boolean;
     modelId?: string;
     capturedUsage?: UsageTrackingData;
     capturedResponseId?: string;
@@ -1099,7 +1100,7 @@ export class RoutstrClient {
     // failover is disabled for caller-pinned requests in _handleErrorResponse.
     // An SDK auto-pin (params.autoModelPath) may fail over, with the selector
     // swapped for one the next node advertised.
-    // Never spread incoming headers: Authorization, X-Cashu, cookies, etc. belong
+    // Never spread incoming headers: Authorization, cookies, etc. belong
     // to the caller, not the upstream payment connection.
     const baseHeaders = this._buildBaseHeaders();
     const modelPathSelector = this._findModelPathHeader(headers);
@@ -1255,24 +1256,8 @@ export class RoutstrClient {
     });
 
     try {
-      let tokenBalanceInSats = getBalanceInSats(tokenBalance, tokenBalanceUnit);
-      let initialTokenBalanceUnknown = tokenBalanceUnknown;
       const baseUrlUsed = (response as any).baseUrl || baseUrl;
       const tokenUsed = (response as any).token || token;
-
-      // If failover occurred, use the initial balance captured when the
-      // failover token was created. Do not query here: by the time fetch returns,
-      // the provider may already have charged the request.
-      if (baseUrlUsed !== baseUrl || tokenUsed !== token) {
-        if (typeof (response as any).initialTokenBalanceInSats === "number") {
-          tokenBalanceInSats = (response as any).initialTokenBalanceInSats;
-          initialTokenBalanceUnknown = Boolean(
-            (response as any).initialTokenBalanceUnknown
-          );
-        } else {
-          initialTokenBalanceUnknown = true;
-        }
-      }
 
       const contentType = response.headers.get("content-type") || "";
       let processedResponse = response;
@@ -1345,8 +1330,6 @@ export class RoutstrClient {
         response: processedResponse,
         tokenUsed,
         baseUrlUsed,
-        tokenBalanceInSats,
-        tokenBalanceUnknown: initialTokenBalanceUnknown,
         modelId,
         capturedUsage,
         capturedResponseId,
@@ -1516,7 +1499,7 @@ export class RoutstrClient {
 
       if (attempt) await params.lifecycle?.updateAttempt(attempt.attemptId, { requestLogId });
 
-      // Request headers contain bearer credentials / x-cashu tokens. The
+      // Request headers contain bearer payment credentials. The
       // request-response sink has its own header redaction; do not log raw headers.
 
       let response: Response;
@@ -1628,8 +1611,6 @@ export class RoutstrClient {
         });
         await params.lifecycle?.event("response_received", { httpStatus: response.status }, { attemptId: attempt.attemptId, baseUrl });
       }
-      if (this.mode === "xcashu") this._log("DEBUG", "response,", response);
-
       (response as any).baseUrl = baseUrl;
       (response as any).token = token;
       (response as any).selectedMintUrl = params.selectedMintUrl;
@@ -1683,9 +1664,6 @@ export class RoutstrClient {
           token,
           response.status,
           requestId,
-          this.mode === "xcashu"
-            ? (response.headers.get("x-cashu") ?? undefined)
-            : undefined,
           bodyText,
           params.retryCount ?? 0,
           upstream
@@ -1764,15 +1742,14 @@ export class RoutstrClient {
         });
         deadline.dispose();
         // Deliberately the same status -1 path as a network failure, so the
-        // existing recovery semantics apply unchanged: in xcashu mode that
-        // includes trying to reclaim the token, exactly as a socket reset
-        // already did. A local deadline is a transport failure, not a new
-        // failure class, so it must not invent new financial handling.
+        // existing recovery semantics apply unchanged, including trying to
+        // reclaim a bootstrap token, exactly as a socket reset already did.
+        // A local deadline is a transport failure, not a new failure class,
+        // so it must not invent new financial handling.
         return await this._handleErrorResponse(
           params,
           token,
           -1, // same as a network failure: no HTTP status was produced
-          undefined,
           undefined,
           transportMessage,
           params.retryCount ?? 0
@@ -1826,7 +1803,6 @@ export class RoutstrClient {
           params,
           token,
           -1, // just for Network Error to skip all statuses
-          undefined,
           undefined,
           transportMessage,
           params.retryCount ?? 0
@@ -1998,20 +1974,15 @@ export class RoutstrClient {
     token: string,
     status: number,
     requestId?: string,
-    xCashuRefundToken?: string,
     responseBody?: string,
     retryCount: number = 0,
     upstream?: UpstreamEnvelope
   ): Promise<Response> {
-    const recoveryCredential = { mode: this.mode, baseUrl: params.baseUrl, token: params.token };
-    // Preserve the only recoverable proofs even after disconnect, but don't
-    // make a cancelled request wait for storage. No mint receive starts here.
-    if (params.signal?.aborted && xCashuRefundToken) {
-      this.cashuSpender.cacheReceiveToken(xCashuRefundToken, recoveryCredential);
-      void Promise.resolve().then(() => this.storageAdapter.flush?.()).catch(() => {
-        this._log("WARN", "[RoutstrClient] Could not flush cached refund proofs after cancellation");
-      });
-    }
+    const recoveryCredential: RecoveryCredential = {
+      mode: "apikeys",
+      baseUrl: params.baseUrl,
+      token: params.token,
+    };
     throwIfFundingAborted(params.signal);
     const MAX_RETRIES_PER_PROVIDER = 2;
     const { path, method, body, selectedModel, baseUrl, mintUrl } = params;
@@ -2051,14 +2022,13 @@ export class RoutstrClient {
     // routstr-core's own API-key balance error authorizes a top-up. It is a
     // local wallet condition, so the provider must not be cooled down for it.
     const localWalletShortfall =
-      this.mode === "apikeys" &&
       status === 402 &&
       parsedError.type === CoreErrorType.INSUFFICIENT_QUOTA &&
       parsedError.code === CoreErrorCode.INSUFFICIENT_BALANCE;
 
     this._log(
       "DEBUG",
-      `[RoutstrClient] _handleErrorResponse: status=${status}, baseUrl=${baseUrl}, mode=${this.mode}, token=${REDACTED_CREDENTIAL}, requestId=${resolvedRequestId}, errorType=${parsedError.type ?? "unknown"}, errorCode=${parsedError.code ?? "unknown"}, errorMessage=${errorMessage}`
+      `[RoutstrClient] _handleErrorResponse: status=${status}, baseUrl=${baseUrl}, token=${REDACTED_CREDENTIAL}, requestId=${resolvedRequestId}, errorType=${parsedError.type ?? "unknown"}, errorCode=${parsedError.code ?? "unknown"}, errorMessage=${errorMessage}`
     );
 
     // Missing metadata also takes this protective fallback. This is a heuristic:
@@ -2090,7 +2060,7 @@ export class RoutstrClient {
     if (aggregateFailure) {
       const message = redactCredentials(
         parsedError.message ?? (status === -1 ? "Network request failed" : `Upstream returned HTTP ${status}`),
-        [params.token, xCashuRefundToken]
+        [params.token]
       );
       // Machine-readable labels are part of the upstream error contract.
       const type = parsedError.type;
@@ -2115,80 +2085,35 @@ export class RoutstrClient {
     }
 
     // ── Handle token_already_spent ────────────────────────────────────
-    // The token is permanently spent — core deliberately withholds the
-    // X-Cashu refund header for this case. Don't attempt refund/receive
-    // (the token is gone), just clean up storage and failover.
+    // The token is permanently spent. Don't attempt refund/receive (the
+    // token is gone), just clean up storage and failover.
     if (parsedError.type === CoreErrorType.TOKEN_ALREADY_SPENT) {
       this._log(
         "WARN",
-        `[RoutstrClient] _handleErrorResponse: token_already_spent detected for ${baseUrl}, mode=${this.mode}, cleaning up and failing over`
+        `[RoutstrClient] _handleErrorResponse: token_already_spent detected for ${baseUrl}, cleaning up and failing over`
       );
-      if (this.mode === "xcashu") {
-        // Remove the spent xcashu IOU so future refund sweeps don't keep
-        // retrying a permanently-spent token.
-        this.storageAdapter.removeXcashuToken(baseUrl, params.token);
-      } else if (this.mode === "apikeys") {
-        // Only remove the key that actually failed. Another concurrent request
-        // may already have replaced the bootstrap Cashu token with the
-        // provider's canonical API key while this response was in flight.
-        const storedApiKey = this.storageAdapter.getApiKey(baseUrl);
-        if (storedApiKey?.key === params.token) {
-          this._removeApiKeyUnlessRefundPending(baseUrl);
-        } else if (storedApiKey) {
-          this._log(
-            "DEBUG",
-            `[RoutstrClient] _handleErrorResponse: preserving replacement API key for ${baseUrl}; spent response belongs to an older key`
-          );
-        }
+      // Only remove the key that actually failed. Another concurrent request
+      // may already have replaced the bootstrap Cashu token with the
+      // provider's canonical API key while this response was in flight.
+      const storedApiKey = this.storageAdapter.getApiKey(baseUrl);
+      if (storedApiKey?.key === params.token) {
+        this._removeApiKeyUnlessRefundPending(baseUrl);
+      } else if (storedApiKey) {
+        this._log(
+          "DEBUG",
+          `[RoutstrClient] _handleErrorResponse: preserving replacement API key for ${baseUrl}; spent response belongs to an older key`
+        );
       }
       tryNextProvider = true;
     }
 
-    // ── Reclaim sats: try the refund token FIRST, then fall back to the ──
-    // original token. This avoids a wasted mint round-trip when the node
-    // already consumed the proofs (the common upstream_error case) and
-    // prevents double-receiving when both are somehow valid.
-    // Skipped entirely for token_already_spent (handled above).
-    let refundReceived = false;
+    // ── Reclaim sats from a bootstrap Cashu credential ─────────────────
+    // API-key mode stores the provider's bootstrap token until its canonical
+    // key is swapped in. If the request failed, receive those proofs back
+    // before failing over. Skipped for token_already_spent above.
     let recoveryPending = false;
 
-    if (!tryNextProvider && this.mode === "xcashu" && xCashuRefundToken) {
-      this._log(
-        "DEBUG",
-        `[RoutstrClient] _handleErrorResponse: Attempting to receive xcashu refund token=${REDACTED_CREDENTIAL}`
-      );
-      recoveryAttempted = true;
-      const receiveResult =
-        await this.cashuSpender.receiveTokenForRecovery(xCashuRefundToken, params.signal, recoveryCredential);
-      if (receiveResult.pending) {
-        recoveryPending = true;
-        tryNextProvider = true;
-      } else if (receiveResult.success) {
-        this._log(
-          "DEBUG",
-          `[RoutstrClient] _handleErrorResponse: xcashu refund received, amount=${receiveResult.amount}`
-        );
-        tryNextProvider = true;
-        refundReceived = true;
-        recoverySucceeded = true;
-      } else {
-        this._log(
-          "DEBUG",
-          `[RoutstrClient] _handleErrorResponse: xcashu refund receive failed${xCashuRefundToken === params.token ? " (same as original; not receiving twice)" : ", falling back to original token"}: ${receiveResult.message}`
-        );
-      }
-    }
-
-    // Only try the original token if we didn't get the refund. If the response
-    // token is byte-for-byte identical, it was already attempted above and
-    // must not be received twice. If it differs, try the response token first
-    // and fall back to the original only when the first receive failed.
-    if (
-      !tryNextProvider &&
-      !refundReceived &&
-      params.token.startsWith("cashu") &&
-      (!xCashuRefundToken || xCashuRefundToken !== params.token)
-    ) {
+    if (!tryNextProvider && params.token.startsWith("cashu")) {
       recoveryAttempted = true;
       const receiveResult = await this.cashuSpender.receiveTokenForRecovery(params.token, params.signal, recoveryCredential);
       if (receiveResult.pending) {
@@ -2268,28 +2193,8 @@ export class RoutstrClient {
           ),
           retryCount: retryCount + 1,
         });
-        (retryResponse as any).initialTokenBalanceInSats = getBalanceInSats(
-          spendResult.tokenBalance,
-          spendResult.tokenBalanceUnit
-        );
-        (retryResponse as any).initialTokenBalanceUnknown =
-          spendResult.tokenBalanceUnknown;
         return retryResponse;
       }
-    }
-
-    // Preserve failed payment recovery for a later sweep, but allow a fresh
-    // attempt elsewhere for redemption failures and upstream rejections.
-    if (
-      this.mode === "xcashu" &&
-      (handledRedemptionError || upstreamRequestError || unknownPathError) &&
-      !tryNextProvider
-    ) {
-      this._log(
-        "WARN",
-        `[RoutstrClient] _handleErrorResponse: recovery failed for retryable error type=${parsedError.type} code=${parsedError.code}; preserving token and trying provider failover`
-      );
-      tryNextProvider = true;
     }
 
     // A body rejection may be specific to this route. Try another candidate
@@ -2302,41 +2207,19 @@ export class RoutstrClient {
       tryNextProvider = true;
     }
 
-    // In xcashu mode, if neither the refund nor the original was received for
-    // an unclassified error, we have no safe recovery/failover policy.
-    if (this.mode === "xcashu" && !tryNextProvider) {
-      if (parsedError.type === CoreErrorType.MINT_ERROR) {
-        throw new MintError({
-          baseUrl,
-          statusCode: status,
-          mintUrl: params.selectedMintUrl || mintUrl,
-          code: parsedError.code,
-          parsedError,
-          requestId: resolvedRequestId,
-        });
-      }
-      throw new ProviderError(
-        baseUrl,
-        status,
-        "[xcashu] Failed to receive refund token",
-        requestId
-      );
-    }
-
     // ── Handle mint_error (HTTP 422) ───────────────────────────────────
-    // The token was not consumed. xcashu's mint-specific retry was attempted
-    // above after reclaiming it. API-key balances remain intact, and
+    // The token was not consumed. API-key balances remain intact, and
     // non-retryable mint codes (such as fee-exceeds-amount) must not cycle
     // through unrelated mints. Skip refund and proceed to provider failover.
     if (parsedError.type === CoreErrorType.MINT_ERROR && !tryNextProvider) {
       this._log(
         "WARN",
-        `[RoutstrClient] _handleErrorResponse: mint_error detected for ${baseUrl}, mode=${this.mode}, code=${parsedError.code ?? "unknown"}; skipping refund and trying provider failover`
+        `[RoutstrClient] _handleErrorResponse: mint_error detected for ${baseUrl}, code=${parsedError.code ?? "unknown"}; skipping refund and trying provider failover`
       );
       tryNextProvider = true;
     }
 
-    if (status === 402 && !tryNextProvider && this.mode === "apikeys") {
+    if (status === 402 && !tryNextProvider) {
       // Only routstr-core's own API-key balance error authorizes a top-up.
       // Upstream providers can also return 402 (for example when the router's
       // OpenRouter account is empty); minting more user funds cannot fix that.
@@ -2556,7 +2439,7 @@ export class RoutstrClient {
 
     let apiKeyRecoveryDeadline: number | undefined;
     let checkedApiKeyBalance: Awaited<ReturnType<BalanceManager["getTokenBalance"]>> | undefined;
-    if (status === 401 && this.mode === "apikeys") {
+    if (status === 401) {
       this._log(
         "DEBUG",
         `[RoutstrClient] _handleErrorResponse: Checking balance for ${baseUrl}, key=${REDACTED_CREDENTIAL}`
@@ -2596,110 +2479,105 @@ export class RoutstrClient {
       !unknownPathError &&
       // An upstream error rejects the request, not the API key: nothing was
       // charged, so the key keeps its balance for the next request.
-      !(
-        this.mode === "apikeys" &&
-        (upstreamRequestError ||
-          upstream?.headers["x-routstr-error-scope"] === "upstream")
-      )
+      !(upstreamRequestError ||
+        upstream?.headers["x-routstr-error-scope"] === "upstream")
     ) {
       this._log(
         "DEBUG",
-        `[RoutstrClient] _handleErrorResponse: Status ${status} (${status === 429 ? "rate limited" : "auth/server error"}), attempting refund for ${baseUrl}, mode=${this.mode}`
+        `[RoutstrClient] _handleErrorResponse: Status ${status} (${status === 429 ? "rate limited" : "auth/server error"}), attempting refund for ${baseUrl}`
       );
-      if (this.mode === "apikeys") {
+      this._log(
+        "DEBUG",
+        `[RoutstrClient] _handleErrorResponse: Attempting API key refund for ${baseUrl}, key=${REDACTED_CREDENTIAL}`
+      );
+      throwIfFundingAborted(params.signal);
+      const deadline = apiKeyRecoveryDeadline ?? Date.now() + API_KEY_RECOVERY_WAIT_MS;
+      const latestBalanceInfo = checkedApiKeyBalance ?? (await awaitUntilDeadline(
+        this.balanceManager.getTokenBalance(token, baseUrl), deadline, params.signal
+      ))?.value;
+      throwIfFundingAborted(params.signal);
+      let refundResult: Awaited<ReturnType<BalanceManager["refundApiKey"]>> | undefined;
+      if (latestBalanceInfo && Date.now() < deadline) {
         this._log(
           "DEBUG",
-          `[RoutstrClient] _handleErrorResponse: Attempting API key refund for ${baseUrl}, key=${REDACTED_CREDENTIAL}`
+          `[RoutstrClient] _handleErrorResponse: Initial API key balance: ${latestBalanceInfo.amount}`
         );
+        recoveryAttempted = true;
+        params.lifecycle?.observe?.("refund_started", undefined, { baseUrl });
+        // Once started, BalanceManager owns redemption and identity-guarded
+        // cleanup. The deadline and abort only stop the caller from awaiting it.
+        const refund = this.balanceManager.refundApiKey({
+          mintUrl,
+          baseUrl,
+          apiKey: token,
+          forceRefund: true,
+        }).then(result => {
+          params.lifecycle?.observe?.(result.success ? "refund_succeeded" : "refund_failed", undefined, { baseUrl });
+          return result;
+        });
+        refundResult = (await awaitUntilDeadline(refund, deadline, params.signal))?.value;
         throwIfFundingAborted(params.signal);
-        const deadline = apiKeyRecoveryDeadline ?? Date.now() + API_KEY_RECOVERY_WAIT_MS;
-        const latestBalanceInfo = checkedApiKeyBalance ?? (await awaitUntilDeadline(
-          this.balanceManager.getTokenBalance(token, baseUrl), deadline, params.signal
-        ))?.value;
-        throwIfFundingAborted(params.signal);
-        let refundResult: Awaited<ReturnType<BalanceManager["refundApiKey"]>> | undefined;
-        if (latestBalanceInfo && Date.now() < deadline) {
+      }
+      if (!refundResult) {
+        tryNextProvider = true;
+        this._log("WARN", `[RoutstrClient] API key recovery wait timed out for ${baseUrl}; continuing failover`);
+      } else {
+        if (refundResult.success) recoverySucceeded = true;
+        this._log(
+          "DEBUG",
+          `[RoutstrClient] _handleErrorResponse: API key refund result: success=${refundResult.success}, message=${refundResult.message}`
+        );
+      }
+      if (
+        latestBalanceInfo &&
+        refundResult &&
+        !refundResult.success &&
+        latestBalanceInfo.amount > 0 &&
+        !latestBalanceInfo.balanceUnknown
+      ) {
+        if (this._isTransientRefundError(refundResult.message)) {
+          // A provider-wallet guard (recent/in-progress topup), or a
+          // provider refusing to refund a key with ongoing requests, is a
+          // transient refund skip. Preserve the key for a later sweep and
+          // continue provider failover instead of aborting this request.
           this._log(
-            "DEBUG",
-            `[RoutstrClient] _handleErrorResponse: Initial API key balance: ${latestBalanceInfo.amount}`
+            "WARN",
+            `[RoutstrClient] _handleErrorResponse: Refund skipped for ${baseUrl} (transient: ${refundResult.message}); failing over to next provider`
           );
-          recoveryAttempted = true;
-          params.lifecycle?.observe?.("refund_started", undefined, { baseUrl });
-          // Once started, BalanceManager owns redemption and identity-guarded
-          // cleanup. The deadline and abort only stop the caller from awaiting it.
-          const refund = this.balanceManager.refundApiKey({
-            mintUrl,
-            baseUrl,
-            apiKey: token,
-            forceRefund: true,
-          }).then(result => {
-            params.lifecycle?.observe?.(result.success ? "refund_succeeded" : "refund_failed", undefined, { baseUrl });
-            return result;
-          });
-          refundResult = (await awaitUntilDeadline(refund, deadline, params.signal))?.value;
-          throwIfFundingAborted(params.signal);
-        }
-        if (!refundResult) {
           tryNextProvider = true;
-          this._log("WARN", `[RoutstrClient] API key recovery wait timed out for ${baseUrl}; continuing failover`);
-        } else {
-          if (refundResult.success) recoverySucceeded = true;
-          this._log(
-            "DEBUG",
-            `[RoutstrClient] _handleErrorResponse: API key refund result: success=${refundResult.success}, message=${refundResult.message}`
-          );
-        }
-        if (
-          latestBalanceInfo &&
-          refundResult &&
-          !refundResult.success &&
-          latestBalanceInfo.amount > 0 &&
-          !latestBalanceInfo.balanceUnknown
+        } else if (
+          this.balanceManager.isApiKeyRefundPending(baseUrl, token)
         ) {
-          if (this._isTransientRefundError(refundResult.message)) {
-            // A provider-wallet guard (recent/in-progress topup), or a
-            // provider refusing to refund a key with ongoing requests, is a
-            // transient refund skip. Preserve the key for a later sweep and
-            // continue provider failover instead of aborting this request.
-            this._log(
-              "WARN",
-              `[RoutstrClient] _handleErrorResponse: Refund skipped for ${baseUrl} (transient: ${refundResult.message}); failing over to next provider`
-            );
-            tryNextProvider = true;
-          } else if (
-            this.balanceManager.isApiKeyRefundPending(baseUrl, token)
-          ) {
-            // The refund may have paid out even though this attempt failed
-            // (a timeout or a lost response). The key is quarantined from
-            // funding and a later sweep can reclaim the payout, so fail over
-            // instead of turning a recoverable refund into a hard error.
-            this._log(
-              "WARN",
-              `[RoutstrClient] _handleErrorResponse: Refund outcome for ${baseUrl} is unresolved (${refundResult.message ?? "unknown"}); preserving key for sweep and failing over`
-            );
-            tryNextProvider = true;
-          } else if (this._isRefundEndpointServerError(refundResult.status)) {
-            // The upstream /v1/wallet/refund endpoint itself returned a server
-            // error. The sats are still on the key and will be reclaimed by a
-            // later refund sweep, so fail over instead of aborting.
-            this._log(
-              "WARN",
-              `[RoutstrClient] _handleErrorResponse: Refund endpoint returned ${refundResult.status} for ${baseUrl}; leaving key for sweep and failing over to next provider`
-            );
-            tryNextProvider = true;
-          } else if (handledRedemptionError) {
-            this._log(
-              "WARN",
-              `[RoutstrClient] _handleErrorResponse: API key recovery failed for structured redemption error; preserving key and trying provider failover`
-            );
-            tryNextProvider = true;
-          } else {
-            throw new ProviderError(
-              baseUrl,
-              status,
-              refundResult.message ?? "Unknown error"
-            );
-          }
+          // The refund may have paid out even though this attempt failed
+          // (a timeout or a lost response). The key is quarantined from
+          // funding and a later sweep can reclaim the payout, so fail over
+          // instead of turning a recoverable refund into a hard error.
+          this._log(
+            "WARN",
+            `[RoutstrClient] _handleErrorResponse: Refund outcome for ${baseUrl} is unresolved (${refundResult.message ?? "unknown"}); preserving key for sweep and failing over`
+          );
+          tryNextProvider = true;
+        } else if (this._isRefundEndpointServerError(refundResult.status)) {
+          // The upstream /v1/wallet/refund endpoint itself returned a server
+          // error. The sats are still on the key and will be reclaimed by a
+          // later refund sweep, so fail over instead of aborting.
+          this._log(
+            "WARN",
+            `[RoutstrClient] _handleErrorResponse: Refund endpoint returned ${refundResult.status} for ${baseUrl}; leaving key for sweep and failing over to next provider`
+          );
+          tryNextProvider = true;
+        } else if (handledRedemptionError) {
+          this._log(
+            "WARN",
+            `[RoutstrClient] _handleErrorResponse: API key recovery failed for structured redemption error; preserving key and trying provider failover`
+          );
+          tryNextProvider = true;
+        } else {
+          throw new ProviderError(
+            baseUrl,
+            status,
+            refundResult.message ?? "Unknown error"
+          );
         }
       }
     }
@@ -2716,29 +2594,21 @@ export class RoutstrClient {
       shouldPurgeStoredCredential(parsedError) &&
       !recoverySucceeded
     ) {
-      if (this.mode === "xcashu") {
-        this.storageAdapter.removeXcashuToken(baseUrl, params.token);
-        this._log(
-          "WARN",
-          `[RoutstrClient] _handleErrorResponse: Removing unusable xcashu token for ${baseUrl} (type=${parsedError.type} code=${parsedError.code})`
-        );
-      } else if (this.mode === "apikeys") {
-        // Same concurrency guard as token_already_spent: only remove the exact
-        // key that failed, never a replacement key swapped in meanwhile.
-        const storedApiKey = this.storageAdapter.getApiKey(baseUrl);
-        if (storedApiKey?.key === params.token) {
-          if (this._removeApiKeyUnlessRefundPending(baseUrl)) {
-            this._log(
-              "WARN",
-              `[RoutstrClient] _handleErrorResponse: Removed unusable API key for ${baseUrl} (type=${parsedError.type} code=${parsedError.code})`
-            );
-          }
-        } else if (storedApiKey) {
+      // Same concurrency guard as token_already_spent: only remove the exact
+      // key that failed, never a replacement key swapped in meanwhile.
+      const storedApiKey = this.storageAdapter.getApiKey(baseUrl);
+      if (storedApiKey?.key === params.token) {
+        if (this._removeApiKeyUnlessRefundPending(baseUrl)) {
           this._log(
-            "DEBUG",
-            `[RoutstrClient] _handleErrorResponse: preserving replacement API key for ${baseUrl}; unusable response belongs to an older key`
+            "WARN",
+            `[RoutstrClient] _handleErrorResponse: Removed unusable API key for ${baseUrl} (type=${parsedError.type} code=${parsedError.code})`
           );
         }
+      } else if (storedApiKey) {
+        this._log(
+          "DEBUG",
+          `[RoutstrClient] _handleErrorResponse: preserving replacement API key for ${baseUrl}; unusable response belongs to an older key`
+        );
       }
     }
 
@@ -3180,12 +3050,6 @@ export class RoutstrClient {
           networkRetryCount: 0,
           attemptKind: undefined,
         });
-        (retryResponse as any).initialTokenBalanceInSats = getBalanceInSats(
-          spendResult.tokenBalance,
-          spendResult.tokenBalanceUnit
-        );
-        (retryResponse as any).initialTokenBalanceUnknown =
-          spendResult.tokenBalanceUnknown;
         return retryResponse;
       }
       // No provider left that the wallet can fund. Fall through to the
@@ -3416,12 +3280,11 @@ export class RoutstrClient {
   }
 
   /**
-   * Handle post-response balance update for all modes
+   * Handle post-response balance update for API-key settlement.
    */
   private async _handlePostResponseBalanceUpdate(params: {
     token: string;
     baseUrl: string;
-    initialTokenBalance: number;
     response?: Response;
     /** Body already read from `response` (non-SSE). Saves a second read and
      *  keeps accounting off a body the caller may already have consumed. */
@@ -3434,7 +3297,6 @@ export class RoutstrClient {
     const {
       token,
       baseUrl,
-      initialTokenBalance,
       response,
       responseBody,
       modelId,
@@ -3443,72 +3305,50 @@ export class RoutstrClient {
       clientApiKey,
     } = params;
 
-    let satsSpent: number = initialTokenBalance;
-
-    if (this.mode === "xcashu" && response) {
-      const refundToken = response.headers.get("x-cashu") ?? undefined;
-      if (refundToken) {
-        const receiveResult =
-          await this.cashuSpender.receiveToken(refundToken);
-        if (receiveResult.success) {
-          // Remove the spent token from storage
-          this.storageAdapter.removeXcashuToken(baseUrl, token);
-          satsSpent =
-            initialTokenBalance -
-            receiveResult.amount * (receiveResult.unit == "sat" ? 1 : 1000);
-        } else {
-          this._log(
-            "ERROR",
-            `[xcashu] Failed to receive refund token: ${receiveResult.message}`
-          );
-        }
+    // A shared wallet's delta may include other requests, reservations or
+    // topups. EOF must not wait for reconciliation, and neither should the
+    // next request: attribute only this reply's explicit provider cost.
+    // Missing cost remains unavailable (0 under the numeric API), not an
+    // invented charge. Headers override body/SSE, including an explicit 0.
+    const headerCost = response
+      ? extractUsageFromResponseHeaders(response.headers)?.reportedSatsCost
+      : undefined;
+    let satsSpent = headerCost ?? usage?.reportedSatsCost ?? 0;
+    try {
+      const latestBalanceInfo = await this.balanceManager.getTokenBalance(
+        token,
+        baseUrl
+      );
+      this._log(
+        "DEBUG",
+        "LATEST Balance",
+        latestBalanceInfo.amount,
+        latestBalanceInfo.reserved,
+        REDACTED_CREDENTIAL,
+        baseUrl
+      );
+      const storedApiKeyEntry = this.storageAdapter.getApiKey(baseUrl);
+      // Only promote the bootstrap credential this read belongs to. A
+      // refund/removal and recreation may have installed a different key
+      // while wallet-info was pending; its credential and balance are newer.
+      if (
+        storedApiKeyEntry?.key === token &&
+        storedApiKeyEntry.key.startsWith("cashu") &&
+        latestBalanceInfo.apiKey
+      ) {
+        this._replaceApiKey(baseUrl, latestBalanceInfo.apiKey);
       }
-    } else if (this.mode === "apikeys") {
-      // A shared wallet's delta may include other requests, reservations or
-      // topups. EOF must not wait for reconciliation, and neither should the
-      // next request: attribute only this reply's explicit provider cost.
-      // Missing cost remains unavailable (0 under the numeric API), not an
-      // invented charge. Headers override body/SSE, including an explicit 0.
-      const headerCost = response
-        ? extractUsageFromResponseHeaders(response.headers)?.reportedSatsCost
-        : undefined;
-      satsSpent = headerCost ?? usage?.reportedSatsCost ?? 0;
-      try {
-        const latestBalanceInfo = await this.balanceManager.getTokenBalance(
-          token,
-          baseUrl
-        );
-        this._log(
-          "DEBUG",
-          "LATEST Balance",
-          latestBalanceInfo.amount,
-          latestBalanceInfo.reserved,
-          REDACTED_CREDENTIAL,
-          baseUrl
-        );
-        const storedApiKeyEntry = this.storageAdapter.getApiKey(baseUrl);
-        // Only promote the bootstrap credential this read belongs to. A
-        // refund/removal and recreation may have installed a different key
-        // while wallet-info was pending; its credential and balance are newer.
-        if (
-          storedApiKeyEntry?.key === token &&
-          storedApiKeyEntry.key.startsWith("cashu") &&
-          latestBalanceInfo.apiKey
-        ) {
-          this._replaceApiKey(baseUrl, latestBalanceInfo.apiKey);
-        }
-        const latestBalance = persistApiKeyBalance(
-          this.storageAdapter,
-          baseUrl,
-          latestBalanceInfo.apiKey ?? token,
-          latestBalanceInfo
-        );
-        if (latestBalance) {
-          this.storageAdapter.touchApiKeyLastUsed(baseUrl);
-        }
-      } catch (e) {
-        this._log("WARN", "Could not get updated API key balance:", e);
+      const latestBalance = persistApiKeyBalance(
+        this.storageAdapter,
+        baseUrl,
+        latestBalanceInfo.apiKey ?? token,
+        latestBalanceInfo
+      );
+      if (latestBalance) {
+        this.storageAdapter.touchApiKeyLastUsed(baseUrl);
       }
+    } catch (e) {
+      this._log("WARN", "Could not get updated API key balance:", e);
     }
 
     await this._trackResponseUsage({
@@ -3522,21 +3362,6 @@ export class RoutstrClient {
       requestId,
       clientApiKey,
     });
-
-    // Fire-and-forget async spinoff - does not block
-    (async () => {
-      try {
-        // Refund all xcashu tokens
-        // const xcashuResults =
-        //  await this.cashuSpender.refundXcashuTokens(mintUrl);
-        // this._log("DEBUG", "Refund xcashu tokens results:", xcashuResults);
-
-        // Also refund API keys (apikeys mode) DISABLED FOR NOW
-        // const results = await this.cashuSpaender.refundProviders(mintUrl);
-      } catch (error) {
-        this._log("ERROR", "Failed to refund providers:", error);
-      }
-    })();
 
     return satsSpent;
   }
@@ -3674,11 +3499,6 @@ export class RoutstrClient {
           undefined,
       };
 
-      // For xcashu mode, use satsSpent directly for satsCost instead of calculating from usage
-      if (this.mode === "xcashu") {
-        entry.satsCost = satsSpent;
-      }
-
       await usageTracking.append(entry);
       (response as any).usageEntryId = entry.id;
     } catch (error) {
@@ -3690,9 +3510,9 @@ export class RoutstrClient {
    * Check wallet balance and throw if insufficient
    */
   private async _checkBalance(baseUrl: string): Promise<void> {
-    // In apikeys mode, if a funded API key already exists in storage its
-    // balance lives on the provider — skip the local wallet check.
-    if (this.mode === "apikeys" && this.storageAdapter.getApiKey(baseUrl)) {
+    // If a funded API key already exists in storage its balance lives on the
+    // provider — skip the local wallet check.
+    if (this.storageAdapter.getApiKey(baseUrl)) {
       return;
     }
 
@@ -3730,7 +3550,7 @@ export class RoutstrClient {
     signal?: AbortSignal;
   }): Promise<void> {
     throwIfFundingAborted(snapshot.signal);
-    if (this.mode !== "apikeys" || !snapshot.token) return;
+    if (!snapshot.token) return;
     if (snapshot.tokenBalanceUnknown) return;
 
     // The stored/just-read snapshot is the provider's available balance
@@ -3882,256 +3702,218 @@ export class RoutstrClient {
 
     this._log(
       "DEBUG",
-      `[RoutstrClient] _spendToken: mode=${this.mode}, amount=${amount}, baseUrl=${baseUrl}, mintUrl=${mintUrl}`
+      `[RoutstrClient] _spendToken: amount=${amount}, baseUrl=${baseUrl}, mintUrl=${mintUrl}`
     );
 
-    if (this.mode === "apikeys") {
-      let parentApiKey = this.storageAdapter.getApiKey(baseUrl);
-      let selectedMintUrl: string | undefined;
+    let parentApiKey = this.storageAdapter.getApiKey(baseUrl);
+    let selectedMintUrl: string | undefined;
 
-      // A reused key may belong to another request whose write is pending,
-      // or survive a failed save and failed recovery. Do not expose it yet.
-      if (parentApiKey) await this.storageAdapter.flush?.();
+    // A reused key may belong to another request whose write is pending,
+    // or survive a failed save and failed recovery. Do not expose it yet.
+    if (parentApiKey) await this.storageAdapter.flush?.();
 
-      // A stored key that is still a bootstrap Cashu token (i.e. the
-      // provider's canonical key was never swapped in) may be a zombie: if the
-      // first request failed before the swap (e.g. 503 mint_unreachable) the
-      // wallet received its proofs back, so the token can never authenticate
-      // again. Detect it via the provider's balance endpoint and recreate
-      // instead of blindly reusing a dead key.
-      if (parentApiKey && parentApiKey.key.startsWith("cashu")) {
-        const probedKey = parentApiKey.key;
-        let invalid = false;
-        try {
-          const balanceInfo = await this.balanceManager.getTokenBalance(probedKey, baseUrl);
-          invalid = balanceInfo.isInvalidApiKey === true;
-        } catch (e) {
-          this._log(
-            "WARN",
-            "Could not validate existing API key before reuse, keeping it:",
-            e
-          );
-        }
-        if (invalid) {
-          // A stale probe cannot authorize removing a concurrently replaced key.
-          parentApiKey = this.storageAdapter.getApiKey(baseUrl);
-          if (parentApiKey?.key === probedKey) {
-            if (this.balanceManager.isApiKeyRefundPending(baseUrl, probedKey)) {
-              throw new RefundPendingKeyError(baseUrl);
-            }
-            this._log(
-              "DEBUG",
-              `[RoutstrClient] _spendToken: Stored bootstrap API key for ${baseUrl} is dead (proofs already spent), removing and recreating`
-            );
-            this.storageAdapter.removeApiKey(baseUrl);
-            parentApiKey = null;
-          }
-        }
-      }
-
-      throwIfFundingAborted(params.signal);
-      if (!parentApiKey) {
+    // A stored key that is still a bootstrap Cashu token (i.e. the
+    // provider's canonical key was never swapped in) may be a zombie: if the
+    // first request failed before the swap (e.g. 503 mint_unreachable) the
+    // wallet received its proofs back, so the token can never authenticate
+    // again. Detect it via the provider's balance endpoint and recreate
+    // instead of blindly reusing a dead key.
+    if (parentApiKey && parentApiKey.key.startsWith("cashu")) {
+      const probedKey = parentApiKey.key;
+      let invalid = false;
+      try {
+        const balanceInfo = await this.balanceManager.getTokenBalance(probedKey, baseUrl);
+        invalid = balanceInfo.isInvalidApiKey === true;
+      } catch (e) {
         this._log(
-          "DEBUG",
-          `[RoutstrClient] _spendToken: No existing API key for ${baseUrl}, creating new one via Cashu`
+          "WARN",
+          "Could not validate existing API key before reuse, keeping it:",
+          e
         );
-        const initialAmount = Math.max(
-          Math.ceil(amount * TOPUP_MARGIN),
-          MIN_DEPOSIT_SATS
-        );
-        const spendResult = await this.cashuSpender.spend({
-          mintUrl: mintUrl,
-          amount: initialAmount,
-          baseUrl,
-          excludeMints,
-          signal: params.signal,
-        });
-
-        selectedMintUrl = spendResult.selectedMintUrl;
-
-        if (!spendResult.token) {
-          this._log(
-            "ERROR",
-            `[RoutstrClient] _spendToken: Failed to create Cashu token for API key creation, error:`,
-            spendResult.error
-          );
-          throw new Error(
-            `[RoutstrClient] _spendToken: Failed to create Cashu token for API key creation, error: ${spendResult.error}`
-          );
-        } else {
+      }
+      if (invalid) {
+        // A stale probe cannot authorize removing a concurrently replaced key.
+        parentApiKey = this.storageAdapter.getApiKey(baseUrl);
+        if (parentApiKey?.key === probedKey) {
+          if (this.balanceManager.isApiKeyRefundPending(baseUrl, probedKey)) {
+            throw new RefundPendingKeyError(baseUrl);
+          }
           this._log(
             "DEBUG",
-            `[RoutstrClient] _spendToken: Cashu token created, token=${REDACTED_CREDENTIAL}`
+            `[RoutstrClient] _spendToken: Stored bootstrap API key for ${baseUrl} is dead (proofs already spent), removing and recreating`
           );
+          this.storageAdapter.removeApiKey(baseUrl);
+          parentApiKey = null;
         }
+      }
+    }
 
+    throwIfFundingAborted(params.signal);
+    if (!parentApiKey) {
+      this._log(
+        "DEBUG",
+        `[RoutstrClient] _spendToken: No existing API key for ${baseUrl}, creating new one via Cashu`
+      );
+      const initialAmount = Math.max(
+        Math.ceil(amount * TOPUP_MARGIN),
+        MIN_DEPOSIT_SATS
+      );
+      const spendResult = await this.cashuSpender.spend({
+        mintUrl: mintUrl,
+        amount: initialAmount,
+        baseUrl,
+        excludeMints,
+        signal: params.signal,
+      });
+
+      selectedMintUrl = spendResult.selectedMintUrl;
+
+      if (!spendResult.token) {
         this._log(
-          "DEBUG",
-          `[RoutstrClient] _spendToken: Created API key for ${baseUrl}, key=${REDACTED_CREDENTIAL}, balance: ${spendResult.balance}`
+          "ERROR",
+          `[RoutstrClient] _spendToken: Failed to create Cashu token for API key creation, error:`,
+          spendResult.error
         );
-
-        // Legacy wallet adapters may ignore persistToken. Establish a recovery
-        // owner before attempting either key persistence or wallet recovery.
-        this.storageAdapter.addXcashuToken(baseUrl, spendResult.token);
-        try {
-          this.storageAdapter.setApiKey(baseUrl, spendResult.token);
-        } catch (error) {
-          if (
-            error instanceof Error &&
-            error.message.includes("ApiKey already exists")
-          ) {
-            const receiveResult = await this.cashuSpender.receiveToken(
-              spendResult.token,
-              false
-            );
-            if (receiveResult.success) {
-              this.storageAdapter.removeXcashuToken(baseUrl, spendResult.token);
-              this._log(
-                "DEBUG",
-                `[RoutstrClient] _handleErrorResponse: Token restored successfully, amount=${receiveResult.amount}`
-              );
-            } else {
-              this._log(
-                "DEBUG",
-                `[RoutstrClient] _handleErrorResponse: Token restore failed: ${receiveResult.message}`
-              );
-            }
-            this._log(
-              "DEBUG",
-              `[RoutstrClient] _spendToken: API key already exists for ${baseUrl}, using existing key`
-            );
-          } else {
-            throw error;
-          }
-        }
-        parentApiKey = this.storageAdapter.getApiKey(baseUrl);
-
-        // This token is now the only credential for its deposit, so it must be
-        // stored before the provider sees it. If it cannot be stored, give the
-        // proofs back to the wallet instead of paying with it.
-        if (parentApiKey?.key === spendResult.token) {
-          try {
-            await this.storageAdapter.flush?.();
-          } catch (error) {
-            const receiveResult = await this.cashuSpender.receiveToken(
-              spendResult.token,
-              false
-            );
-            if (receiveResult.success) {
-              this.storageAdapter.removeXcashuToken(baseUrl, spendResult.token);
-              if (
-                this.storageAdapter.getApiKey(baseUrl)?.key === spendResult.token
-              ) {
-                this.storageAdapter.removeApiKey(baseUrl);
-              }
-            }
-            throw error;
-          }
-          // The key record now holds the token; drop the wallet handover copy.
-          this.storageAdapter.removeXcashuToken(baseUrl, spendResult.token);
-        }
+        throw new Error(
+          `[RoutstrClient] _spendToken: Failed to create Cashu token for API key creation, error: ${spendResult.error}`
+        );
       } else {
         this._log(
           "DEBUG",
-          `[RoutstrClient] _spendToken: Using existing API key for ${baseUrl}, key=${REDACTED_CREDENTIAL}`
+          `[RoutstrClient] _spendToken: Cashu token created, token=${REDACTED_CREDENTIAL}`
         );
-      }
-
-      // Also covers the winner when concurrent key creation lost the race.
-      await this.storageAdapter.flush?.();
-      if (this.storageAdapter.flush && parentApiKey?.key.startsWith("cashu")) {
-        // A previous failed save may have left its recovery copy behind.
-        // The key is durable now, so that handover copy is no longer needed.
-        this.storageAdapter.removeXcashuToken(baseUrl, parentApiKey.key);
-      }
-
-      let tokenBalance = 0;
-      let tokenReserved = 0;
-      let tokenBalanceUnit: "sat" | "msat" = "sat";
-      let tokenBalanceUnknown = false;
-
-      const apiKeyDistribution = this.storageAdapter.getApiKeyDistribution();
-      const distributionForBaseUrl = apiKeyDistribution.find(
-        (d) => d.baseUrl === baseUrl
-      );
-      if (distributionForBaseUrl) {
-        tokenBalance = distributionForBaseUrl.amount;
-        tokenReserved = distributionForBaseUrl.reserved ?? 0;
-      }
-
-      if (tokenBalance === 0 && parentApiKey) {
-        try {
-          const balanceInfo = await this.balanceManager.getTokenBalance(
-            parentApiKey.key,
-            baseUrl
-          );
-          tokenBalance = balanceInfo.amount;
-          tokenReserved = balanceInfo.reserved;
-          tokenBalanceUnit = balanceInfo.unit;
-          tokenBalanceUnknown = Boolean(balanceInfo.balanceUnknown);
-          // A fresh key is stored at 0. Save what it holds now, or a request
-          // that fails leaves its deposit hidden from balances and refunds.
-          // This reuses the read above, so there is no extra request.
-          persistApiKeyBalance(
-            this.storageAdapter,
-            baseUrl,
-            parentApiKey.key,
-            balanceInfo
-          );
-        } catch (e) {
-          this._log("WARN", "Could not get initial API key balance:", e);
-        }
       }
 
       this._log(
         "DEBUG",
-        `[RoutstrClient] _spendToken: Returning token with balance=${tokenBalance}, reserved=${tokenReserved} ${tokenBalanceUnit}`
+        `[RoutstrClient] _spendToken: Created API key for ${baseUrl}, key=${REDACTED_CREDENTIAL}, balance: ${spendResult.balance}`
       );
 
-      return {
-        token: parentApiKey?.key ?? "",
-        tokenBalance,
-        tokenReserved,
-        tokenBalanceUnit,
-        tokenBalanceUnknown,
-        selectedMintUrl,
-      };
+      // Legacy wallet adapters may ignore persistToken. Establish a recovery
+      // owner before attempting either key persistence or wallet recovery.
+      this.storageAdapter.addXcashuToken(baseUrl, spendResult.token);
+      try {
+        this.storageAdapter.setApiKey(baseUrl, spendResult.token);
+      } catch (error) {
+        if (
+          error instanceof Error &&
+          error.message.includes("ApiKey already exists")
+        ) {
+          const receiveResult = await this.cashuSpender.receiveToken(
+            spendResult.token,
+            false
+          );
+          if (receiveResult.success) {
+            this.storageAdapter.removeXcashuToken(baseUrl, spendResult.token);
+            this._log(
+              "DEBUG",
+              `[RoutstrClient] _handleErrorResponse: Token restored successfully, amount=${receiveResult.amount}`
+            );
+          } else {
+            this._log(
+              "DEBUG",
+              `[RoutstrClient] _handleErrorResponse: Token restore failed: ${receiveResult.message}`
+            );
+          }
+          this._log(
+            "DEBUG",
+            `[RoutstrClient] _spendToken: API key already exists for ${baseUrl}, using existing key`
+          );
+        } else {
+          throw error;
+        }
+      }
+      parentApiKey = this.storageAdapter.getApiKey(baseUrl);
+
+      // This token is now the only credential for its deposit, so it must be
+      // stored before the provider sees it. If it cannot be stored, give the
+      // proofs back to the wallet instead of paying with it.
+      if (parentApiKey?.key === spendResult.token) {
+        try {
+          await this.storageAdapter.flush?.();
+        } catch (error) {
+          const receiveResult = await this.cashuSpender.receiveToken(
+            spendResult.token,
+            false
+          );
+          if (receiveResult.success) {
+            this.storageAdapter.removeXcashuToken(baseUrl, spendResult.token);
+            if (
+              this.storageAdapter.getApiKey(baseUrl)?.key === spendResult.token
+            ) {
+              this.storageAdapter.removeApiKey(baseUrl);
+            }
+          }
+          throw error;
+        }
+        // The key record now holds the token; drop the wallet handover copy.
+        this.storageAdapter.removeXcashuToken(baseUrl, spendResult.token);
+      }
+    } else {
+      this._log(
+        "DEBUG",
+        `[RoutstrClient] _spendToken: Using existing API key for ${baseUrl}, key=${REDACTED_CREDENTIAL}`
+      );
+    }
+
+    // Also covers the winner when concurrent key creation lost the race.
+    await this.storageAdapter.flush?.();
+    if (this.storageAdapter.flush && parentApiKey?.key.startsWith("cashu")) {
+      // A previous failed save may have left its recovery copy behind.
+      // The key is durable now, so that handover copy is no longer needed.
+      this.storageAdapter.removeXcashuToken(baseUrl, parentApiKey.key);
+    }
+
+    let tokenBalance = 0;
+    let tokenReserved = 0;
+    let tokenBalanceUnit: "sat" | "msat" = "sat";
+    let tokenBalanceUnknown = false;
+
+    const apiKeyDistribution = this.storageAdapter.getApiKeyDistribution();
+    const distributionForBaseUrl = apiKeyDistribution.find(
+      (d) => d.baseUrl === baseUrl
+    );
+    if (distributionForBaseUrl) {
+      tokenBalance = distributionForBaseUrl.amount;
+      tokenReserved = distributionForBaseUrl.reserved ?? 0;
+    }
+
+    if (tokenBalance === 0 && parentApiKey) {
+      try {
+        const balanceInfo = await this.balanceManager.getTokenBalance(
+          parentApiKey.key,
+          baseUrl
+        );
+        tokenBalance = balanceInfo.amount;
+        tokenReserved = balanceInfo.reserved;
+        tokenBalanceUnit = balanceInfo.unit;
+        tokenBalanceUnknown = Boolean(balanceInfo.balanceUnknown);
+        // A fresh key is stored at 0. Save what it holds now, or a request
+        // that fails leaves its deposit hidden from balances and refunds.
+        // This reuses the read above, so there is no extra request.
+        persistApiKeyBalance(
+          this.storageAdapter,
+          baseUrl,
+          parentApiKey.key,
+          balanceInfo
+        );
+      } catch (e) {
+        this._log("WARN", "Could not get initial API key balance:", e);
+      }
     }
 
     this._log(
       "DEBUG",
-      `[RoutstrClient] _spendToken: Calling CashuSpender.spend for amount=${amount}, mintUrl=${mintUrl}, mode=${this.mode}`
+      `[RoutstrClient] _spendToken: Returning token with balance=${tokenBalance}, reserved=${tokenReserved} ${tokenBalanceUnit}`
     );
-    const spendResult = await this.cashuSpender.spend({
-      mintUrl,
-      amount,
-      baseUrl,
-      excludeMints,
-      signal: params.signal,
-    });
-
-    if (!spendResult.token) {
-      this._log(
-        "ERROR",
-        `[RoutstrClient] _spendToken: CashuSpender.spend failed, error:`,
-        spendResult.error
-      );
-    } else {
-      this._log(
-        "DEBUG",
-        `[RoutstrClient] _spendToken: Cashu token created, token=${REDACTED_CREDENTIAL}, balance: ${spendResult.balance} ${spendResult.unit ?? "sat"}`
-      );
-      // Store xcashu token using the storage adapter
-      this.storageAdapter.addXcashuToken(baseUrl, spendResult.token);
-    }
 
     return {
-      token: spendResult.token!,
-      tokenBalance: spendResult.balance,
-      tokenReserved: 0,
-      tokenBalanceUnit: spendResult.unit ?? "sat",
-      tokenBalanceUnknown: false,
-      selectedMintUrl: spendResult.selectedMintUrl,
+      token: parentApiKey?.key ?? "",
+      tokenBalance,
+      tokenReserved,
+      tokenBalanceUnit,
+      tokenBalanceUnknown,
+      selectedMintUrl,
     };
   }
 
@@ -4197,21 +3979,13 @@ export class RoutstrClient {
   }
 
   /**
-   * Attach auth headers using the active client mode
+   * Attach the provider's API-key auth header.
    */
   private _withAuthHeader(
     headers: Record<string, string>,
     token: string
   ): Record<string, string> {
-    const nextHeaders = { ...headers };
-
-    if (this.mode === "xcashu") {
-      nextHeaders["X-Cashu"] = token;
-    } else {
-      nextHeaders["Authorization"] = `Bearer ${token}`;
-    }
-
-    return nextHeaders;
+    return { ...headers, Authorization: `Bearer ${token}` };
   }
 
   /**

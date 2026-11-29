@@ -32,8 +32,6 @@ function prepared(response: Response) {
     response,
     tokenUsed: "secret",
     baseUrlUsed: params.baseUrl,
-    tokenBalanceInSats: 1,
-    tokenBalanceUnknown: false,
     modelId: "model",
     usagePromise: Promise.resolve({}),
   };
