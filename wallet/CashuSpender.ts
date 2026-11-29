@@ -1,4 +1,5 @@
 import { awaitWithAbort } from "../client/abortable";
+import { ProviderPrewriteError } from "../client/ProviderFetch";
 import { throwIfFundingAborted } from "./fundingCancellation";
 /**
  * CashuSpender - Core spending logic for Cashu tokens
@@ -584,6 +585,18 @@ export class CashuSpender {
 
       for (const xcashuToken of tokens) {
         try {
+          if (xcashuToken.topUpPending) {
+            // These proofs were submitted to wallet/topup, not to the legacy
+            // X-Cashu payment flow. A missing legacy refund (or a mint saying
+            // the proofs were spent) cannot tell us whether the key was credited.
+            // Keep the funding quarantine unless we actually receive the proofs.
+            const received = this.balanceManager
+              ? await this.balanceManager.recoverPendingTopUp(baseUrl, xcashuToken.token)
+              : { success: false, message: "BalanceManager required for pending top-up recovery" };
+            results.push({ baseUrl, token: xcashuToken.token, success: received.success, error: received.message });
+            continue;
+          }
+
           // XCashu tokens need to be sent to the provider's refund endpoint
           // The xcashu token acts as an API key, and the response contains the actual refunded token
           if (!this.balanceManager) {
@@ -775,6 +788,12 @@ export class CashuSpender {
             );
           }
         } catch (error) {
+          if (xcashuToken.topUpPending || error instanceof ProviderPrewriteError) {
+            // No legacy claim was dispatched. Keep the existing recovery owner.
+            results.push({ baseUrl, token: xcashuToken.token, success: false,
+              error: error instanceof Error ? error.message : String(error) });
+            continue;
+          }
           // Exception occurred - increment tryCount
           const currentTryCount = xcashuToken.tryCount ?? 0;
           const newTryCount = currentTryCount + 1;
@@ -927,16 +946,23 @@ export class CashuSpender {
           continue;
         }
 
-        const refundResult = await this.balanceManager.refundApiKey({
-          mintUrl,
-          baseUrl: apiKeyEntry.baseUrl,
-          apiKey: refreshedEntry.key,
-          // A pending claim is a retry, not a new refund. A recent lastUsed
-          // (including one set by a previous sweep) must not suppress it.
-          forceRefund: forceRefund || this.balanceManager.isApiKeyRefundPending(
-            apiKeyEntry.baseUrl, refreshedEntry.key
-          ),
-        });
+        let refundResult: Awaited<ReturnType<BalanceManager["refundApiKey"]>>;
+        try {
+          refundResult = await this.balanceManager.refundApiKey({
+            mintUrl,
+            baseUrl: apiKeyEntry.baseUrl,
+            apiKey: refreshedEntry.key,
+            // A pending claim is a retry, not a new refund. A recent lastUsed
+            // (including one set by a previous sweep) must not suppress it.
+            forceRefund: forceRefund || this.balanceManager.isApiKeyRefundPending(
+              apiKeyEntry.baseUrl, refreshedEntry.key
+            ),
+          });
+        } catch (error) {
+          if (!(error instanceof ProviderPrewriteError)) throw error;
+          results.push({ baseUrl: apiKeyEntry.baseUrl, success: false });
+          continue;
+        }
 
         if (refundResult.success) {
           // refundApiKey() already removed the key it refunded; this covers the

@@ -1,6 +1,5 @@
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex, utf8ToBytes } from "@noble/hashes/utils.js";
-import { providerKey } from "../utils/providerKey";
 import { FundingCallers, throwIfFundingAborted } from "./fundingCancellation";
 /**
  * BalanceManager - Handles refunding and topping up tokens from providers
@@ -19,7 +18,13 @@ import type {
   StorageAdapter,
 } from "./interfaces";
 import type { DiscoveryAdapter } from "../discovery/interfaces";
-import { withProviderDeadline } from "../discovery/providerDeadline";
+import {
+  ambientProviderFetch,
+  guardedProviderFetch,
+  ProviderDeadlineError,
+  ProviderPrewriteError,
+  type ProviderFetchResolver,
+} from "../client/ProviderFetch";
 import type { RefundResult, TopUpResult, SdkLogger } from "../core/types";
 import { consoleLogger } from "../core/types";
 import { InsufficientBalanceError, ProviderMintBalanceError } from "../core/errors";
@@ -80,6 +85,9 @@ export interface TopUpOptions {
   /** Amount to top up in sats */
   amount: number;
 
+  /** Maximum sats for the rounded deposit, including any merged contributions. */
+  maxDepositSats?: number;
+
   /** Optional specific API key to top up (if not provided, uses stored token) */
   token?: string;
 }
@@ -94,6 +102,8 @@ export interface EnsureBalanceOptions {
   minimumDeposit: number;
   minimumFraction: number;
   shortfallMultiplier?: number;
+  /** Optional cap on the rounded deposit; zero permits only already-funded keys. */
+  maxDepositSats?: number;
   signal?: AbortSignal;
 }
 
@@ -105,6 +115,86 @@ export interface CreateProviderTokenOptions {
   p2pkPubkey?: string;
   excludeMints?: string[];
   retryCount?: number;
+  /** Optional maximum rounded amount passed to the mint adapter. */
+  maxDepositSats?: number;
+}
+
+/** An earlier top-up may already have been credited; retries/failover must not fund again. */
+export class ProviderTopUpUnresolvedError extends Error {
+  constructor(
+    readonly baseUrl: string,
+    readonly requestId?: string,
+    readonly parsedError?: ParsedCoreError,
+  ) {
+    super("Provider top-up outcome unresolved; refusing another deposit until recovery");
+    this.name = "ProviderTopUpUnresolvedError";
+  }
+}
+
+function validDepositCap(maxDepositSats: number | undefined): boolean {
+  return maxDepositSats === undefined || (Number.isSafeInteger(maxDepositSats) && maxDepositSats >= 0);
+}
+
+/** Bound both headers and body; prefer the transport's known pre-write error over a fallback timeout. */
+async function withWalletDeadline<T>(timeoutMs: number, run: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let fallback: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      const error = new ProviderDeadlineError(`Request timed out after ${timeoutMs / 1000} seconds`);
+      controller.abort(error);
+      // Let an abort-aware transport report its dispatch state before falling
+      // back to an ambiguous timeout for transports that ignore abort.
+      fallback = setTimeout(() => reject(error), 0);
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([run(controller.signal), deadline]);
+  } finally {
+    clearTimeout(timer);
+    clearTimeout(fallback);
+  }
+}
+
+async function readWalletBody(response: Response, signal: AbortSignal): Promise<string> {
+  const reader = response.body?.getReader();
+  if (!reader) {
+    signal.throwIfAborted();
+    return response.text();
+  }
+  const cancel = () => { void reader.cancel().catch(() => {}); };
+  signal.addEventListener("abort", cancel, { once: true });
+  if (signal.aborted) cancel();
+  const decoder = new TextDecoder();
+  const parts: string[] = [];
+  let bytes = 0;
+  try {
+    for (;;) {
+      signal.throwIfAborted();
+      const { done, value } = await reader.read();
+      signal.throwIfAborted();
+      if (done) break;
+      bytes += value.byteLength;
+      if (bytes > 16 * 1024 * 1024) {
+        cancel();
+        throw new Error("Provider wallet response exceeds 16 MiB");
+      }
+      parts.push(decoder.decode(value, { stream: true }));
+    }
+    parts.push(decoder.decode());
+    return parts.join("");
+  } finally {
+    signal.removeEventListener("abort", cancel);
+    reader.releaseLock();
+  }
+}
+
+function depositCapError(roundedAmount: number, maxDepositSats: number | undefined): string | undefined {
+  if (!validDepositCap(maxDepositSats)) return "Invalid maxDepositSats";
+  if (maxDepositSats !== undefined && (!Number.isFinite(roundedAmount) || roundedAmount > maxDepositSats)) {
+    return `Provider deposit exceeds maxDepositSats (${maxDepositSats})`;
+  }
 }
 
 export interface ProviderTokenResult {
@@ -170,12 +260,14 @@ interface QueuedTopUp {
  * A top-up waiting behind another send takes in the top-ups from the same
  * wallet for the same provider and resolved API key that arrive meanwhile.
  */
-const queuedTopUps = new WeakMap<WalletAdapter, Map<string, QueuedTopUp>>();
+// Do not let a caller join a batch that uses a different transport policy.
+const queuedTopUps = new WeakMap<WalletAdapter, WeakMap<ProviderFetchResolver, Map<string, QueuedTopUp>>>();
 
-// Automatic callers must not sum stale shortfalls. Each waits for prior financial
-// settlement, then makes its own fresh admission decision. Different keys/wallets
-// have independent queues; only actual sends use the existing wallet-wide queue.
-const balanceEnsures = new WeakMap<WalletAdapter, Map<string, Promise<unknown>>>();
+// Transport-policy batches still share a settlement barrier at the provider:
+// a second batch must not mint before the first dispatch has been resolved.
+const topUpSettlements = new WeakMap<WalletAdapter, Map<string, Promise<unknown>>>();
+// Legacy custom adapters without the optional durable tag get in-process protection.
+const pendingTopUps = new WeakMap<StorageAdapter, Map<string, Set<string>>>();
 
 // Match the HTTP wallet endpoints: add a missing slash, but preserve
 // repeated slashes because the server may route those paths differently.
@@ -208,7 +300,7 @@ const providerWalletOperations = new WeakMap<
 // the adapter cannot persist a marker or the caller supplied an unstored key.
 interface RefundMarkers {
   pending: Set<string>;
-  preparing: Map<string, { writers: number; rollback: boolean }>;
+  settlements: Map<string, Promise<unknown>>;
 }
 const refundMarkersByStorage = new WeakMap<StorageAdapter, RefundMarkers>();
 
@@ -237,10 +329,11 @@ export class BalanceManager {
     private storageAdapter: StorageAdapter,
     private discoveryAdapter?: DiscoveryAdapter,
     cashuSpender?: CashuSpender,
-    logger?: SdkLogger
+    logger?: SdkLogger,
+    private readonly providerFetch: ProviderFetchResolver = ambientProviderFetch,
   ) {
     this.refundMarkers = refundMarkersByStorage.get(storageAdapter) ?? {
-      pending: new Set(), preparing: new Map(),
+      pending: new Set(), settlements: new Map(),
     };
     refundMarkersByStorage.set(storageAdapter, this.refundMarkers);
     this.logger = (logger ?? consoleLogger).child("BalanceManager");
@@ -255,6 +348,10 @@ export class BalanceManager {
         this.logger
       );
     }
+  }
+
+  private fetchWallet(baseUrl: string, url: string, init: RequestInit): Promise<Response> {
+    return guardedProviderFetch(baseUrl, this.providerFetch(baseUrl))(url, init);
   }
 
   /**
@@ -438,13 +535,25 @@ export class BalanceManager {
 
     const operationId = this._beginProviderWalletOperation(baseUrl, "refund");
 
-    let result: RefundResult | undefined;
+    let skipped = false;
     try {
-      result = await this._refundApiKeyImpl({ mintUrl, baseUrl, apiKey, forceRefund });
+      const key = refundMarkerId(baseUrl, apiKey);
+      const settlements = this.refundMarkers.settlements;
+      const previous = settlements.get(key);
+      const run = () => this._refundApiKeyImpl({ mintUrl, baseUrl, apiKey, forceRefund });
+      const current = previous ? previous.then(run) : run();
+      const tail = current.catch(() => {});
+      settlements.set(key, tail);
+      void tail.then(() => { if (settlements.get(key) === tail) settlements.delete(key); });
+      const result = await current;
+      skipped = result.skipped === true;
       return result;
+    } catch (error) {
+      // A proven pre-write failure, unlike a lost reply, did not start a claim.
+      skipped = error instanceof ProviderPrewriteError;
+      throw error;
     } finally {
-      // An exception has an unknown outcome and retains the cooldown.
-      this._endProviderWalletOperation(baseUrl, "refund", operationId, result?.skipped);
+      this._endProviderWalletOperation(baseUrl, "refund", operationId, skipped);
     }
   }
 
@@ -477,37 +586,23 @@ export class BalanceManager {
     let fetchResult: Awaited<ReturnType<BalanceManager["fetchRefundToken"]>> | undefined;
 
     try {
-      // A refund is a one-way door for this key: the node may dispatch a payout
-      // and then re-serve that token only while the key's balance is zero.
-      // Record the attempt before it leaves, so a timeout, a lost response or a
-      // crash cannot be followed by a top-up that strands the payout.
-      if (this.storageAdapter.markApiKeyRefundPending) {
-        const id = refundMarkerId(baseUrl, apiKey);
-        const preparing = this.refundMarkers.preparing;
-        const batch = preparing.get(id) ?? {
-          writers: 0, rollback: !this.isApiKeyRefundPending(baseUrl, apiKey),
-        };
-        batch.writers++;
-        preparing.set(id, batch);
-        try {
-          this.markApiKeyRefundPending(baseUrl, apiKey);
-          await this.storageAdapter.flush?.();
-          // A sibling's failed write cannot undo a claim once any caller
-          // crosses the dispatch boundary, even if its response is lost.
-          batch.rollback = false;
-        } catch (error) {
-          this.logger.error("Could not persist refund quarantine", error);
-          return { ...this._handleRefundError(error, mintUrl), skipped: true };
-        } finally {
-          if (--batch.writers === 0) {
-            preparing.delete(id);
-            if (batch.rollback) this.clearApiKeyRefundPending(baseUrl, apiKey);
-          }
-        }
-      } else {
+      // The per-key settlement queue covers the full operation, so only this
+      // attempt can change the marker until its response and payout settle.
+      const wasPending = this.isApiKeyRefundPending(baseUrl, apiKey);
+      try {
         this.markApiKeyRefundPending(baseUrl, apiKey);
+        if (this.storageAdapter.markApiKeyRefundPending) await this.storageAdapter.flush?.();
+      } catch (error) {
+        if (!wasPending) await this._clearUnsentRefundMarker(baseUrl, apiKey);
+        this.logger.error("Could not persist refund quarantine", error);
+        return { ...this._handleRefundError(error, mintUrl), skipped: true };
       }
-      fetchResult = await this.fetchRefundToken(baseUrl, apiKey);
+      try {
+        fetchResult = await this.fetchRefundToken(baseUrl, apiKey);
+      } catch (error) {
+        if (!wasPending && error instanceof ProviderPrewriteError) await this._clearUnsentRefundMarker(baseUrl, apiKey);
+        throw error;
+      }
 
       // The provider proved this key holds nothing and that no payout was ever
       // made for it, so the stored key is dead weight: keeping it means every
@@ -682,9 +777,19 @@ export class BalanceManager {
         parsedError: fetchResult.parsedError,
       };
     } catch (error) {
+      if (!fetchResult && error instanceof ProviderPrewriteError) throw error;
       this.logger.error("API key refund error", error);
       // Unknown outcome: the quarantine stays until a later claim resolves it.
       return this._handleRefundError(error, mintUrl, fetchResult?.requestId);
+    }
+  }
+
+  private async _clearUnsentRefundMarker(baseUrl: string, apiKey: string): Promise<void> {
+    try {
+      this.clearApiKeyRefundPending(baseUrl, apiKey);
+      if (this.storageAdapter.markApiKeyRefundPending) await this.storageAdapter.flush?.();
+    } catch (error) {
+      this.logger.error("Could not clear unsent refund quarantine", error);
     }
   }
 
@@ -750,35 +855,27 @@ export class BalanceManager {
 
     const url = `${walletEndpointBaseUrl(baseUrl)}v1/wallet/refund`;
 
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => {
-      controller.abort();
-    }, 30000);
-
+    let requestId: string | undefined;
     try {
-      const headers: Record<string, string> = {
-        "Content-Type": "application/json",
-      };
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
       if (xCashu) {
         headers["X-Cashu"] = apiKeyOrToken;
       } else {
         headers["Authorization"] = `Bearer ${apiKeyOrToken}`;
       }
 
-      const response = await fetch(url, {
-        method: "POST",
-        headers,
-        signal: controller.signal,
+      const { response, responseBody } = await withWalletDeadline(30_000, async (signal) => {
+        const response = await this.fetchWallet(baseUrl, url, { method: "POST", headers, signal });
+        requestId = response.headers.get("x-routstr-request-id") || undefined;
+        const responseBody = await readWalletBody(response, signal).catch(error => {
+          signal.throwIfAborted();
+          if (response.ok) throw error;
+          return undefined;
+        });
+        return { response, responseBody };
       });
 
-      clearTimeout(timeoutId);
-
-      const requestId =
-        response.headers.get("x-routstr-request-id") || undefined;
-
       if (!response.ok) {
-        const responseBody = await response.text().catch(() => undefined);
-
         // Parse the structured error envelope from routstr-core
         const parsedError = parseCoreError(responseBody, response.status, requestId);
         const resolvedRequestId = parsedError.requestId ?? requestId;
@@ -823,7 +920,7 @@ export class BalanceManager {
         };
       }
 
-      const data = await response.json();
+      const data = JSON.parse(responseBody ?? "");
       if (!xCashu && data.token == null && data.status === "paid" &&
           typeof data.refund_id === "string" && data.refund_id.trim() &&
           typeof data.recipient === "string" && data.recipient.trim()) {
@@ -843,27 +940,85 @@ export class BalanceManager {
         requestId,
       };
     } catch (error) {
-      clearTimeout(timeoutId);
+      if (error instanceof ProviderPrewriteError) throw error;
       this.logger.error("fetchRefundToken fetch error", error);
 
-      if (error instanceof Error) {
-        if (error.name === "AbortError") {
-          return {
-            success: false,
-            error: "Request timed out after 30 seconds",
-          };
-        }
-        return {
-          success: false,
-          error: error.message,
-        };
-      }
+      if (error instanceof Error) return { success: false, requestId, error: error.message };
 
       return {
         success: false,
         error: "Unknown error occurred during API key refund request",
       };
     }
+  }
+
+  private _setTopUpPending(baseUrl: string, token: string, pending: boolean): void {
+    if (this.storageAdapter.setXcashuTopUpPending) {
+      this.storageAdapter.setXcashuTopUpPending(baseUrl, token, pending);
+      return;
+    }
+    let providers = pendingTopUps.get(this.storageAdapter);
+    if (!providers) pendingTopUps.set(this.storageAdapter, providers = new Map());
+    const key = walletEndpointBaseUrl(baseUrl);
+    let tokens = providers.get(key);
+    if (pending) {
+      if (!tokens) providers.set(key, tokens = new Set());
+      tokens.add(token);
+    } else {
+      tokens?.delete(token);
+      if (!tokens?.size) providers.delete(key);
+    }
+  }
+
+  private async _clearSettledTopUp(baseUrl: string, token: string, requestId?: string): Promise<void> {
+    try {
+      this.storageAdapter.removeXcashuToken(baseUrl, token);
+      this._setTopUpPending(baseUrl, token, false);
+      await this.storageAdapter.flush?.();
+    } catch (error) {
+      // The payment/recovery already settled. Keep funding closed until the
+      // ledger can be reconciled; do not re-submit or try to receive again.
+      try {
+        this.storageAdapter.addXcashuToken(baseUrl, token);
+        this._setTopUpPending(baseUrl, token, true);
+        await this.storageAdapter.flush?.();
+      } catch (restoreError) {
+        this.logger.error("Could not restore pending top-up ledger entry", restoreError);
+      }
+      this.logger.error("Could not durably clear settled top-up", error);
+      throw new ProviderTopUpUnresolvedError(baseUrl, requestId);
+    }
+  }
+
+  /** Recover a pending deposit without racing its in-flight POST. */
+  recoverPendingTopUp(baseUrl: string, token: string): Promise<{ success: boolean; message?: string }> {
+    return this._settleTopUp(baseUrl, async () => {
+      const entry = this.storageAdapter.getXcashuTokensForBaseUrl(baseUrl).find(row => row.token === token);
+      if (!entry?.topUpPending) return { success: false, message: "Top-up recovery is no longer pending" };
+      const received = await this.cashuSpender.receiveToken(token, false);
+      if (received.success) await this._clearSettledTopUp(baseUrl, token);
+      return received;
+    });
+  }
+
+  /** Abort funding while the durable ledger still owns a potentially settled top-up. */
+  assertNoUnresolvedTopUp(baseUrl: string): void {
+    const ledger = this.storageAdapter.getXcashuTokensForBaseUrl?.(baseUrl) ?? [];
+    const local = pendingTopUps.get(this.storageAdapter)?.get(walletEndpointBaseUrl(baseUrl));
+    if (ledger.some(entry => entry.topUpPending || local?.has(entry.token))) {
+      throw new ProviderTopUpUnresolvedError(baseUrl);
+    }
+  }
+
+  private _settleTopUp<T>(baseUrl: string, run: () => Promise<T>): Promise<T> {
+    let queues = topUpSettlements.get(this.walletAdapter);
+    if (!queues) topUpSettlements.set(this.walletAdapter, queues = new Map());
+    const key = walletEndpointBaseUrl(baseUrl);
+    const operation = (queues.get(key) ?? Promise.resolve()).then(run);
+    const tail = operation.catch(() => {});
+    queues.set(key, tail);
+    void tail.then(() => { if (queues.get(key) === tail) queues.delete(key); });
+    return operation;
   }
 
   /** Ensure available balance for automatic inference funding. Manual topUp stays additive. */
@@ -873,6 +1028,7 @@ export class BalanceManager {
     // payout the node may already have issued for it.
     const refundPending = this._refundPendingTopUp(options.baseUrl, options.token);
     if (refundPending) return refundPending;
+    if (!validDepositCap(options.maxDepositSats)) return { success: false, message: "Invalid maxDepositSats" };
     if (![options.requiredSats, options.targetSats, options.minimumDeposit,
       options.minimumFraction, options.shortfallMultiplier ?? 1].every(Number.isFinite) ||
       options.requiredSats <= 0 || options.targetSats < options.requiredSats ||
@@ -880,16 +1036,9 @@ export class BalanceManager {
       (options.shortfallMultiplier ?? 1) <= 0) {
       return { success: false, message: "Invalid balance requirement" };
     }
-    let queues = balanceEnsures.get(this.walletAdapter);
-    if (!queues) {
-      queues = new Map();
-      balanceEnsures.set(this.walletAdapter, queues);
-    }
-    const key = providerKey(options.baseUrl, options.token);
-    const previous = queues.get(key) ?? Promise.resolve();
-    const current = previous.then(async () => {
-      // Wait for earlier wallet sends before reading, not while holding that queue
-      // (topUp itself enqueues a send). Cancellation never interrupts settlement.
+    return this._settleTopUp(options.baseUrl, async () => {
+      // Hold the settlement barrier across reading, sizing and posting. Mint
+      // operations have their own queue; do not re-enter the top-up barrier.
       await walletSendQueues.get(this.walletAdapter);
       throwIfFundingAborted(options.signal);
       const balance = await this.getTokenBalance(options.token, options.baseUrl);
@@ -906,15 +1055,21 @@ export class BalanceManager {
         options.minimumFraction * options.requiredSats,
         options.minimumDeposit,
       );
-      return this.topUp({ mintUrl: options.mintUrl, baseUrl: options.baseUrl,
-        token: options.token, amount, signal: options.signal });
+      const capError = depositCapError(Math.ceil(amount), options.maxDepositSats);
+      if (capError) return { success: false, message: capError };
+      const guard = this._canRunProviderWalletOperation(options.baseUrl, "topup");
+      if (!guard.allowed) return { success: false, message: guard.reason };
+      const operationId = this._beginProviderWalletOperation(options.baseUrl, "topup");
+      let skipped = false;
+      try {
+        return await this._topUpImpl({ ...options, amount });
+      } catch (error) {
+        skipped = error instanceof ProviderPrewriteError;
+        throw error;
+      } finally {
+        this._endProviderWalletOperation(options.baseUrl, "topup", operationId, skipped);
+      }
     });
-    // Keep the non-rejecting tail through posting, persistence and recovery. A
-    // cancelled waiter cannot replace work that may already have moved funds.
-    const tail = current.catch(() => {});
-    queues.set(key, tail);
-    void tail.then(() => { if (queues.get(key) === tail) queues.delete(key); });
-    return current;
   }
 
   /**
@@ -942,40 +1097,54 @@ export class BalanceManager {
       return { success: false, message: "Invalid top up amount" };
     }
 
+    const capError = depositCapError(Math.ceil(amount), options.maxDepositSats);
+    if (capError) return { success: false, message: capError };
+
     if (!apiKey) {
       return { success: false, message: "No API key available for top up" };
     }
 
     const operationId = this._beginProviderWalletOperation(baseUrl, "topup");
 
+    let skipped = false;
     try {
       return await this._queueTopUp({ ...options, token: apiKey });
+    } catch (error) {
+      skipped = error instanceof ProviderPrewriteError;
+      throw error;
     } finally {
-      this._endProviderWalletOperation(baseUrl, "topup", operationId);
+      this._endProviderWalletOperation(baseUrl, "topup", operationId, skipped);
     }
   }
 
   private async _queueTopUp(options: ResolvedTopUpOptions): Promise<TopUpResult> {
-    let walletTopUps = queuedTopUps.get(this.walletAdapter);
+    let transports = queuedTopUps.get(this.walletAdapter);
+    if (!transports) {
+      transports = new WeakMap();
+      queuedTopUps.set(this.walletAdapter, transports);
+    }
+    let walletTopUps = transports.get(this.providerFetch);
     if (!walletTopUps) {
       walletTopUps = new Map();
-      queuedTopUps.set(this.walletAdapter, walletTopUps);
+      transports.set(this.providerFetch, walletTopUps);
     }
-    const key = JSON.stringify([options.baseUrl, options.token]);
+    // Preserve the policy of the live contributions, including when one aborts.
+    const key = JSON.stringify([options.baseUrl, options.token, options.maxDepositSats]);
     let batch = walletTopUps.get(key);
     if (batch?.callers.controller.signal.aborted) batch = undefined;
     if (batch) {
       batch.contributions.push(options);
       batch.callers.add(options.signal);
     } else {
-      const sends = walletSendQueues.get(this.walletAdapter) ?? Promise.resolve();
       const callers = new FundingCallers();
       callers.add(options.signal);
       const started: QueuedTopUp = {
         contributions: [options],
         callers,
         amount: 0,
-        result: sends.then(() => {
+        result: this._settleTopUp(options.baseUrl, async () => {
+          // Keep the batch open while earlier wallet sends are running.
+          await walletSendQueues.get(this.walletAdapter);
           if (walletTopUps.get(key) === started) walletTopUps.delete(key);
           return this._runQueuedTopUp(started, options);
         }).finally(() => callers.dispose()),
@@ -992,7 +1161,7 @@ export class BalanceManager {
       batch.amount > options.amount &&
       result.message?.includes("Insufficient balance")
     ) {
-      return this._topUpImpl(options);
+      return this._settleTopUp(options.baseUrl, () => this._topUpImpl(options));
     }
     return result;
   }
@@ -1032,8 +1201,10 @@ export class BalanceManager {
     // after the key was quarantined by a concurrent refund.
     const refundPending = this._refundPendingTopUp(baseUrl, apiKey);
     if (refundPending) return refundPending;
+    this.assertNoUnresolvedTopUp(baseUrl);
 
     let cashuToken: string | null = null;
+    let dispatchPossible = false;
     let requestId: string | undefined;
 
     try {
@@ -1048,6 +1219,7 @@ export class BalanceManager {
         amount,
         excludeMints: [...excludeMints, ...rateLimited],
         signal: options.signal,
+        maxDepositSats: options.maxDepositSats,
       });
 
       if (!tokenResult.success || !tokenResult.token) {
@@ -1069,8 +1241,10 @@ export class BalanceManager {
       // outcome is known, so a refund sweep can still recover it when both the
       // top-up and the direct recovery below fail.
       this.storageAdapter.addXcashuToken(baseUrl, cashuToken);
+      this._setTopUpPending(baseUrl, cashuToken, true);
       await this.storageAdapter.flush?.();
 
+      dispatchPossible = true;
       const topUpResult = await this._postTopUp(baseUrl, apiKey, cashuToken);
       requestId = topUpResult.requestId;
       this.logger.log("topUpResult:", topUpResult);
@@ -1089,7 +1263,10 @@ export class BalanceManager {
           );
         }
         if (recoveredToken || !canRecover) {
-          this.storageAdapter.removeXcashuToken(baseUrl, cashuToken);
+          await this._clearSettledTopUp(baseUrl, cashuToken, requestId);
+          cashuToken = null;
+        } else {
+          throw new ProviderTopUpUnresolvedError(baseUrl, requestId, topUpResult.parsedError);
         }
 
         if (
@@ -1107,8 +1284,7 @@ export class BalanceManager {
         // the failed token has been successfully recovered. The recovery gate
         // is deliberate: a failed recovery means the token's fate is unknown
         // (the proofs may still be in flight), so spending a second token
-        // could double-charge. Recovery failures are covered by provider
-        // failover instead (see RoutstrClient._handleErrorResponse). Keep the
+        // could double-charge, even with a different provider. Keep the
         // exclusion local to this topup operation; fee/amount and unknown mint
         // errors do not qualify.
         if (
@@ -1136,19 +1312,33 @@ export class BalanceManager {
         };
       }
 
-      this.storageAdapter.removeXcashuToken(baseUrl, cashuToken);
+      await this._clearSettledTopUp(baseUrl, cashuToken, requestId);
       return {
         success: true,
-        toppedUpAmount: amount,
+        toppedUpAmount: tokenResult.amountSpent ?? Math.ceil(amount),
         requestId,
       };
     } catch (error) {
+      if (error instanceof ProviderTopUpUnresolvedError) throw error;
       if (!cashuToken && (error as Error)?.name === "AbortError") throw error;
       this.logger.log(`topup error for ${baseUrl}: ${error}`);
-      if (cashuToken && (await this._recoverFailedTopUp(cashuToken))) {
-        this.storageAdapter.removeXcashuToken(baseUrl, cashuToken);
+      if (cashuToken) {
+        if (await this._recoverFailedTopUp(cashuToken)) {
+          await this._clearSettledTopUp(baseUrl, cashuToken, requestId);
+        } else if (dispatchPossible && !(error instanceof ProviderPrewriteError)) {
+          throw new ProviderTopUpUnresolvedError(baseUrl, requestId);
+        } else {
+          // Keep a recovery owner, but this token cannot have reached the node.
+          try {
+            this._setTopUpPending(baseUrl, cashuToken, false);
+            await this.storageAdapter.flush?.();
+          } catch (storageError) {
+            this.logger.error("Could not persist the unsent top-up state", storageError);
+          }
+        }
       }
 
+      if (error instanceof ProviderPrewriteError) throw error;
       return this._handleTopUpError(error, mintUrl, requestId);
     }
   }
@@ -1176,6 +1366,10 @@ export class BalanceManager {
 
     throwIfFundingAborted(options.signal);
     const adjustedAmount = Math.ceil(amount);
+    // Check the merged, rounded total here before refund/recovery side effects
+    // or a wallet send. Every mint candidate receives this exact amount.
+    const capError = depositCapError(adjustedAmount, options.maxDepositSats);
+    if (capError) return { success: false, error: capError };
     this.logger.log(`createProviderToken: baseUrl=${baseUrl} mintUrl=${mintUrl} amount=${amount} adjustedAmount=${adjustedAmount} retryCount=${retryCount}`);
     if (!adjustedAmount || isNaN(adjustedAmount)) {
       this.logger.error(`createProviderToken: invalid amount=${amount}`);
@@ -1256,7 +1450,7 @@ export class BalanceManager {
       return { success: false, error: error.message };
     }
 
-    let requiredAmount = adjustedAmount;
+    const requiredAmount = adjustedAmount;
 
     let candidates = this._selectCandidateMints({
       balances,
@@ -1504,14 +1698,19 @@ export class BalanceManager {
       // don't need to update the balance here — the key is gone.
       for (const candidate of candidates) {
         throwIfFundingAborted(signal);
-        const refundResult = await this.refundApiKey({
-          mintUrl,
-          baseUrl: candidate.baseUrl,
-          apiKey: candidate.key!,
-          forceRefund: true,
-        });
-
-        if (!refundResult.success && refundResult.message?.includes("timed out")) {
+        try {
+          const refundResult = await this.refundApiKey({
+            mintUrl,
+            baseUrl: candidate.baseUrl,
+            apiKey: candidate.key!,
+            forceRefund: true,
+          });
+          if (!refundResult.success && refundResult.message?.includes("timed out")) {
+            this._refundTimedOutProviders.add(candidate.baseUrl);
+          }
+        } catch (error) {
+          if (!(error instanceof ProviderPrewriteError)) throw error;
+          // A blocked refund belongs to this donor, not to the provider being funded.
           this._refundTimedOutProviders.add(candidate.baseUrl);
         }
 
@@ -1545,9 +1744,8 @@ export class BalanceManager {
       // rounds.
       results.forEach((r, i) => {
         if (
-          r.status === "fulfilled" &&
-          !r.value.success &&
-          r.value.message?.includes("timed out")
+          (r.status === "fulfilled" && !r.value.success && r.value.message?.includes("timed out")) ||
+          (r.status === "rejected" && r.reason instanceof ProviderPrewriteError)
         ) {
           this._refundTimedOutProviders.add(candidates[i].baseUrl);
         }
@@ -1578,30 +1776,34 @@ export class BalanceManager {
 
     const url = `${walletEndpointBaseUrl(baseUrl)}v1/wallet/topup`;
 
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => {
-      controller.abort();
-    }, 30000);
-
+    let requestId: string | undefined;
     try {
-      const response = await fetch(url, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${storedToken}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({ cashu_token: cashuToken }),
-        signal: controller.signal,
+      const { response, responseBody } = await withWalletDeadline(30_000, async (signal) => {
+        const response = await this.fetchWallet(baseUrl, url, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${storedToken}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ cashu_token: cashuToken }),
+          signal,
+        });
+        requestId = response.headers.get("x-routstr-request-id") || undefined;
+        if (response.ok) {
+          // HTTP success settled the deposit; its unused body must not keep
+          // the socket alive or turn a successful payment into a retry.
+          void response.body?.cancel().catch(() => {});
+          signal.throwIfAborted();
+          return { response, responseBody: undefined };
+        }
+        const responseBody = await readWalletBody(response, signal).catch(() => {
+          signal.throwIfAborted();
+          return undefined;
+        });
+        return { response, responseBody };
       });
 
-      clearTimeout(timeoutId);
-
-      const requestId =
-        response.headers.get("x-routstr-request-id") || undefined;
-
       if (!response.ok) {
-        const responseBody = await response.text().catch(() => undefined);
-
         // Parse the structured error envelope from routstr-core
         const parsedError = parseCoreError(responseBody, response.status, requestId);
         const resolvedRequestId = parsedError.requestId ?? requestId;
@@ -1635,21 +1837,10 @@ export class BalanceManager {
 
       return { success: true, requestId };
     } catch (error) {
-      clearTimeout(timeoutId);
+      if (error instanceof ProviderPrewriteError) throw error;
       this.logger.error("_postTopUp fetch error", error);
 
-      if (error instanceof Error) {
-        if (error.name === "AbortError") {
-          return {
-            success: false,
-            error: "Request timed out after 30 seconds",
-          };
-        }
-        return {
-          success: false,
-          error: error.message,
-        };
-      }
+      if (error instanceof Error) return { success: false, requestId, error: error.message };
 
       return {
         success: false,
@@ -1753,17 +1944,16 @@ export class BalanceManager {
     // even when it settles first.
     const readSeq = stampBalanceRead();
     try {
-      const { response, responseBody } = await withProviderDeadline(
+      const { response, responseBody } = await withWalletDeadline(10_000,
         async (signal) => {
-          const response = await fetch(`${baseUrl}v1/wallet/info`, {
+          const response = await this.fetchWallet(baseUrl, `${walletEndpointBaseUrl(baseUrl)}v1/wallet/info`, {
             headers: {
               Authorization: `Bearer ${token}`,
             },
             signal,
           });
-          return { response, responseBody: await response.text() };
+          return { response, responseBody: await readWalletBody(response, signal) };
         },
-        10_000,
       );
 
       if (response.ok) {
@@ -1810,6 +2000,7 @@ export class BalanceManager {
         };
       }
     } catch (error) {
+      if (error instanceof ProviderPrewriteError) throw error;
       this.logger.error("getTokenBalance error", error);
     }
 

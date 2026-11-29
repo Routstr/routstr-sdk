@@ -100,6 +100,8 @@ export interface XCashuTokenEntry {
   token: string;
   createdAt: number;
   tryCount: number;
+  /** This token may already have been credited by a top-up. */
+  topUpPending?: true;
 }
 
 export interface RecoveryCredential {
@@ -220,6 +222,9 @@ export interface StorageAdapter {
 
   /** Add an xcashu token for a baseUrl */
   addXcashuToken(baseUrl: string, token: string): void;
+
+  /** Tag the persisted token before dispatch. Clear only when no dispatch was possible. */
+  setXcashuTopUpPending?(baseUrl: string, token: string, pending: boolean): void;
 
   /** Remove an xcashu token */
   removeXcashuToken(baseUrl: string, token: string): void;

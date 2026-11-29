@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { BalanceManager } from "../../wallet/BalanceManager";
+import { BalanceManager, ProviderTopUpUnresolvedError } from "../../wallet/BalanceManager";
 import type { DiscoveryAdapter } from "../../discovery/interfaces";
 import type { StorageAdapter, WalletAdapter } from "../../wallet/interfaces";
 
@@ -292,10 +292,10 @@ describe("topup recovery spending invariant", () => {
       success: false,
       parsedError: { type: "mint_unreachable", code: "cashu_mint_unreachable", raw: false },
     });
-    const result = await manager.topUp({ mintUrl: MINT_A, baseUrl: PROVIDER, amount: 10, token: "api-key" });
+    await expect(manager.topUp({ mintUrl: MINT_A, baseUrl: PROVIDER, amount: 10, token: "api-key" }))
+      .rejects.toBeInstanceOf(ProviderTopUpUnresolvedError);
     expect(sendToken).toHaveBeenCalledOnce();
     expect(create).toHaveBeenCalledOnce();
-    expect(result).toMatchObject({ success: false, recoveredToken: false });
     expect(tokens).toEqual([`token:${MINT_A}`]);
     expect(cached).toEqual([]);
   });

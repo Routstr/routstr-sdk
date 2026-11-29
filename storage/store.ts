@@ -560,6 +560,7 @@ const hydrateStoreFromDriver = async (
           token: string;
           createdAt?: number;
           tryCount?: number;
+          topUpPending?: true;
         }>
       >
     >(SDK_STORAGE_KEYS.XCASHU_TOKENS, {}),
@@ -671,6 +672,7 @@ const hydrateStoreFromDriver = async (
         token: entry.token,
         createdAt: entry.createdAt ?? Date.now(),
         tryCount: entry.tryCount ?? 0,
+        ...(entry.topUpPending === true ? { topUpPending: true as const } : {}),
       })),
     ])
   );
@@ -1155,6 +1157,19 @@ export const createStorageAdapterFromStore = (
       { baseUrl: normalized, token, createdAt: Date.now(), tryCount: 0 },
     ];
     store.getState().setXcashuTokens(next);
+  },
+
+  setXcashuTopUpPending: (baseUrl, token, pending) => {
+    const normalized = normalizeBaseUrl(baseUrl);
+    const tokens = store.getState().xcashuTokens;
+    const existing = tokens[normalized];
+    if (!existing?.some(entry => entry.token === token)) return;
+    store.getState().setXcashuTokens({
+      ...tokens,
+      [normalized]: existing.map(entry => entry.token === token
+        ? { ...entry, topUpPending: pending ? true : undefined }
+        : entry),
+    });
   },
 
   removeXcashuToken: (baseUrl, token) => {
