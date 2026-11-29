@@ -1,3 +1,5 @@
+import type { AttestationMetadata } from "../../core/types";
+
 export interface UsageTrackingEntry {
   id: string;
   timestamp: number;
@@ -6,6 +8,8 @@ export interface UsageTrackingEntry {
   requestId: string;
   nodeRequestId?: string;
   upstreamResponseId?: string;
+  /** SDK-verified TLS appraisal for this reply; absent for ordinary transport. */
+  attestation?: AttestationMetadata;
   cost: number;
   satsCost: number;
   promptTokens: number;

@@ -11,6 +11,7 @@ import { StreamProcessor } from "./StreamProcessor";
 import type {
   AlertLevel,
   ModelPathPin,
+  RoutstrClient,
   RoutstrClientMode,
 } from "./RoutstrClient";
 import { parseCoreError, summarizeCoreError } from "../core/errorTypes";
@@ -44,6 +45,8 @@ export type { ResolveContextInput, ResolvedContext } from "./resolveRequestConte
  *    resolves a mint, and builds a RoutstrClient internally.
  */
 export interface FetchOptions {
+  /** Only use providers with a configured Enclava attestation pin. */
+  teeRequired?: boolean;
   requestLifecycleDriver?: RequestLifecycleDriver;
   lifecycle?: RequestLifecycleContext;
   trackLifecycle?: boolean;
@@ -121,6 +124,7 @@ interface FetchAIResponseClient {
     lifecycle?: RequestLifecycleContext;
     requestLifecycleDriver?: RequestLifecycleDriver;
     trackLifecycle?: boolean;
+    teeRequired?: boolean;
     path: string;
     method: string;
     body?: unknown;
@@ -136,6 +140,9 @@ interface FetchAIResponseClient {
     pinnedProvider?: boolean;
   }): Promise<Response>;
   getMode(): RoutstrClientMode;
+  supportsEnclavaProvider?(baseUrl: string): boolean;
+  getProviderManager?(): ProviderManager;
+  setDebugLevel?: RoutstrClient["setDebugLevel"];
   getRequestLifecycleDriver?(): RequestLifecycleDriver | undefined;
 }
 
@@ -179,6 +186,10 @@ export async function fetchAIResponse(
   const lifecycle = options.lifecycle ?? (options.trackLifecycle !== false ? await beginRequestLifecycle({ driver: options.requestLifecycleDriver ?? deps.client?.getRequestLifecycleDriver?.(), method: "POST", path: "/v1/chat/completions", modelId: options.modelId ?? options.selectedModel?.id, stream: true, mode: options.mode, logger: deps.logger }) : undefined);
   try {
     await lifecycle?.updateRequest({ modelId: options.modelId ?? options.selectedModel?.id, stream: true });
+    const routingClient = deps.client;
+    if (options.teeRequired && typeof routingClient?.supportsEnclavaProvider !== "function") {
+      throw new Error("teeRequired needs a preconfigured NodeRoutstrClient");
+    }
     // ── Resolve selectedModel / baseUrl / mintUrl / client ────────────
     let selectedModel: Model;
     let baseUrl: string;
@@ -239,6 +250,9 @@ export async function fetchAIResponse(
         logger: deps.logger,
         modelManager: options.modelManager,
         providerManager: options.providerManager,
+        teeRequired: options.teeRequired,
+        client: routingClient?.getProviderManager && routingClient.setDebugLevel
+          ? routingClient as RoutstrClient : undefined,
         usageTrackingDriver: options.usageTrackingDriver,
         sdkStore: options.sdkStore,
       }), options.abortSignal);
@@ -256,6 +270,9 @@ export async function fetchAIResponse(
       );
     }
 
+    if (options.teeRequired && client.supportsEnclavaProvider?.(baseUrl) !== true) {
+      throw new Error("No TEE provider discovered for this request");
+    }
     const apiMessages = await convertMessages(messageHistory);
 
     callbacks.onPaymentProcessing?.(true);
@@ -296,6 +313,7 @@ export async function fetchAIResponse(
       lifecycle,
       requestLifecycleDriver: options.requestLifecycleDriver,
       trackLifecycle: options.trackLifecycle,
+      ...(options.teeRequired ? { teeRequired: true } : {}),
       path: "/v1/chat/completions",
       method: "POST",
       body,

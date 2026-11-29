@@ -192,7 +192,7 @@ const fetchProviderInfo = async (
     // abort (withProviderDeadline), so the probe can never hold its caller
     // past it.
     const info = await withProviderDeadline(async (signal) => {
-      const response = await fetch(`${normalized}v1/info`, { signal });
+      const response = await fetch(`${normalized}v1/info`, { credentials: "omit", signal });
       if (!response.ok) {
         throw new Error(`Failed ${response.status}`);
       }
@@ -257,6 +257,7 @@ export interface ModelProviderPrice {
 
 /** Options shared by the price ranking and best-provider selection. */
 export interface ProviderRankingOptions {
+  providerEligible?: (baseUrl: string) => boolean;
   torMode?: boolean;
   includeDisabled?: boolean;
   /**
@@ -1561,7 +1562,7 @@ export class ProviderManager {
     modelId: string,
     currentBaseUrl: string,
     attemptedProviders: ReadonlySet<string> = new Set(),
-    options: { acceptableMintUrls?: string[] } = {}
+    options: { acceptableMintUrls?: string[]; providerEligible?: (baseUrl: string) => boolean } = {}
   ): string | null {
     try {
       // Empty when the wallet knows no funded mint; providerAcceptsAnyMint
@@ -1573,6 +1574,7 @@ export class ProviderManager {
         // The same basket routing ranks on, so a failover hop and the initial
         // pick agree on which node is cheapest.
         basket: WARM_COST_BASKET,
+        providerEligible: options.providerEligible,
       }).find(
         ({ baseUrl }) =>
           baseUrl !== currentBaseUrl &&
@@ -1647,6 +1649,7 @@ export class ProviderManager {
     modelId: string,
     options: {
       torMode?: boolean;
+      providerEligible?: (baseUrl: string) => boolean;
       excludeBaseUrl?: string;
       excludeBaseUrls?: ReadonlySet<string>;
       acceptableMintUrls?: string[];
@@ -1690,7 +1693,7 @@ export class ProviderManager {
     const ranked = await Promise.all(
       nodes.map(async (nodeUrl) => {
         const baseUrl = normalizeProviderUrl(nodeUrl);
-        if (!baseUrl) return [];
+        if (!baseUrl || options.providerEligible?.(baseUrl) === false) return [];
         if (options.excludeBaseUrl && baseUrl === options.excludeBaseUrl) {
           return [];
         }
@@ -1921,6 +1924,7 @@ export class ProviderManager {
     const results: ModelProviderPrice[] = [];
 
     for (const [baseUrl, models] of Object.entries(allModels)) {
+      if (options.providerEligible?.(baseUrl) === false) continue;
       if (!includeDisabled && disabledProviders.has(baseUrl)) continue;
       if (this.isOnCooldown(baseUrl, modelId)) continue;
       if (torMode && !baseUrl.includes(".onion")) continue;

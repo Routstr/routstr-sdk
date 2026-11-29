@@ -8,6 +8,7 @@ import type {
 } from "./interfaces";
 import type { UsageTrackingEntry } from "./types";
 import { buildAggregateSql, mapAggregateRow } from "./aggregate";
+import { readAttestationMetadata } from "./attestation";
 
 const MIGRATION_MARKER_KEY = "usage_tracking_migration_v1";
 
@@ -28,6 +29,7 @@ const ADDED_COLUMNS: ReadonlyArray<{ name: string; type: string }> = [
   { name: "cache_creation_msats", type: "REAL" },
   { name: "remaining_balance_msats", type: "REAL" },
   { name: "output_images", type: "INTEGER" },
+  { name: "attestation", type: "TEXT" },
 ];
 
 const normalizeBaseUrl = (baseUrl: string): string =>
@@ -157,10 +159,10 @@ export const createBunSqliteUsageTrackingDriver = (
         provider, base_msats, input_msats, output_msats, total_msats,
         total_usd, cache_read_input_tokens, cache_creation_input_tokens,
         cache_read_msats, cache_creation_msats, remaining_balance_msats, node_request_id, upstream_response_id,
-        output_images
+        output_images, attestation
       ) VALUES (
         ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
       )
     `).run(
       entry.id,
@@ -189,7 +191,8 @@ export const createBunSqliteUsageTrackingDriver = (
       entry.remainingBalanceMsats ?? null,
       entry.nodeRequestId ?? null,
       entry.upstreamResponseId ?? null,
-      entry.outputImages ?? null
+      entry.outputImages ?? null,
+      entry.attestation ? JSON.stringify(entry.attestation) : null
     );
   };
 
@@ -221,6 +224,7 @@ export const createBunSqliteUsageTrackingDriver = (
     cacheCreationMsats: row.cache_creation_msats ?? undefined,
     remainingBalanceMsats: row.remaining_balance_msats ?? undefined,
     outputImages: row.output_images ?? undefined,
+    ...readAttestationMetadata(row.attestation),
   });
 
   const ensureMigrated = async (): Promise<void> => {

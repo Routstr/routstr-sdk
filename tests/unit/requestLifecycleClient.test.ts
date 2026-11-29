@@ -382,7 +382,9 @@ describe("preflight and usage lifecycle", () => {
     const driver = createMemoryRequestLifecycleDriver();
     const c = client();
     c.requestLifecycleDriver = driver;
-    c._prepareRoutedRequest = vi.fn(async () => {
+    c.providerManager = { getModelForProvider: vi.fn(async () => null) };
+    c._checkBalance = vi.fn(async () => {});
+    c._spendToken = vi.fn(async () => {
       throw new ProviderMintBalanceError(100, 200, params.baseUrl, [
         params.mintUrl,
       ]);

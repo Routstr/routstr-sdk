@@ -43,6 +43,7 @@ function hasModelPathHeader(headers?: Record<string, string>): boolean {
 export interface ResolveContextInput {
   /** The model ID to route (e.g., "gpt-4o"). Required for auto-discovery. */
   modelId: string;
+  teeRequired?: boolean;
   /** Optional: force a specific provider base URL (skips ranking). */
   forcedProvider?: string;
   /** Optional: caller-supplied request headers (an x-routstr-model-path
@@ -158,6 +159,14 @@ export async function resolveRequestContext(
     logger,
   } = input;
 
+  const providerEligible = input.teeRequired
+    ? (baseUrl: string) => input.client?.supportsEnclavaProvider?.(baseUrl) === true
+    : undefined;
+  const noProvider = () => new Error(input.teeRequired
+    ? "No TEE provider discovered for this request"
+    : `No providers found for model: ${modelId}`);
+  if (input.teeRequired && !input.client) throw noProvider();
+
   // ── ModelManager bootstrap ──────────────────────────────────────────
   let modelManager: ModelManager;
 
@@ -165,6 +174,7 @@ export async function resolveRequestContext(
     modelManager = providedModelManager;
     const providers = modelManager.getBaseUrls();
     if (providers.length === 0) {
+      if (input.teeRequired) throw noProvider();
       throw new Error("No providers available - run bootstrap first");
     }
   } else {
@@ -180,6 +190,7 @@ export async function resolveRequestContext(
 
     const providers = await modelManager.bootstrapProviders(torMode);
     if (providers.length === 0) {
+      if (input.teeRequired) throw noProvider();
       throw new Error("No providers available");
     }
 
@@ -189,6 +200,7 @@ export async function resolveRequestContext(
   // ── ProviderManager ─────────────────────────────────────────────────
   const providerManager =
     providedProviderManager ??
+    input.client?.getProviderManager?.() ??
     new ProviderManager(discoveryAdapter, sdkStore, logger);
 
   // ── Wallet-funded mints (for mint-aware provider selection) ─────────
@@ -236,6 +248,8 @@ export async function resolveRequestContext(
       ? forcedProvider
       : `${forcedProvider}/`;
 
+    if (providerEligible?.(normalizedProvider) === false) throw noProvider();
+
     // Honor disabled providers list even for forced providers.
     // This includes manually-disabled providers that must never be
     // re-enabled by a Nostr review sync cycle.
@@ -252,6 +266,7 @@ export async function resolveRequestContext(
     // forced provider also serves requests using the canonical id.
     const match = findModelForId(models, modelId, discoveryAdapter.getModelIdMappings?.() ?? undefined);
     if (!match) {
+      if (input.teeRequired) throw noProvider();
       throw new Error(
         `Provider ${normalizedProvider} does not offer model: ${modelId}`
       );
@@ -324,10 +339,11 @@ export async function resolveRequestContext(
     // degrades to the normal price ranking unpinned.
     const ranking = await providerManager.getModelPathProviderRanking(
       modelId,
-      { torMode }
+      { torMode, ...(providerEligible ? { providerEligible } : {}) }
     );
-    if (ranking.length > 0) {
-      const best = pickAcceptableProvider(ranking) ?? ranking[0];
+    const eligibleRanking = providerEligible ? ranking.filter(entry => providerEligible(entry.baseUrl)) : ranking;
+    if (eligibleRanking.length > 0) {
+      const best = pickAcceptableProvider(eligibleRanking) ?? eligibleRanking[0];
       baseUrl = best.baseUrl;
       selectedModel = best.model;
       modelPath = {
@@ -338,12 +354,13 @@ export async function resolveRequestContext(
     } else {
       const fallback = providerManager.getProviderPriceRankingForModel(
         modelId,
-        { torMode, includeDisabled: false, basket: WARM_COST_BASKET }
+        { torMode, includeDisabled: false, basket: WARM_COST_BASKET, ...(providerEligible ? { providerEligible } : {}) }
       );
-      if (fallback.length === 0) {
-        throw new Error(`No providers found for model: ${modelId}`);
+      const eligibleFallback = providerEligible ? fallback.filter(entry => providerEligible(entry.baseUrl)) : fallback;
+      if (eligibleFallback.length === 0) {
+        throw noProvider();
       }
-      const fallbackBest = pickAcceptableProvider(fallback) ?? fallback[0];
+      const fallbackBest = pickAcceptableProvider(eligibleFallback) ?? eligibleFallback[0];
       baseUrl = fallbackBest.baseUrl;
       selectedModel = fallbackBest.model;
     }
@@ -354,13 +371,15 @@ export async function resolveRequestContext(
       torMode,
       includeDisabled: false,
       basket: WARM_COST_BASKET,
+      ...(providerEligible ? { providerEligible } : {}),
     });
-    if (ranking.length === 0) {
-      throw new Error(`No providers found for model: ${modelId}`);
+    const eligibleRanking = providerEligible ? ranking.filter(entry => providerEligible(entry.baseUrl)) : ranking;
+    if (eligibleRanking.length === 0) {
+      throw noProvider();
     }
     // Cheapest-first among providers that accept a funded mint (fail open
     // when the mint cache is empty).
-    const cheapest = pickAcceptableProvider(ranking) ?? ranking[0];
+    const cheapest = pickAcceptableProvider(eligibleRanking) ?? eligibleRanking[0];
     baseUrl = cheapest.baseUrl;
     selectedModel = cheapest.model;
   }

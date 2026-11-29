@@ -13,6 +13,8 @@
  * with their real status/body.
  */
 
+import { copyAttestationMetadata } from "./attestationMetadata";
+import { ambientProviderFetch, type ProviderFetch } from "./ProviderFetch";
 import type { SecureClient as SecureClientType, VerificationDocument } from "tinfoil";
 import {
   injectUserCacheSecret,
@@ -52,6 +54,8 @@ export interface TinfoilClientOptions {
    * routstrd data directory).
    */
   tinfoilCacheSecretPath?: string;
+  /** The origin-bound SDK transport for the sealed provider request. */
+  providerFetch?: ProviderFetch;
 }
 
 const TINFOIL_MODEL_PREFIX = "tinfoil-";
@@ -309,7 +313,7 @@ async function fetchTinfoilEhbpOnce(
   const { request: encryptedRequest, context: requestContext } =
     await serverIdentity.encryptRequestWithContext(request);
 
-  const response = await fetch(encryptedRequest, {
+  const response = await (options.providerFetch ?? ambientProviderFetch(options.baseUrl))(encryptedRequest, {
     signal: normalized.init?.signal,
   });
   if (!requestContext) {
@@ -325,7 +329,9 @@ async function fetchTinfoilEhbpOnce(
   }
 
   const token = await extractSessionRecoveryToken(requestContext);
-  return await decryptResponseWithToken(response, token);
+  const decrypted = await decryptResponseWithToken(response, token);
+  copyAttestationMetadata(response, decrypted);
+  return decrypted;
 }
 
 /**

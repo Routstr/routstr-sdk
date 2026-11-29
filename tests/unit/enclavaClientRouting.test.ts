@@ -1,0 +1,270 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { RoutstrClient, type RoutstrClientConfig } from "../../client/RoutstrClient";
+import { ambientProviderFetch, ProviderPrewriteError, type ProviderFetch } from "../../client/ProviderFetch";
+import { setAttestationMetadata } from "../../client/attestationMetadata";
+import { ProviderTopUpUnresolvedError } from "../../wallet/BalanceManager";
+import { ModelManager } from "../../discovery/ModelManager";
+import { fetchAIResponse } from "../../client/fetchAIResponse";
+import { routeRequests } from "../../routeRequests";
+import type { Model, SdkLogger } from "../../core/types";
+import type { WalletAdapter, StorageAdapter } from "../../wallet/interfaces";
+import type { DiscoveryAdapter } from "../../discovery/interfaces";
+import type { UsageTrackingEntry } from "../../storage/usageTracking";
+import type { SdkStore } from "../../storage/store";
+
+const A = "https://attested-a.example/";
+const B = "https://attested-b.example/";
+const OPEN = "https://open.example/";
+const MINT = "https://mint.example/";
+const MODEL = "test-model";
+const KEY = "sk-existing";
+const PROOF = { bundle_sha256: "a".repeat(64), policy_sha256: "b".repeat(64), channel_spki_sha256: "c".repeat(64) };
+const PASS = { id: "reply", choices: [], usage: { prompt_tokens: 1, completion_tokens: 1 } };
+const logger: SdkLogger = { log() {}, error() {}, warn() {}, debug() {}, child() { return this; } };
+const model = (price: number) => ({ id: MODEL, sats_pricing: { prompt: price, completion: price, max_cost: 100, max_completion_cost: 50 } }) as Model;
+
+function harness(options: { pins?: string[]; balance?: number; noKeys?: boolean; noModels?: boolean; cap?: number; emptyWallet?: boolean } = {}) {
+  const pins = new Set(options.pins ?? [A, B]);
+  const choices = options.noModels ? {} : { [OPEN]: [model(1)], [A]: [model(2)], [B]: [model(3)] };
+  const getCachedModels = vi.fn(() => choices);
+  const discovery = {
+    getCachedModels, getCachedMints: () => ({}), getCachedProviderInfo: () => ({ [A]: {}, [B]: {}, [OPEN]: {} }),
+    getBaseUrlsList: () => Object.keys(choices), getDisabledProviders: () => [],
+    getModelIdMappings: () => null, getModelIdMappingsEvent: () => null, setModelIdMappings() {}, setModelIdMappingsEvent() {},
+    getModelPathWhitelist: () => ({}), getModelPathWhitelistEvent: () => null, setModelPathWhitelist() {}, setModelPathWhitelistEvent() {},
+  } as unknown as DiscoveryAdapter;
+  const keys = new Map<string, { key: string; baseUrl: string; balance: number; lastUsed: number | null }>();
+  const balance = options.balance ?? 500;
+  if (!options.noKeys) [A, B, OPEN].forEach(baseUrl => keys.set(baseUrl, { key: KEY, baseUrl, balance, lastUsed: null }));
+  const storage = {
+    getApiKey: (baseUrl: string) => keys.get(baseUrl) ?? null,
+    getApiKeyDistribution: () => [...keys.values()].map(entry => ({ baseUrl: entry.baseUrl, amount: entry.balance })),
+    getAllApiKeys: () => [...keys.values()],
+    setApiKey: (baseUrl: string, key: string) => keys.set(baseUrl, { baseUrl, key, balance: 0, lastUsed: null }),
+    updateApiKeyBalance(baseUrl: string, balance: number) { const key = keys.get(baseUrl); if (key) key.balance = balance; },
+    removeApiKey: (baseUrl: string) => keys.delete(baseUrl),
+    touchApiKeyLastUsed() {}, addXcashuToken() {}, removeXcashuToken() {},
+    getXcashuTokens: () => ({}), flush: async () => {},
+  } as unknown as StorageAdapter;
+  const sendToken = vi.fn(async (_mint: string, _amount: number) => "cashuA-local-bootstrap");
+  const receiveToken = vi.fn();
+  const wallet = { getActiveMintUrl: () => MINT, getBalances: async () => options.emptyWallet ? {} : ({ [MINT]: 1000 }), getMintUnits: () => ({ [MINT]: "sat" }), sendToken, receiveToken } as unknown as WalletAdapter;
+  const onReady = vi.fn(async (_baseUrl: string) => {});
+  const wire = vi.fn<ProviderFetch>(async input => {
+    const url = new URL(input instanceof Request ? input.url : input);
+    if (url.pathname === "/v1/wallet/info") return Response.json({ balance: balance * 1000, api_key: KEY });
+    const response = Response.json(PASS);
+    setAttestationMetadata(response, PROOF);
+    return response;
+  });
+  const writeUsage = vi.fn(async (_entry: UsageTrackingEntry) => {});
+  const config = { enclavaMaxDepositSats: options.cap ?? 1000, logger,
+    sdkStore: { getState: () => ({ clientIds: [], failedProviders: [], lastFailed: {}, providersOnCooldown: [], setLastFailedTimestamp() {}, addFailedProvider() {} }) } as unknown as SdkStore,
+    usageTrackingDriver: { append: writeUsage } as RoutstrClientConfig["usageTrackingDriver"],
+  };
+  class TestClient extends RoutstrClient {
+    protected isEnclavaProvider(baseUrl: string): boolean { return pins.has(new URL(baseUrl).origin + "/"); }
+    protected assertEnclavaReady(baseUrl: string): Promise<void> { return onReady(baseUrl); }
+    protected providerFetch(baseUrl: string): ProviderFetch {
+      return this.isEnclavaProvider(baseUrl) ? wire : super.providerFetch(baseUrl);
+    }
+  }
+  const client = new TestClient(wallet, storage, discovery, "min", "apikeys", config);
+  const modelManager = new ModelManager(discovery, { logger });
+  const params = { modelId: MODEL, path: "/v1/responses", method: "POST", baseUrl: A, mintUrl: MINT, body: { model: MODEL, input: "secret" }, trackLifecycle: false };
+  const request = (overrides: Partial<typeof params> & { teeRequired?: boolean; pinnedProvider?: boolean } = {}) => client.routeRequest({ ...params, ...overrides });
+  const names = () => wire.mock.calls.map(([input]) => String(input));
+  return { client, config, discovery, keys, modelManager, names, onReady, receiveToken, request, sendToken, storage, wallet, wire, writeUsage };
+}
+
+afterEach(() => vi.unstubAllGlobals());
+
+describe("Enclava client routing on the API-key flow", () => {
+  it("selects a TEE node instead of the cheapest ambient node; fails over prewrite to another pin", async () => {
+    const h = harness();
+    const ambient = vi.fn();
+    vi.stubGlobal("fetch", ambient);
+    h.wire.mockImplementationOnce(async () => { throw new ProviderPrewriteError("appraisal failed before write"); });
+    const response = await routeRequests({ client: h.client, modelManager: h.modelManager, modelId: MODEL, teeRequired: true,
+      path: "/v1/responses", requestBody: { model: MODEL, input: "secret" },
+      walletAdapter: h.wallet, storageAdapter: h.storage, discoveryAdapter: h.discovery, logger, trackLifecycle: false });
+    expect(response.status).toBe(200);
+    expect(response.attestation).toEqual(PROOF);
+    await response.finalize?.();
+    expect(h.writeUsage).toHaveBeenCalledWith(expect.objectContaining({ attestation: PROOF }));
+    expect(h.names()).toEqual([`${A}v1/responses`, `${B}v1/responses`, `${B}v1/wallet/info`]);
+    expect(ambient).not.toHaveBeenCalled();
+    expect(h.receiveToken).not.toHaveBeenCalled();
+  });
+
+  it("does not downgrade when the only pinned candidate fails during readiness", async () => {
+    const h = harness({ pins: [A], noKeys: true, emptyWallet: true });
+    const failure = new ProviderPrewriteError("listing unavailable");
+    h.onReady.mockRejectedValue(failure);
+    await expect(h.request({ teeRequired: true })).rejects.toBe(failure);
+    expect(h.sendToken).not.toHaveBeenCalled();
+    expect(h.wire).not.toHaveBeenCalled();
+  });
+
+  it("fails closed before funding for cold discovery, unpinned origins, and base/browser config", async () => {
+    const h = harness({ noModels: true, noKeys: true, emptyWallet: true });
+    await expect(h.request({ teeRequired: true })).rejects.toThrow("No TEE provider discovered");
+    await expect(h.request({ baseUrl: OPEN, teeRequired: true })).rejects.toThrow("No TEE provider discovered");
+    expect(() => new RoutstrClient(h.wallet, h.storage, h.discovery, "min", "apikeys", { enclava: [] } as RoutstrClientConfig)).toThrow("requires NodeRoutstrClient");
+    expect(h.onReady).not.toHaveBeenCalled();
+    expect(h.sendToken).not.toHaveBeenCalled();
+  });
+
+  it("stops ambiguous inference failures without replay to a second provider", async () => {
+    const h = harness();
+    const failure = Object.assign(new Error("socket reset after send"), { code: "ECONNRESET" });
+    h.wire.mockRejectedValueOnce(failure);
+    await expect(h.request({ teeRequired: true })).rejects.toBe(failure);
+    expect(h.names()).toEqual([`${A}v1/responses`]);
+    expect(h.receiveToken).not.toHaveBeenCalled();
+  });
+
+  it("does not retry the original provider after the TEE pool is exhausted", async () => {
+    const h = harness();
+    const failure = new ProviderPrewriteError("appraisal failed");
+    h.wire.mockRejectedValue(failure);
+    await expect(h.request({ teeRequired: true })).rejects.toBe(failure);
+    expect(h.names()).toEqual([`${A}v1/responses`, `${B}v1/responses`]);
+  });
+
+  it("fails over a stored bootstrap wallet/info appraisal failure without deleting the key", async () => {
+    const h = harness({ balance: 500 });
+    const entry = h.keys.get(A)!;
+    entry.key = "cashuA-local-bootstrap";
+    h.wire.mockRejectedValueOnce(new ProviderPrewriteError("wallet socket failed appraisal"));
+    const response = await h.request({ teeRequired: true });
+    await response.finalize?.();
+    expect(h.keys.get(A)?.key).toBe("cashuA-local-bootstrap");
+    expect(h.names()).toEqual([`${A}v1/wallet/info`, `${B}v1/responses`, `${B}v1/wallet/info`]);
+    expect(h.sendToken).not.toHaveBeenCalled();
+  });
+
+  it("requires caller budget for a bootstrap deposit sized by public pricing", async () => {
+    const h = harness({ noKeys: true, cap: 0 });
+    await expect(h.request({ teeRequired: true })).rejects.toThrow("TEE bootstrap deposit exceeds");
+    expect(h.sendToken).not.toHaveBeenCalled();
+    expect(h.wire).not.toHaveBeenCalled();
+  });
+
+  it("skips a cap-blocked provider for a funded eligible origin, without marking it failed", async () => {
+    const h = harness({ cap: 0 });
+    h.keys.delete(A);
+    const markFailed = vi.spyOn(h.client.getProviderManager(), "markFailed");
+    const response = await h.request({ teeRequired: true });
+    await response.finalize?.();
+    expect(h.names()).toEqual([`${B}v1/responses`, `${B}v1/wallet/info`]);
+    expect(markFailed).not.toHaveBeenCalled();
+    expect(h.sendToken).not.toHaveBeenCalled();
+    await expect(h.request({ teeRequired: true, pinnedProvider: true })).rejects.toThrow("TEE bootstrap deposit exceeds");
+    expect(h.names()).toEqual([`${B}v1/responses`, `${B}v1/wallet/info`]);
+  });
+
+  it("stops before inference and failover when a proactive transfer is unresolved", async () => {
+    const h = harness({ balance: 1 });
+    vi.spyOn(h.client.getProviderManager(), "getRequiredSatsForModel").mockReturnValue(10);
+    const failure = new ProviderTopUpUnresolvedError(A);
+    const ensure = vi.spyOn(h.client.getBalanceManager(), "ensureBalance").mockRejectedValue(failure);
+    await expect(h.request({ teeRequired: true })).rejects.toBe(failure);
+    expect(ensure).toHaveBeenCalledOnce();
+    expect(h.names()).toEqual([]);
+    expect(h.onReady.mock.calls.flat()).not.toContain(B);
+  });
+
+  it("stops after a 402 when its reactive transfer is unresolved", async () => {
+    const h = harness();
+    vi.spyOn(h.client.getProviderManager(), "getRequiredSatsForModel").mockReturnValue(10);
+    h.wire.mockResolvedValueOnce(Response.json({ error: {
+      type: "insufficient_quota", code: "insufficient_balance", message: "shortfall",
+    } }, { status: 402 }));
+    h.wire.mockResolvedValueOnce(Response.json({ balance: 0, api_key: KEY }));
+    const failure = new ProviderTopUpUnresolvedError(A);
+    const ensure = vi.spyOn(h.client.getBalanceManager(), "ensureBalance").mockRejectedValue(failure);
+    await expect(h.request({ teeRequired: true })).rejects.toBe(failure);
+    expect(ensure).toHaveBeenCalledOnce();
+    expect(h.names()).toEqual([`${A}v1/responses`, `${A}v1/wallet/info`]);
+    expect(h.onReady.mock.calls.flat()).not.toContain(B);
+  });
+
+  it("keeps the configured client and the TEE policy in the auto-discovery streaming helper", async () => {
+    const h = harness();
+    const ambient = vi.fn();
+    vi.stubGlobal("fetch", ambient);
+    h.wire.mockImplementationOnce(async () => {
+      const response = new Response(
+        'data: {"choices":[{"delta":{"content":"attested hello"}}]}\n\ndata: [DONE]\n\n',
+        { headers: { "content-type": "text/event-stream" } },
+      );
+      setAttestationMetadata(response, PROOF);
+      return response;
+    });
+    const run = vi.spyOn(h.client, "routeRequest");
+    const onMessageAppend = vi.fn();
+    await fetchAIResponse({ modelId: MODEL, messageHistory: [{ role: "user", content: "secret" }],
+      teeRequired: true, trackLifecycle: false, modelManager: h.modelManager,
+      walletAdapter: h.wallet, storageAdapter: h.storage, discoveryAdapter: h.discovery,
+    }, {
+      onMessageAppend, onStreamingUpdate: vi.fn(), onThinkingUpdate: vi.fn(),
+      onBalanceUpdate: vi.fn(), onTransactionUpdate: vi.fn(),
+    }, { client: h.client, alertLevel: "min", logger });
+    expect(run).toHaveBeenCalledOnce();
+    expect(run).toHaveBeenCalledWith(expect.objectContaining({ teeRequired: true, baseUrl: A }));
+    expect(onMessageAppend).toHaveBeenCalledWith(expect.objectContaining({ role: "assistant", content: "attested hello" }));
+    expect((await run.mock.results[0].value).attestation).toEqual(PROOF);
+    expect(h.names()).toEqual([`${A}v1/chat/completions`, `${A}v1/wallet/info`]);
+    expect(ambient).not.toHaveBeenCalled();
+  });
+
+  it("cancels the SSE source with lifecycle tracking disabled even while usage is inspecting", async () => {
+    const h = harness();
+    const cancel = vi.fn();
+    h.wire.mockResolvedValueOnce(new Response(new ReadableStream({
+      start(controller) { controller.enqueue(new TextEncoder().encode('data: {"id":"stream"}\n\n')); },
+      cancel,
+    }), { headers: { "content-type": "text/event-stream" } }));
+    const response = await h.request({ teeRequired: true });
+    const reader = response.body!.getReader();
+    expect((await reader.read()).done).toBe(false);
+    await reader.cancel();
+    expect(cancel).toHaveBeenCalledOnce();
+    await response.finalize?.();
+  });
+
+  it("cannot mint a replacement bootstrap while an earlier topup remains unresolved", async () => {
+    const h = harness({ noKeys: true });
+    const failure = new ProviderTopUpUnresolvedError(A);
+    const check = vi.spyOn(h.client.getBalanceManager(), "assertNoUnresolvedTopUp").mockImplementation(() => { throw failure; });
+    await expect(h.request({ teeRequired: true })).rejects.toBe(failure);
+    expect(check).toHaveBeenCalledExactlyOnceWith(A);
+    expect(h.sendToken).not.toHaveBeenCalled();
+    expect(h.wire).not.toHaveBeenCalled();
+  });
+
+  it("preserves typed no-write failover when the outer headers deadline expires", async () => {
+    const h = harness();
+    h.wire.mockImplementationOnce(async (_input, init) => {
+      await new Promise<void>(resolve => init!.signal!.addEventListener("abort", () => resolve(), { once: true }));
+      throw new ProviderPrewriteError("readiness exceeded the caller's attempt budget");
+    });
+    const route = h.client.routeRequest.bind(h.client);
+    const response = await route({ teeRequired: true, trackLifecycle: false, baseUrl: A, mintUrl: MINT,
+      modelId: MODEL, method: "POST", path: "/v1/responses", body: { model: MODEL, stream: true }, deadlines: { ttfbMs: 20 } });
+    expect(response.status).toBe(200);
+    await response.finalize?.();
+    expect(h.names()).toEqual([`${A}v1/responses`, `${B}v1/responses`, `${B}v1/wallet/info`]);
+  });
+
+  it("does not follow redirects from plain provider calls and rejects cross-origin dispatch", async () => {
+    const redirect = vi.fn<typeof fetch>(async () => new Response(null, { status: 307, headers: { location: A } }));
+    vi.stubGlobal("fetch", redirect);
+    const dispatch = ambientProviderFetch(OPEN);
+    expect((await dispatch(`${OPEN}v1/responses`, { method: "POST", body: "secret" })).status).toBe(307);
+    expect(redirect).toHaveBeenCalledExactlyOnceWith(`${OPEN}v1/responses`, { method: "POST", body: "secret", redirect: "manual" });
+    await expect(dispatch(`${A}v1/responses`, { method: "POST", body: "secret" })).rejects.toBeInstanceOf(ProviderPrewriteError);
+    expect(redirect).toHaveBeenCalledTimes(1);
+  });
+});

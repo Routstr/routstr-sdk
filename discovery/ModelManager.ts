@@ -10,6 +10,7 @@ import { canonicalIdForModel, MODEL_ID_MAPPINGS, type ModelIdMappings } from "..
 import { parseModelPathWhitelist, type ModelPathWhitelist } from "../core/modelPathWhitelist";
 import type { DiscoveryAdapter, ProviderInfo } from "./interfaces";
 import { withProviderDeadline } from "./providerDeadline";
+import { ENCLAVA_RELEASE_KIND, verifyEnclavaListing } from "../client/EnclavaRelease";
 import {
   classifyProviderFailure,
   diffProviderOutage,
@@ -314,6 +315,7 @@ export class ModelManager {
   private eventStore: EventStore | null = null;
   private readonly memoryEventStore = new EventStore({ verifyEvent });
   private readonly queryLastUpdate = new Map<string, number>();
+  private readonly enclavaCoordinates = new Set<string>();
   private eventStoreDb: PersistentEventDatabase | null = null;
   private eventStoreInitPromise: Promise<EventStore | null> | null = null;
   private readonly eventStoreDbPath?: string;
@@ -497,6 +499,12 @@ export class ModelManager {
     } catch {
       return false;
     }
+  }
+
+  /** Keep signed updates to pinned listings even when they no longer advertise a URL. */
+  private isProviderListingEvidence(event: NostrEvent): boolean {
+    return this.isProviderAnnouncement(event) ||
+      this.enclavaCoordinates.has(`38421:${event.pubkey}:${getReplaceableIdentifier(event)}`);
   }
 
   /**
@@ -731,7 +739,7 @@ export class ModelManager {
     try {
       for (const kind of DISCOVERY_KINDS) {
         const accept = kind === 38421
-          ? (event: NostrEvent) => this.isProviderAnnouncement(event)
+          ? (event: NostrEvent) => this.isProviderListingEvidence(event)
           : undefined;
         const rows = eventStore.getTimeline({ kinds: [kind] });
         // Rows the read dropped are either superseded versions or events the
@@ -783,7 +791,7 @@ export class ModelManager {
     await Promise.all([
       this.getNostrEvents(
         { kinds: [38421], limit: 100 }, true, undefined,
-        (event) => this.isProviderAnnouncement(event)
+        (event) => this.isProviderListingEvidence(event)
       ),
       // Fetch all review labels, including approval -> avoid reversals.
       this.getNostrEvents(
@@ -954,13 +962,7 @@ export class ModelManager {
    * comes first. Events are deduplicated by id across relays.
    */
   private async collectNostrEvents(
-    filter: {
-      kinds?: number[];
-      authors?: string[];
-      "#t"?: string[];
-      "#d"?: string[];
-      limit?: number;
-    },
+    filter: Filter,
     relays: string[],
     timeoutMs: number,
     onEvent: (event: NostrEvent) => void
@@ -1035,6 +1037,7 @@ export class ModelManager {
 
     // Events are parsed as they arrive so callers can show live progress.
     const collectFromEvent = (event: NostrEvent) => {
+      if (event.kind === 38421 && !this.isProviderAnnouncement(event)) return;
       eventsFound += 1;
       options.onEventsFound?.(eventsFound);
 
@@ -1093,7 +1096,7 @@ export class ModelManager {
       forceRefresh,
       collectFromEvent,
       kind === 38421
-        ? (event) => this.isProviderAnnouncement(event)
+        ? (event) => this.isProviderListingEvidence(event)
         : undefined
     );
 
@@ -1316,6 +1319,80 @@ export class ModelManager {
     };
   }
 
+  /** Require the same adapter instance for discovery and Node routing. */
+  usesDiscoveryAdapter(adapter: DiscoveryAdapter): boolean {
+    return this.adapter === adapter;
+  }
+
+  /** Keep the latest pinned listing even if it withdraws its provider URL. */
+  trackEnclavaCoordinate(coordinate: string): void {
+    this.enclavaAnnouncementFilter(coordinate);
+    this.enclavaCoordinates.add(coordinate);
+  }
+
+  private enclavaAnnouncementFilter(coordinate: string) {
+    const match = /^38421:([0-9a-f]{64}):(.+)$/.exec(coordinate);
+    if (!match) throw new Error("Invalid Enclava provider announcement coordinate");
+    return { kinds: [38421], authors: [match[1]], "#d": [match[2]] } satisfies Filter;
+  }
+
+  /** Refresh the signed identity explicitly at startup or in a discovery refresh job. */
+  async primeEnclavaIdentity(coordinate: string, origin: string, forceRefresh = false): Promise<void> {
+    this.trackEnclavaCoordinate(coordinate);
+    const filter = this.enclavaAnnouncementFilter(coordinate);
+    const [announcements] = await Promise.all([
+      this.getNostrEvents(filter, forceRefresh, undefined, event =>
+        event.kind === 38421 && event.pubkey === filter.authors[0] &&
+        getReplaceableIdentifier(event) === filter["#d"][0]
+      ),
+      this.fetchReviewLabels(forceRefresh),
+    ]);
+    const [announcement] = announcements;
+    if (!announcement) throw new Error("Signed Enclava provider announcement not found");
+    const { releaseId } = verifyEnclavaListing(announcement, coordinate, origin);
+    const store = this.eventStore ?? this.memoryEventStore;
+    const releaseFilter = { kinds: [ENCLAVA_RELEASE_KIND], ids: [releaseId], limit: 1 };
+    // The release is immutable; a locally stored exact-ID match needs no refresh.
+    if (this.readStoredEvents(store, releaseFilter).length === 0) {
+      await this.getNostrEvents(releaseFilter, false, undefined, event =>
+        event.kind === ENCLAVA_RELEASE_KIND && event.id === releaseId
+      );
+    }
+    this.readEnclavaIdentity(coordinate, origin);
+  }
+
+  /** Read signed discovery evidence only. Never initializes storage or contacts relays. */
+  readEnclavaIdentity(coordinate: string, origin: string): { announcement: NostrEvent; release: NostrEvent; releaseId: string } {
+    const filter = this.enclavaAnnouncementFilter(coordinate);
+    const store = this.eventStore ?? this.memoryEventStore;
+    const url = this.normalizeUrl(origin);
+    const isDisabled = [
+      ...this.adapter.getDisabledProviders(),
+      ...(this.adapter.getManuallyDisabledProviders?.() ?? []),
+    ].some(base => {
+      try { return new URL(this.normalizeUrl(base)).origin === origin; }
+      catch { return false; }
+    });
+    if (isDisabled || !this.reachable(url) || this.excludeProviderUrls.some(base => this.normalizeUrl(base) === url)) {
+      throw new Error("Enclava provider is disabled or unavailable");
+    }
+    const [announcement] = this.readStoredEvents(store, filter);
+    if (!announcement) throw new Error("Signed Enclava provider announcement not found; prime Enclava discovery");
+    // Check the current listing, not an older version that happens to have a
+    // valid tuple. A new announcement can invalidate a previously usable pin.
+    const { releaseId } = verifyEnclavaListing(announcement, coordinate, origin);
+    const labels = latestReviewLabelsByNode(this.readStoredEvents(store, {
+      kinds: [38425], authors: [this.routstrPubkey],
+    }));
+    const label = labels.get(announcement.pubkey);
+    if (!label || !this.getEnabledReviewLabels().includes(label) || NEGATIVE_REVIEW_LABELS.has(label)) {
+      throw new Error("Enclava provider is missing an enabled review or has a negative review");
+    }
+    const [release] = this.readStoredEvents(store, { kinds: [ENCLAVA_RELEASE_KIND], ids: [releaseId] });
+    if (!release) throw new Error("Referenced Enclava release not found; prime Enclava discovery");
+    return { announcement, release, releaseId };
+  }
+
   /**
    * Resolve review labels (e.g. `sandbox`) to the provider base URLs whose
    * latest review carries them, using the same trusted index as the review
@@ -1377,9 +1454,10 @@ export class ModelManager {
       { kinds: [38421], limit: 100 },
       forceRefresh,
       undefined,
-      (event) => this.isProviderAnnouncement(event)
+      (event) => this.isProviderListingEvidence(event)
     );
     for (const event of events) {
+      if (!this.isProviderAnnouncement(event)) continue;
       const eventUrls: string[] = [];
       for (const tag of event.tags) {
         if (tag[0] === "u" && typeof tag[1] === "string" && tag[1]) {
@@ -1698,7 +1776,7 @@ export class ModelManager {
     if (running) return running;
 
     const request = withProviderDeadline(async (signal) => {
-      const res = await fetch(`${baseUrl}v1/models`, { signal });
+      const res = await fetch(`${baseUrl}v1/models`, { credentials: "omit", signal });
       if (!res.ok) throw new Error(`Failed to fetch models: ${res.status}`);
       const json = await res.json();
       return (Array.isArray(json?.data) ? json.data : []) as Model[];

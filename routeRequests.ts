@@ -41,6 +41,8 @@ export type { ResolveContextInput, ResolvedContext };
  * Options for routeRequests function
  */
 export interface RouteRequestOptions {
+  /** Only use providers with a configured Enclava attestation pin. */
+  teeRequired?: boolean;
   requestLifecycleDriver?: RequestLifecycleDriver;
   lifecycle?: RequestLifecycleContext;
   /** Optional: abort the in-flight request and stream consumption. */
@@ -207,6 +209,7 @@ async function resolveRouteRequestContext(options: RouteRequestOptions): Promise
       logger,
       requestResponseLogSink,
       client: options.client,
+      teeRequired: options.teeRequired,
     });
 
   const client = resolvedClient;
@@ -282,6 +285,7 @@ export async function routeRequests(
       lifecycle,
       requestLifecycleDriver: options.requestLifecycleDriver,
       trackLifecycle: options.trackLifecycle,
+      ...(options.teeRequired ? { teeRequired: true } : {}),
       signal: options.signal,
       reservedBalanceWaitMs: options.reservedBalanceWaitMs,
       deadlines: options.deadlines,
