@@ -189,6 +189,36 @@ describe("getNodeModelPathsForModel caching", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
+  it("does not return an hour-old entry when the retry fails", async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.fn(async () => jsonResponse({}, 503))
+      .mockResolvedValueOnce(jsonResponse(flatPayload("m", [PPQ])));
+    vi.stubGlobal("fetch", fetchMock);
+    const read = () => getNodeModelPathsForModel(NODE, "m");
+    expect((await read())?.data[0].paths[0].path).toBe(PPQ);
+    vi.advanceTimersByTime(60 * 60 * 1000);
+    expect(await read()).toBeNull(); // retry failed
+    expect(await read()).toBeNull(); // backoff
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not let a pre-clear fetch overwrite a newer result", async () => {
+    let release!: (response: Response) => void;
+    const pending = new Promise<Response>(resolve => { release = resolve; });
+    const fetchMock = vi.fn(async () => jsonResponse(flatPayload("m", [VENICE_DASH])))
+      .mockReturnValueOnce(pending);
+    vi.stubGlobal("fetch", fetchMock);
+    const read = () => getNodeModelPathsForModel(NODE, "m");
+    const beforeClear = read();
+    clearModelPathsCache();
+    const fresh = await read();
+    expect(fresh?.data[0].paths[0].path).toBe(VENICE_DASH);
+    release(jsonResponse(flatPayload("m", [PPQ])));
+    await beforeClear;
+    expect(await read()).toBe(fresh);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
   it("keys the entry by spelling set, so a narrow lookup cannot hide alias routes", async () => {
     const fetchMock = vi.fn(async (input: unknown) => {
       const id = new URL(String(input)).searchParams.get("model_id")!;
