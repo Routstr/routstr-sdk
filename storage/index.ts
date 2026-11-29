@@ -16,7 +16,12 @@ import type { DiscoveryAdapter } from "../discovery/interfaces";
 
 export type { StorageDriver } from "./types";
 export type { SdkStore } from "./store";
-export type { DiscoveryAdapter } from "../discovery/interfaces";
+export type {
+  DiscoveryAdapter,
+  ProviderNodeRecord,
+  ProviderNodeUpdate,
+  ResolvedProviderIdentity,
+} from "../discovery/interfaces";
 export type { StorageAdapter, XCashuTokenEntry } from "../wallet/interfaces";
 export type {
   AggregateUsageOptions,

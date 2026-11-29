@@ -12,6 +12,7 @@ const entry = (overrides: Partial<UsageTrackingEntry> = {}): UsageTrackingEntry 
   timestamp: overrides.timestamp ?? 100,
   modelId: overrides.modelId ?? "model-a",
   baseUrl: overrides.baseUrl ?? "https://provider.example.com",
+  nodeId: overrides.nodeId,
   requestId: overrides.requestId ?? "req-1",
   cost: overrides.cost ?? 1,
   satsCost: overrides.satsCost ?? 10,
@@ -201,6 +202,7 @@ describe("usage tracking aggregate", () => {
       client: "c1",
       provider: "prov-a",
       baseUrl: "https://p1/",
+      nodeId: "npub1nodea",
       satsCost: 10,
       cost: 1,
       promptTokens: 5,
@@ -223,6 +225,7 @@ describe("usage tracking aggregate", () => {
       client: "c1",
       provider: "prov-b",
       baseUrl: "https://p2/",
+      nodeId: "npub1nodeb",
       satsCost: 50,
       cost: 5,
       promptTokens: 100,
@@ -245,6 +248,7 @@ describe("usage tracking aggregate", () => {
       client: "c2",
       provider: "prov-a",
       baseUrl: "https://p1/",
+      nodeId: "npub1nodea",
       satsCost: 30,
       cost: 3,
       promptTokens: 1000,
@@ -313,6 +317,30 @@ describe("usage tracking aggregate", () => {
     ]);
   });
 
+  it("persists, filters and groups by node id in SQLite", async () => {
+    const driver = createSqliteUsageTrackingDriver({
+      dbPath: ":memory:",
+      tableName: "usage_tracking_node_id",
+    });
+    await driver.migrate();
+    await driver.appendMany([
+      entry({ id: "n1", nodeId: "npub1nodea", baseUrl: "https://old/", satsCost: 10 }),
+      entry({ id: "n2", nodeId: "npub1nodea", baseUrl: "https://new/", satsCost: 30 }),
+      entry({ id: "n3", nodeId: "npub1nodeb", baseUrl: "https://other/", satsCost: 50 }),
+    ]);
+
+    const rows = await driver.list({ nodeId: "npub1nodea" });
+    expect(rows.map((r) => r.id).sort()).toEqual(["n1", "n2"]);
+    expect(rows.every((r) => r.nodeId === "npub1nodea")).toBe(true);
+
+    const grouped = await driver.aggregate({ groupBy: "nodeId" });
+    expect(grouped.map((r) => r.group)).toEqual(["npub1nodeb", "npub1nodea"]);
+    expect(grouped.find((r) => r.group === "npub1nodea")).toMatchObject({
+      requests: 2,
+      satsCost: 40,
+    });
+  });
+
   it("groups by model sorted by satsCost descending", async () => {
     const driver = await seeded();
     const rows = await driver.aggregate({ groupBy: "modelId" });
@@ -336,6 +364,22 @@ describe("usage tracking aggregate", () => {
       totalMsats: 606,
       cacheReadInputTokens: 404,
     });
+  });
+
+  it("groups by node id, so usage follows a node across a domain change", async () => {
+    const driver = await seeded();
+    const rows = await driver.aggregate({ groupBy: "nodeId" });
+    expect(rows.map((r) => r.group)).toEqual(["npub1nodeb", "npub1nodea", null]);
+    expect(rows.find((r) => r.group === "npub1nodea")).toMatchObject({
+      requests: 2,
+      satsCost: 40,
+    });
+  });
+
+  it("filters by node id", async () => {
+    const driver = await seeded();
+    const rows = await driver.list({ nodeId: "npub1nodea" });
+    expect(rows.map((r) => r.id).sort()).toEqual(["1", "3"]);
   });
 
   it("buckets days by the caller's timezone offset", async () => {

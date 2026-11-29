@@ -214,6 +214,40 @@ accounting. A standalone verifier PASS does not establish that SDK routing,
 wallet operations, or streaming work against the deployment; no live SDK
 verification is claimed here.
 
+## Provider identity
+
+A Routstr node is identified by its Nostr key (`npub`), not by its domain. The
+URL is the transport; the npub is the identity. Discovery keeps a persisted
+`provider_nodes` registry (the node's signed kind-38421 announcements and the
+HTTP directory mirror) and resolves every provider URL through it. `/v1/info`
+is not an identity source: a domain that lapses can be taken over, so an
+unsigned claim there would let the new owner inherit the node's identity.
+
+This is what lets a node change domains without losing anything: the provider
+wallet key, the user's enable/disable choice, child keys and the outgoing-token
+ledger follow the npub, while model/mint caches for the retired endpoint are
+dropped so a dead domain is never ranked.
+
+```ts
+const manager = new ModelManager(discoveryAdapter, {});
+await manager.bootstrapProviders();
+
+// `baseUrl` is where the request goes; `npub` is who the node is.
+const identity = manager.resolveProviderIdentity("https://old.example/");
+console.log(identity.npub);        // npub1...
+console.log(identity.currentUrl);  // https://new.example/ after a move
+
+// Rankings expose both.
+for (const entry of providerManager.getProviderPriceRankingForModel("gpt-4o")) {
+  console.log(entry.npub, entry.baseUrl, entry.cost);
+}
+```
+
+Adapters that do not implement the optional identity methods
+(`resolveProviderIdentity`, `getProviderNodes`, `setProviderNodes`,
+`updateProviderNodes`, `isProviderDisabled`, `isProviderManuallyEnabled`) keep
+the legacy URL-as-identity behaviour.
+
 ## Exponential model cooldowns
 
 Model/provider and pinned upstream-path/provider failures immediately trigger a

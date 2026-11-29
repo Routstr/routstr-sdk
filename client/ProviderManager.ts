@@ -69,6 +69,8 @@ export const MODEL_PATH_WARM_BUDGET_MS = MODEL_PATHS_FETCH_TIMEOUT_MS + 5_000;
  */
 export interface ModelPathRouteCandidate {
   baseUrl: string;
+  /** Node identity (npub) behind `baseUrl`, when the adapter knows it. */
+  npub?: string;
   selector: string;
   /** This route's advertised pricing (required for automatic selection). */
   satsPricing: ModelPathSatsPricing;
@@ -244,6 +246,8 @@ const fetchProviderInfo = async (
  */
 export interface ModelProviderPrice {
   baseUrl: string;
+  /** Node identity (npub) behind `baseUrl`, when the adapter knows it. */
+  npub?: string;
   model: Model;
   /** Sats the node would settle for the whole basket, or for one picture
    *  where `pictureSats` is set. */
@@ -1151,6 +1155,29 @@ export class ProviderManager {
     return canonicalizeModelId(modelId, this.getModelIdMappings());
   }
 
+  /** Node identity (npub) behind a provider URL, when the adapter knows it. */
+  private providerNpub(baseUrl: string): string | undefined {
+    return (
+      this.discoveryAdapter.resolveProviderIdentity?.(baseUrl).npub ?? undefined
+    );
+  }
+
+  /**
+   * True when the node behind `baseUrl` is disabled (by review or by the
+   * user). Identity-aware adapters resolve the URL to the node's npub, so a
+   * provider disabled under its old domain stays disabled after a move;
+   * adapters without identity support fall back to URL membership.
+   */
+  private isProviderDisabled(
+    baseUrl: string,
+    disabledUrls: ReadonlySet<string>
+  ): boolean {
+    if (this.discoveryAdapter.isProviderDisabled) {
+      return this.discoveryAdapter.isProviderDisabled(baseUrl);
+    }
+    return disabledUrls.has(baseUrl);
+  }
+
   /**
    * Hydrate in-memory state from persistent store
    */
@@ -1768,7 +1795,7 @@ export class ProviderManager {
           options.acceptableMintUrls &&
           !this.providerAcceptsAnyMint(baseUrl, options.acceptableMintUrls)
         ) return [];
-        if (disabledProviders.has(baseUrl)) return [];
+        if (this.isProviderDisabled(baseUrl, disabledProviders)) return [];
         // Enforce the transport invariant both ways (same as
         // getProviderPriceRankingForModel): Tor mode is onion-only, clearnet
         // mode never touches onion nodes. The auto-selection nodes are
@@ -1827,8 +1854,16 @@ export class ProviderManager {
               ? estimateCost(satsPricing, WARM_COST_BASKET).total
               : undefined;
           if (cost === undefined || !Number.isFinite(cost) || cost < 0) continue;
+          const npub = this.providerNpub(baseUrl);
           routes.push({
-            candidate: { baseUrl, selector, satsPricing, model, cost },
+            candidate: {
+              baseUrl,
+              ...(npub ? { npub } : {}),
+              selector,
+              satsPricing,
+              model,
+              cost,
+            },
             routeIndex: i,
           });
         }
@@ -1914,7 +1949,7 @@ export class ProviderManager {
           });
 
           if (!baseUrl) return report({ reason: "invalid-url" });
-          if (disabledProviders.has(baseUrl)) {
+          if (this.isProviderDisabled(baseUrl, disabledProviders)) {
             return report({ reason: "disabled" });
           }
           if (torMode !== isOnionUrl(baseUrl)) {
@@ -1995,7 +2030,7 @@ export class ProviderManager {
 
     for (const [baseUrl, models] of Object.entries(allModels)) {
       if (options.providerEligible?.(baseUrl) === false) continue;
-      if (!includeDisabled && disabledProviders.has(baseUrl)) continue;
+      if (!includeDisabled && this.isProviderDisabled(baseUrl, disabledProviders)) continue;
       if (this.isOnCooldown(baseUrl, modelId)) continue;
       if (torMode && !baseUrl.includes(".onion")) continue;
       if (
@@ -2012,8 +2047,10 @@ export class ProviderManager {
 
       const breakdown = estimateCost(match.sats_pricing, basket);
 
+      const npub = this.providerNpub(baseUrl);
       results.push({
         baseUrl,
+        ...(npub ? { npub } : {}),
         model: match,
         cost: pictureSats ?? breakdown.total,
         pictureSats,

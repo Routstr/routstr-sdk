@@ -47,6 +47,7 @@ const ADDED_COLUMNS: ReadonlyArray<{ name: string; type: string }> = [
   { name: "remaining_balance_msats", type: "REAL" },
   { name: "output_images", type: "INTEGER" },
   { name: "attestation", type: "TEXT" },
+  { name: "node_id", type: "TEXT" },
 ];
 
 const normalizeBaseUrl = (baseUrl: string): string =>
@@ -98,6 +99,10 @@ const buildWhereClause = (
   if (options.baseUrl) {
     clauses.push("base_url = ?");
     params.push(normalizeBaseUrl(options.baseUrl));
+  }
+  if (options.nodeId) {
+    clauses.push("node_id = ?");
+    params.push(options.nodeId);
   }
   if (options.sessionId) {
     clauses.push("session_id = ?");
@@ -194,10 +199,10 @@ export const createSqliteUsageTrackingDriver = (
           provider, base_msats, input_msats, output_msats, total_msats,
           total_usd, cache_read_input_tokens, cache_creation_input_tokens,
           cache_read_msats, cache_creation_msats, remaining_balance_msats, node_request_id, upstream_response_id,
-          output_images, attestation
+          output_images, attestation, node_id
         ) VALUES (
           ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-          ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+          ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
         )
       `);
       connection.exec("COMMIT");
@@ -244,7 +249,8 @@ export const createSqliteUsageTrackingDriver = (
       entry.nodeRequestId ?? null,
       entry.upstreamResponseId ?? null,
       entry.outputImages ?? null,
-      entry.attestation ? JSON.stringify(entry.attestation) : null
+      entry.attestation ? JSON.stringify(entry.attestation) : null,
+      entry.nodeId ?? null
     );
   };
 
@@ -281,6 +287,7 @@ export const createSqliteUsageTrackingDriver = (
     timestamp: row.timestamp,
     modelId: row.model_id,
     baseUrl: row.base_url,
+    nodeId: row.node_id ?? undefined,
     requestId: row.request_id,
     nodeRequestId: row.node_request_id ?? undefined,
     upstreamResponseId: row.upstream_response_id ?? undefined,

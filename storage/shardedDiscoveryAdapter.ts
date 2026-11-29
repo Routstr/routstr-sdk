@@ -23,6 +23,12 @@ import type { ModelIdMappings } from "../core/modelMappings";
 import type { ModelPathWhitelist } from "../core/modelPathWhitelist";
 import type { StorageDriver } from "./types";
 import { SDK_STORAGE_KEYS } from "./keys";
+import {
+  getProviderNodeRegistry,
+  type ProviderNodeRegistry,
+} from "../discovery/nodeRegistry";
+import { normalizeBaseUrl as normalizeProviderUrl } from "../core/nodeIdentity";
+import { isOnionUrl } from "../utils/torUtils";
 
 // ---------------------------------------------------------------------------
 // Key helpers
@@ -46,8 +52,7 @@ const modelTsKey = (baseUrl: string): string =>
 // Helpers
 // ---------------------------------------------------------------------------
 
-const normalizeBaseUrl = (baseUrl: string): string =>
-  baseUrl.endsWith("/") ? baseUrl : `${baseUrl}/`;
+const normalizeBaseUrl = normalizeProviderUrl;
 
 // ---------------------------------------------------------------------------
 // Options
@@ -66,6 +71,27 @@ export const createShardedDiscoveryAdapter = async (
   options: ShardedDiscoveryAdapterOptions,
 ): Promise<DiscoveryAdapter> => {
   const { driver } = options;
+  // Identity resolution must be available before the adapter is handed out:
+  // disabled sets and cached models are compared through it.
+  const registry: ProviderNodeRegistry = getProviderNodeRegistry(driver);
+  await registry.ready;
+
+  const identityKeyFor = (baseUrl: string): string =>
+    registry.resolve(baseUrl).key;
+  const currentUrlFor = (baseUrl: string): string =>
+    registry.resolve(baseUrl, isOnionUrl(baseUrl)).currentUrl ??
+    normalizeBaseUrl(baseUrl);
+  const effectiveDisabled = (): string[] => {
+    const enabledKeys = new Set(
+      _manuallyEnabledProviders.map((url) => identityKeyFor(url))
+    );
+    const disabled = [
+      ...new Set([..._disabledProviders, ..._manuallyDisabledProviders]),
+    ];
+    return disabled
+      .map((url) => currentUrlFor(url))
+      .filter((url) => !enabledKeys.has(identityKeyFor(url)));
+  };
 
   // ---- Migration from legacy key-value blob ----
 
@@ -364,37 +390,52 @@ export const createShardedDiscoveryAdapter = async (
 
     // -- Disabled providers (kv) --
 
-    getDisabledProviders: () => {
-      const enabled = new Set(_manuallyEnabledProviders);
-      return [...new Set([..._disabledProviders, ..._manuallyDisabledProviders])].filter(
-        (url) => !enabled.has(url)
-      );
-    },
+    getDisabledProviders: () => effectiveDisabled(),
 
     setDisabledProviders: (urls: string[]) => {
-      const normalized = urls.map(normalizeBaseUrl);
+      const normalized = urls.map((url) => currentUrlFor(url));
       _disabledProviders = normalized;
       void driver.setItem(SDK_STORAGE_KEYS.DISABLED_PROVIDERS, normalized);
     },
 
     // -- Manually disabled providers (kv) --
 
-    getManuallyDisabledProviders: () => _manuallyDisabledProviders,
+    getManuallyDisabledProviders: () =>
+      _manuallyDisabledProviders.map((url) => currentUrlFor(url)),
 
     setManuallyDisabledProviders: (urls: string[]) => {
-      const normalized = urls.map(normalizeBaseUrl);
+      const normalized = urls.map((url) => currentUrlFor(url));
       _manuallyDisabledProviders = normalized;
       void driver.setItem(SDK_STORAGE_KEYS.MANUALLY_DISABLED_PROVIDERS, normalized);
     },
 
     // -- Manually enabled providers (kv) --
 
-    getManuallyEnabledProviders: () => _manuallyEnabledProviders,
+    getManuallyEnabledProviders: () =>
+      _manuallyEnabledProviders.map((url) => currentUrlFor(url)),
 
     setManuallyEnabledProviders: (urls: string[]) => {
-      const normalized = urls.map(normalizeBaseUrl);
+      const normalized = urls.map((url) => currentUrlFor(url));
       _manuallyEnabledProviders = normalized;
       void driver.setItem(SDK_STORAGE_KEYS.MANUALLY_ENABLED_PROVIDERS, normalized);
+    },
+
+    // -- Provider node identity (npub) --
+
+    resolveProviderIdentity: (baseUrl: string, options?: { torMode?: boolean }) =>
+      registry.resolve(baseUrl, options?.torMode),
+    getProviderNodes: () => registry.getProviderNodes(),
+    setProviderNodes: (records) => registry.setProviderNodes(records),
+    updateProviderNodes: (updates) => registry.updateProviderNodes(updates),
+    isProviderDisabled: (baseUrl: string) => {
+      const key = identityKeyFor(baseUrl);
+      return effectiveDisabled().some((url) => identityKeyFor(url) === key);
+    },
+    isProviderManuallyEnabled: (baseUrl: string) => {
+      const key = identityKeyFor(baseUrl);
+      return _manuallyEnabledProviders.some(
+        (url) => identityKeyFor(url) === key
+      );
     },
 
     // -- User-enabled review labels (kv) --

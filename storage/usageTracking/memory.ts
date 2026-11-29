@@ -26,6 +26,9 @@ const matchesFilters = (
   if (options.baseUrl && normalizeBaseUrl(entry.baseUrl) !== normalizeBaseUrl(options.baseUrl)) {
     return false;
   }
+  if (options.nodeId && entry.nodeId !== options.nodeId) {
+    return false;
+  }
   if (options.sessionId && entry.sessionId !== options.sessionId) {
     return false;
   }

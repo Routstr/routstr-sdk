@@ -6,11 +6,93 @@ import { bindStorageIdentity } from "../wallet/storageIdentity";
 import type { ProviderInfo, Model } from "../core";
 import type { ModelIdMappings } from "../core/modelMappings";
 import type { ModelPathWhitelist } from "../core/modelPathWhitelist";
+import {
+  getProviderNodeRegistry,
+  type ProviderNodeRegistry,
+} from "../discovery/nodeRegistry";
+import { normalizeBaseUrl } from "../core/nodeIdentity";
+import { isOnionUrl } from "../utils/torUtils";
 import { SDK_STORAGE_KEYS } from "./keys";
 import type { StorageDriver, SdkStorageState } from "./types";
 
-const normalizeBaseUrl = (baseUrl: string): string =>
-  baseUrl.endsWith("/") ? baseUrl : `${baseUrl}/`;
+/**
+ * Identity key for a provider URL. `node:<npub>` when the registry knows the
+ * node, `url:<base url>` otherwise. Every piece of node-scoped state compares
+ * through this key, so a node that changes domains keeps its state.
+ */
+const identityKeyFor = (
+  registry: ProviderNodeRegistry,
+  baseUrl: string
+): string => registry.resolve(baseUrl).key;
+
+/**
+ * Current endpoint for a URL's node (the URL itself when unknown), keeping the
+ * requested transport: an onion caller is never handed a clearnet endpoint.
+ */
+const currentUrlFor = (
+  registry: ProviderNodeRegistry,
+  baseUrl: string
+): string =>
+  registry.resolve(baseUrl, isOnionUrl(baseUrl)).currentUrl ??
+  normalizeBaseUrl(baseUrl);
+
+/**
+ * Adopt node identities into stored API keys and drop duplicates that turn
+ * out to be the same node at two URLs.
+ *
+ * A key is issued by the node's wallet, so it stays valid across a domain
+ * change. When an old-URL entry and a new-URL entry exist for one npub, the
+ * most recently used credential wins; a refund quarantine from either side is
+ * kept, because clearing it would let the next top-up strand a payout.
+ */
+const adoptApiKeyIdentities = (
+  keys: SdkStorageState["apiKeys"],
+  registry: ProviderNodeRegistry
+): SdkStorageState["apiKeys"] => {
+  const byIdentity = new Map<string, SdkStorageState["apiKeys"][number]>();
+
+  for (const entry of keys) {
+    const resolved = registry.resolve(entry.baseUrl);
+    const npub = entry.npub ?? resolved.npub ?? undefined;
+    const baseUrl = npub
+      ? registry.currentUrl(npub) ?? normalizeBaseUrl(entry.baseUrl)
+      : normalizeBaseUrl(entry.baseUrl);
+    const candidate = {
+      ...entry,
+      baseUrl,
+      ...(npub ? { npub } : {}),
+    };
+    const key = npub ? `node:${npub}` : `url:${baseUrl}`;
+    const existing = byIdentity.get(key);
+    if (!existing) {
+      byIdentity.set(key, candidate);
+      continue;
+    }
+
+    const existingUsed = existing.lastUsed ?? 0;
+    const candidateUsed = candidate.lastUsed ?? 0;
+    // A canonical `sk-...` credential is preferable to a bootstrap `cashu...`
+    // token for the same node; both resolve to the same key row on the node.
+    const isCanonical = (entry: { key: string }) =>
+      entry.key.startsWith("cashu") ? 0 : 1;
+    const preferred =
+      candidateUsed !== existingUsed
+        ? candidateUsed > existingUsed
+          ? candidate
+          : existing
+        : isCanonical(candidate) > isCanonical(existing)
+          ? candidate
+          : existing;
+    const other = preferred === candidate ? existing : candidate;
+    byIdentity.set(key, {
+      ...preferred,
+      refundPendingAt:
+        preferred.refundPendingAt ?? other.refundPendingAt,
+    });
+  }
+
+  return [...byIdentity.values()];
+};
 
 type XCashuTokenWrite = Omit<XCashuTokenEntry, "createdAt" | "tryCount"> &
   Partial<Pick<XCashuTokenEntry, "createdAt" | "tryCount">>;
@@ -23,6 +105,12 @@ export interface SdkStorageStore extends SdkStorageState {
   /** Wait for API key and token writes to reach storage. Retries a write that
    *  failed, and rejects while storage keeps failing. */
   flush: () => Promise<void>;
+  /**
+   * Shared npub -> endpoints registry. Not persisted as part of the state
+   * blob: the registry owns its own storage key and is shared with the
+   * discovery adapter over the same driver.
+   */
+  providerNodeRegistry: ProviderNodeRegistry;
   setNostrQueryLastUpdate: (value: Record<string, number>) => void;
   setModelsFromAllProviders: (value: Record<string, Model[]>) => void;
   setLastUsedModel: (value: string | null) => void;
@@ -124,10 +212,12 @@ export type SdkStore = StoreApi<SdkStorageStore>;
 
 const createEmptyStore = (
   driver: StorageDriver,
-  flush: () => Promise<void>
+  flush: () => Promise<void>,
+  providerNodeRegistry: ProviderNodeRegistry
 ): SdkStore =>
   createStore<SdkStorageStore>((set, get) => ({
     flush,
+    providerNodeRegistry,
     nostrQueryLastUpdate: {},
     setNostrQueryLastUpdate: (value) => {
       void driver.setItem(SDK_STORAGE_KEYS.NOSTR_QUERY_LAST_UPDATE, value);
@@ -754,6 +844,16 @@ const hydrateStoreFromDriver = async (
 
 type CredentialKey = keyof typeof CREDENTIAL_KEYS;
 
+/**
+ * Whether identity adoption changed the stored key list. API-key lists are
+ * small; comparing the serialised form avoids a field-by-field drift when a
+ * new optional field is added to the record.
+ */
+const apiKeysChanged = (
+  before: SdkStorageState["apiKeys"],
+  after: SdkStorageState["apiKeys"]
+): boolean => JSON.stringify(before) !== JSON.stringify(after);
+
 export const createSdkStore = ({
   driver,
 }: SdkStoreOptions): { store: SdkStore; hydrate: Promise<void> } => {
@@ -783,16 +883,67 @@ export const createSdkStore = ({
       )
     );
   };
-  const store = createEmptyStore(trackedDriver, flush);
+  const store = createEmptyStore(
+    trackedDriver,
+    flush,
+    getProviderNodeRegistry(driver)
+  );
+  // The registry can learn a node's npub after hydration (bootstrap, a lazy
+  // `/v1/info` probe). Adopt stored API keys as soon as it does, so a domain
+  // change made while the process was running is picked up too.
+  const registry = store.getState().providerNodeRegistry;
+  registry.onChange(() => {
+    const keys = store.getState().apiKeys;
+    const adopted = adoptApiKeyIdentities(keys, registry);
+    if (apiKeysChanged(keys, adopted)) store.getState().setApiKeys(adopted);
+  });
   return {
     store,
-    hydrate: hydrateStoreFromDriver(store, trackedDriver),
+    hydrate: hydrateStoreFromDriver(store, trackedDriver).then(async () => {
+      await registry.ready;
+      const keys = store.getState().apiKeys;
+      const adopted = adoptApiKeyIdentities(keys, registry);
+      if (apiKeysChanged(keys, adopted)) store.getState().setApiKeys(adopted);
+    }),
   };
 };
 
 export const createDiscoveryAdapterFromStore = (
   store: SdkStore
-): DiscoveryAdapter => ({
+): DiscoveryAdapter => {
+  const registry = store.getState().providerNodeRegistry;
+
+  /** Disabled URLs, resolved to each node's current endpoint. */
+  const effectiveDisabledUrls = (): string[] => {
+    const state = store.getState();
+    const enabledKeys = new Set(
+      state.manuallyEnabledProviders.map((url) => identityKeyFor(registry, url))
+    );
+    const disabled = [
+      ...new Set([...state.disabledProviders, ...state.manuallyDisabledProviders]),
+    ];
+    return disabled
+      .map((url) => currentUrlFor(registry, url))
+      .filter((url) => !enabledKeys.has(identityKeyFor(registry, url)));
+  };
+
+  const isDisabled = (baseUrl: string): boolean => {
+    const key = identityKeyFor(registry, baseUrl);
+    return effectiveDisabledUrls().some(
+      (url) => identityKeyFor(registry, url) === key
+    );
+  };
+
+  const isManuallyEnabled = (baseUrl: string): boolean => {
+    const key = identityKeyFor(registry, baseUrl);
+    return store
+      .getState()
+      .manuallyEnabledProviders.some(
+        (url) => identityKeyFor(registry, url) === key
+      );
+  };
+
+  return {
   getNostrQueryLastUpdate: () => store.getState().nostrQueryLastUpdate,
   setNostrQueryLastUpdate: (timestamps) => store.getState().setNostrQueryLastUpdate(timestamps),
   getCachedModels: () => store.getState().modelsFromAllProviders,
@@ -816,22 +967,38 @@ export const createDiscoveryAdapterFromStore = (
   },
   getLastUsedModel: () => store.getState().lastUsedModel,
   setLastUsedModel: (modelId) => store.getState().setLastUsedModel(modelId),
-  getDisabledProviders: () => {
-    const {
-      disabledProviders,
-      manuallyDisabledProviders,
-      manuallyEnabledProviders,
-    } = store.getState();
-    const enabled = new Set(manuallyEnabledProviders);
-    return [...new Set([...disabledProviders, ...manuallyDisabledProviders])].filter(
-      (url) => !enabled.has(url)
-    );
-  },
-  setDisabledProviders: (urls) => store.getState().setDisabledProviders(urls),
-  getManuallyDisabledProviders: () => store.getState().manuallyDisabledProviders,
-  setManuallyDisabledProviders: (urls) => store.getState().setManuallyDisabledProviders(urls),
-  getManuallyEnabledProviders: () => store.getState().manuallyEnabledProviders,
-  setManuallyEnabledProviders: (urls) => store.getState().setManuallyEnabledProviders(urls),
+  getDisabledProviders: () => effectiveDisabledUrls(),
+  setDisabledProviders: (urls) =>
+    store
+      .getState()
+      .setDisabledProviders(urls.map((url) => currentUrlFor(registry, url))),
+  getManuallyDisabledProviders: () =>
+    store
+      .getState()
+      .manuallyDisabledProviders.map((url) => currentUrlFor(registry, url)),
+  setManuallyDisabledProviders: (urls) =>
+    store
+      .getState()
+      .setManuallyDisabledProviders(
+        urls.map((url) => currentUrlFor(registry, url))
+      ),
+  getManuallyEnabledProviders: () =>
+    store
+      .getState()
+      .manuallyEnabledProviders.map((url) => currentUrlFor(registry, url)),
+  setManuallyEnabledProviders: (urls) =>
+    store
+      .getState()
+      .setManuallyEnabledProviders(
+        urls.map((url) => currentUrlFor(registry, url))
+      ),
+  isProviderDisabled: (baseUrl) => isDisabled(baseUrl),
+  isProviderManuallyEnabled: (baseUrl) => isManuallyEnabled(baseUrl),
+  resolveProviderIdentity: (baseUrl, options) =>
+    registry.resolve(baseUrl, options?.torMode),
+  getProviderNodes: () => registry.getProviderNodes(),
+  setProviderNodes: (records) => registry.setProviderNodes(records),
+  updateProviderNodes: (updates) => registry.updateProviderNodes(updates),
   getUserEnabledReviewLabels: () => store.getState().userEnabledReviewLabels,
   setUserEnabledReviewLabels: (labels) => store.getState().setUserEnabledReviewLabels(labels),
   getBaseUrlsList: () => store.getState().baseUrlsList,
@@ -861,11 +1028,71 @@ export const createDiscoveryAdapterFromStore = (
     store.getState().lastRoutstr21ModelsUpdate,
   setRoutstr21ModelsLastUpdate: (timestamp) =>
     store.getState().setRoutstr21ModelsLastUpdate(timestamp),
-});
+  };
+};
 
 export const createStorageAdapterFromStore = (
   store: SdkStore
-): StorageAdapter => bindStorageIdentity({
+): StorageAdapter => {
+  const registry = store.getState().providerNodeRegistry;
+
+  /** Identity key of a stored API key entry (npub when known). */
+  const entryIdentityKey = (
+    entry: { npub?: string; baseUrl: string }
+  ): string =>
+    entry.npub ? `node:${entry.npub}` : identityKeyFor(registry, entry.baseUrl);
+
+  const findApiKey = (baseUrl: string) => {
+    const key = identityKeyFor(registry, baseUrl);
+    return (
+      store
+        .getState()
+        .apiKeys.find((entry) => entryIdentityKey(entry) === key) ?? null
+    );
+  };
+
+  const apiKeyTransport = (baseUrl: string) => {
+    const resolved = registry.resolve(baseUrl, isOnionUrl(baseUrl));
+    return {
+      baseUrl: resolved.currentUrl ?? normalizeBaseUrl(baseUrl),
+      ...(resolved.npub ? { npub: resolved.npub } : {}),
+    };
+  };
+
+  /** Current endpoint for a stored entry, preserving its transport. */
+  const entryTransport = (entry: { npub?: string; baseUrl: string }): string => {
+    if (!entry.npub) return entry.baseUrl;
+    return (
+      registry.resolve(entry.baseUrl, isOnionUrl(entry.baseUrl)).currentUrl ??
+      entry.baseUrl
+    );
+  };
+
+  const childKeyIdentityKey = (
+    entry: { npub?: string; parentBaseUrl: string }
+  ): string =>
+    entry.npub
+      ? `node:${entry.npub}`
+      : identityKeyFor(registry, entry.parentBaseUrl);
+
+  const findChildKey = (parentBaseUrl: string) => {
+    const key = identityKeyFor(registry, parentBaseUrl);
+    return (
+      store
+        .getState()
+        .childKeys.find((entry) => childKeyIdentityKey(entry) === key) ?? null
+    );
+  };
+
+  /** Every xcashu ledger bucket that belongs to the same node as `baseUrl`. */
+  const xcashuKeysFor = (baseUrl: string): string[] => {
+    const key = identityKeyFor(registry, baseUrl);
+    return Object.keys(store.getState().xcashuTokens).filter(
+      (bucket) => identityKeyFor(registry, bucket) === key
+    );
+  };
+
+  return bindStorageIdentity({
   flush: () => store.getState().flush(),
   getApiKeyDistribution: () => {
     const apiKeys = store.getState().apiKeys;
@@ -875,13 +1102,14 @@ export const createStorageAdapterFromStore = (
     > = {};
 
     for (const entry of apiKeys) {
-      const snapshot = distributionMap[entry.baseUrl] ?? {
+      const baseUrl = entryTransport(entry);
+      const snapshot = distributionMap[baseUrl] ?? {
         amount: 0,
         reserved: 0,
       };
       snapshot.amount += entry.balance || 0;
       snapshot.reserved += entry.reserved || 0;
-      distributionMap[entry.baseUrl] = snapshot;
+      distributionMap[baseUrl] = snapshot;
     }
 
     return Object.entries(distributionMap)
@@ -902,26 +1130,22 @@ export const createStorageAdapterFromStore = (
   // ========== API Keys (for apikeys mode) ==========
 
   getApiKey: (baseUrl) => {
-    const normalized = normalizeBaseUrl(baseUrl);
-    const entry = store
-      .getState()
-      .apiKeys.find((key) => key.baseUrl === normalized);
+    const entry = findApiKey(baseUrl);
     if (!entry) return null;
-    return entry;
+    // Report the node's current endpoint so a caller that resolved the key by
+    // npub never sends the request to a retired domain.
+    return { ...entry, ...apiKeyTransport(baseUrl) };
   },
 
   setApiKey: (baseUrl, key) => {
-    const normalized = normalizeBaseUrl(baseUrl);
-    const keys = store.getState().apiKeys;
-    const existingIndex = keys.findIndex(
-      (entry) => entry.baseUrl === normalized
-    );
-    if (existingIndex !== -1) {
-      throw new Error(`ApiKey already exists for baseUrl: ${normalized}`);
+    if (findApiKey(baseUrl)) {
+      throw new Error(
+        `ApiKey already exists for provider: ${normalizeBaseUrl(baseUrl)}`
+      );
     }
-    const next = [...keys];
+    const next = [...store.getState().apiKeys];
     next.push({
-      baseUrl: normalized,
+      ...apiKeyTransport(baseUrl),
       key,
       balance: 0,
       reserved: 0,
@@ -931,10 +1155,10 @@ export const createStorageAdapterFromStore = (
   },
 
   updateApiKeyBalance: (baseUrl, balance, reserved) => {
-    const normalized = normalizeBaseUrl(baseUrl);
+    const identity = identityKeyFor(registry, baseUrl);
     const keys = store.getState().apiKeys;
     const next = keys.map((entry) =>
-      entry.baseUrl === normalized
+      entryIdentityKey(entry) === identity
         ? {
             ...entry,
             balance,
@@ -948,10 +1172,10 @@ export const createStorageAdapterFromStore = (
   },
 
   touchApiKeyLastUsed: (baseUrl) => {
-    const normalized = normalizeBaseUrl(baseUrl);
+    const identity = identityKeyFor(registry, baseUrl);
     const keys = store.getState().apiKeys;
     const next = keys.map((entry) =>
-      entry.baseUrl === normalized
+      entryIdentityKey(entry) === identity
         ? { ...entry, lastUsed: Date.now() }
         : entry
     );
@@ -959,17 +1183,19 @@ export const createStorageAdapterFromStore = (
   },
 
   removeApiKey: (baseUrl) => {
-    const normalized = normalizeBaseUrl(baseUrl);
+    const identity = identityKeyFor(registry, baseUrl);
     const next = store
       .getState()
-      .apiKeys.filter((entry) => entry.baseUrl !== normalized);
+      .apiKeys.filter((entry) => entryIdentityKey(entry) !== identity);
     store.getState().setApiKeys(next);
   },
 
   markApiKeyRefundPending: (baseUrl, key) => {
-    const normalized = normalizeBaseUrl(baseUrl);
+    const identity = identityKeyFor(registry, baseUrl);
     const keys = store.getState().apiKeys;
-    const index = keys.findIndex((entry) => entry.baseUrl === normalized && entry.key === key);
+    const index = keys.findIndex(
+      (entry) => entryIdentityKey(entry) === identity && entry.key === key
+    );
     if (index < 0 || keys[index].refundPendingAt !== undefined) return;
     const next = [...keys];
     next[index] = { ...keys[index], refundPendingAt: Date.now() };
@@ -977,12 +1203,12 @@ export const createStorageAdapterFromStore = (
   },
 
   clearApiKeyRefundPending: (baseUrl, key) => {
-    const normalized = normalizeBaseUrl(baseUrl);
+    const identity = identityKeyFor(registry, baseUrl);
     const keys = store.getState().apiKeys;
     let changed = false;
     const next = keys.map((entry) => {
       if (
-        entry.baseUrl !== normalized ||
+        entryIdentityKey(entry) !== identity ||
         entry.key !== key ||
         entry.refundPendingAt === undefined
       ) {
@@ -996,16 +1222,16 @@ export const createStorageAdapterFromStore = (
   },
 
   replaceApiKey: (baseUrl, key) => {
-    const normalized = normalizeBaseUrl(baseUrl);
+    const identity = identityKeyFor(registry, baseUrl);
     const keys = store.getState().apiKeys;
     // The node resolves the bootstrap Cashu token and its canonical `sk-` form
     // to the same key row, so an unresolved refund follows the credential
     // swap. Dropping the marker here would let the next top-up strand a payout
     // the node already issued for this key.
-    const previous = keys.find((entry) => entry.baseUrl === normalized);
-    const next = keys.filter((entry) => entry.baseUrl !== normalized);
+    const previous = keys.find((entry) => entryIdentityKey(entry) === identity);
+    const next = keys.filter((entry) => entryIdentityKey(entry) !== identity);
     next.push({
-      baseUrl: normalized,
+      ...apiKeyTransport(baseUrl),
       key,
       balance: 0,
       reserved: 0,
@@ -1018,28 +1244,29 @@ export const createStorageAdapterFromStore = (
   },
 
   getAllApiKeys: () => {
-    return store.getState().apiKeys.map((entry) => ({
-      baseUrl: entry.baseUrl,
-      key: entry.key,
-      balance: entry.balance,
-      reserved: entry.reserved ?? 0,
-      lastUsed: entry.lastUsed,
-      ...(entry.refundPendingAt !== undefined
-        ? { refundPendingAt: entry.refundPendingAt }
-        : {}),
-    }));
+    return adoptApiKeyIdentities(store.getState().apiKeys, registry).map(
+      (entry) => ({
+        ...(entry.npub ? { npub: entry.npub } : {}),
+        baseUrl: entryTransport(entry),
+        key: entry.key,
+        balance: entry.balance,
+        reserved: entry.reserved ?? 0,
+        lastUsed: entry.lastUsed,
+        ...(entry.refundPendingAt !== undefined
+          ? { refundPendingAt: entry.refundPendingAt }
+          : {}),
+      })
+    );
   },
 
   // ========== Child Keys ==========
 
   getChildKey: (parentBaseUrl) => {
-    const normalized = normalizeBaseUrl(parentBaseUrl);
-    const entry = store
-      .getState()
-      .childKeys.find((key) => key.parentBaseUrl === normalized);
+    const entry = findChildKey(parentBaseUrl);
     if (!entry) return null;
     return {
-      parentBaseUrl: entry.parentBaseUrl,
+      ...(entry.npub ? { npub: entry.npub } : {}),
+      parentBaseUrl: apiKeyTransport(parentBaseUrl).baseUrl,
       childKey: entry.childKey,
       balance: entry.balance,
       balanceLimit: entry.balanceLimit,
@@ -1055,17 +1282,18 @@ export const createStorageAdapterFromStore = (
     validityDate,
     balanceLimit
   ) => {
-    const normalized = normalizeBaseUrl(parentBaseUrl);
+    const identity = identityKeyFor(registry, parentBaseUrl);
     const keys = store.getState().childKeys;
     const existingIndex = keys.findIndex(
-      (entry) => entry.parentBaseUrl === normalized
+      (entry) => childKeyIdentityKey(entry) === identity
     );
     if (existingIndex !== -1) {
       // Update existing child key
       const next = keys.map((entry) =>
-        entry.parentBaseUrl === normalized
+        childKeyIdentityKey(entry) === identity
           ? {
               ...entry,
+              ...apiKeyTransport(parentBaseUrl),
               childKey,
               balance: balance ?? 0,
               validityDate,
@@ -1079,7 +1307,8 @@ export const createStorageAdapterFromStore = (
       // Add new child key
       const next = [...keys];
       next.push({
-        parentBaseUrl: normalized,
+        ...apiKeyTransport(parentBaseUrl),
+        parentBaseUrl: normalizeBaseUrl(parentBaseUrl),
         childKey,
         balance: balance ?? 0,
         validityDate,
@@ -1091,25 +1320,29 @@ export const createStorageAdapterFromStore = (
   },
 
   updateChildKeyBalance: (parentBaseUrl, balance) => {
-    const normalized = normalizeBaseUrl(parentBaseUrl);
+    const identity = identityKeyFor(registry, parentBaseUrl);
     const keys = store.getState().childKeys;
     const next = keys.map((entry) =>
-      entry.parentBaseUrl === normalized ? { ...entry, balance } : entry
+      childKeyIdentityKey(entry) === identity ? { ...entry, balance } : entry
     );
     store.getState().setChildKeys(next);
   },
 
   removeChildKey: (parentBaseUrl) => {
-    const normalized = normalizeBaseUrl(parentBaseUrl);
+    const identity = identityKeyFor(registry, parentBaseUrl);
     const next = store
       .getState()
-      .childKeys.filter((entry) => entry.parentBaseUrl !== normalized);
+      .childKeys.filter((entry) => childKeyIdentityKey(entry) !== identity);
     store.getState().setChildKeys(next);
   },
 
   getAllChildKeys: () => {
     return store.getState().childKeys.map((entry) => ({
-      parentBaseUrl: entry.parentBaseUrl,
+      ...(entry.npub ? { npub: entry.npub } : {}),
+      parentBaseUrl: entryTransport({
+        npub: entry.npub,
+        baseUrl: entry.parentBaseUrl,
+      }),
       childKey: entry.childKey,
       balance: entry.balance,
       balanceLimit: entry.balanceLimit,
@@ -1133,19 +1366,29 @@ export const createStorageAdapterFromStore = (
   },
 
   getXcashuTokensForBaseUrl: (baseUrl) => {
-    const normalized = normalizeBaseUrl(baseUrl);
-    return store.getState().xcashuTokens[normalized] || [];
+    // A node's ledger survives a domain change: read every bucket that
+    // resolves to the same identity, not just the current URL.
+    const tokens = store.getState().xcashuTokens;
+    return xcashuKeysFor(baseUrl).flatMap((bucket) => tokens[bucket] ?? []);
   },
 
   addXcashuToken: (baseUrl, token) => {
-    const normalized = normalizeBaseUrl(baseUrl);
+    const buckets = xcashuKeysFor(baseUrl);
     const tokens = store.getState().xcashuTokens;
-    const existing = tokens[normalized] || [];
+    const existing = buckets.flatMap((bucket) => tokens[bucket] ?? []);
     if (existing.some((entry) => entry.token === token)) return;
+    const transport = apiKeyTransport(baseUrl);
+    const normalized = transport.baseUrl;
     const next = { ...tokens };
     next[normalized] = [
-      ...existing,
-      { baseUrl: normalized, token, createdAt: Date.now(), tryCount: 0 },
+      ...(next[normalized] ?? []),
+      {
+        ...(transport.npub ? { npub: transport.npub } : {}),
+        baseUrl: normalized,
+        token,
+        createdAt: Date.now(),
+        tryCount: 0,
+      },
     ];
     store.getState().setXcashuTokens(next);
   },
@@ -1177,26 +1420,32 @@ export const createStorageAdapterFromStore = (
   },
 
   removeXcashuToken: (baseUrl, token) => {
-    const normalized = normalizeBaseUrl(baseUrl);
+    const buckets = xcashuKeysFor(baseUrl);
     const tokens = store.getState().xcashuTokens;
-    const existing = tokens[normalized] || [];
     const next = { ...tokens };
-    next[normalized] = existing.filter((entry) => entry.token !== token);
-    if (next[normalized].length === 0) {
-      delete next[normalized];
+    for (const bucket of buckets) {
+      const remaining = (next[bucket] ?? []).filter(
+        (entry) => entry.token !== token
+      );
+      if (remaining.length === 0) {
+        delete next[bucket];
+      } else {
+        next[bucket] = remaining;
+      }
     }
     store.getState().setXcashuTokens(next);
   },
 
   clearXcashuTokensForBaseUrl: (baseUrl) => {
-    const normalized = normalizeBaseUrl(baseUrl);
+    const buckets = xcashuKeysFor(baseUrl);
     const tokens = store.getState().xcashuTokens;
     const next = { ...tokens };
-    delete next[normalized];
+    for (const bucket of buckets) delete next[bucket];
     store.getState().setXcashuTokens(next);
   },
 
   updateXcashuTokenTryCount: (token, tryCount) => {
     store.getState().updateXcashuTokenTryCount(token, tryCount);
   },
-}, store);
+  }, store);
+};

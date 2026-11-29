@@ -59,6 +59,9 @@ export interface WalletAdapter {
  * Separates token storage from wallet operations
  */
 export interface ApiKeyEntry {
+  /** Node identity (npub) when known. The key belongs to the node's wallet,
+   *  so it survives a domain change; `baseUrl` is only the transport hint. */
+  npub?: string;
   baseUrl: string;
   key: string;
   /** Provider-reported **available** sats (core's `total_balance`: already
@@ -87,6 +90,8 @@ export interface ApiKeyEntry {
 }
 
 export interface ChildKeyEntry {
+  /** Node identity (npub) of the parent provider, when known. */
+  npub?: string;
   parentBaseUrl: string;
   childKey: string;
   balance: number;
@@ -98,6 +103,8 @@ export interface ChildKeyEntry {
 export type TopUpRecoveryState = "unsent" | "pending" | "settled_cleanup_pending";
 
 export interface XCashuTokenEntry {
+  /** Node identity (npub) when known. */
+  npub?: string;
   baseUrl: string;
   token: string;
   createdAt: number;

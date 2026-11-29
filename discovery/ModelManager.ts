@@ -30,6 +30,13 @@ import {
   ProviderBootstrapError,
 } from "../core/errors";
 import { isLocalNetworkUrl } from "../utils/torUtils";
+import {
+  ProviderNodeIndex,
+  type ProviderNodeRecord,
+  type ProviderNodeUpdate,
+  type ResolvedProviderIdentity,
+} from "./nodeRegistry";
+import { urlIdentityKey } from "../core/nodeIdentity";
 import { RelayPool } from "applesauce-relay";
 import { EventStore } from "applesauce-core";
 import type { IEventDatabase } from "applesauce-core";
@@ -859,6 +866,7 @@ export class ModelManager {
             this.fetchModelPathWhitelist(forceRefresh),
             this.syncReviewedProvidersFromNostr(filteredCachedUrls),
           ]);
+          this.pruneRetiredProviderCaches();
           return filteredCachedUrls;
         }
       }
@@ -1009,6 +1017,10 @@ export class ModelManager {
       this.excludeProviderUrls.map((url) => this.normalizeUrl(url))
     );
     let eventsFound = 0;
+    // Newest kind-38421 announcement per author. It is authoritative for that
+    // node's endpoint set, which is what turns a domain change into a
+    // retirement instead of a second, unrelated provider.
+    const announcements = this.createAnnouncementCollector();
 
     const addBase = (url: string, pubkey?: string) => {
       if (!this.reachable(url)) return;
@@ -1041,6 +1053,7 @@ export class ModelManager {
       }
 
       if (eventUrls.length > 0) {
+        announcements.record(event, eventUrls);
         for (const url of eventUrls) {
           const normalized = this.normalizeUrl(url);
           if (!torMode || normalized.includes(".onion")) {
@@ -1058,6 +1071,10 @@ export class ModelManager {
 
         for (const p of providers) {
           const endpoints = this.getProviderEndpoints(p, torMode);
+          announcements.record(event, [
+            ...this.getProviderEndpoints(p, false),
+            ...this.getProviderEndpoints(p, true),
+          ]);
           for (const endpoint of endpoints) {
             addBase(endpoint, event.pubkey);
           }
@@ -1068,6 +1085,10 @@ export class ModelManager {
           if (Array.isArray(providers)) {
             for (const p of providers) {
               const endpoints = this.getProviderEndpoints(p, torMode);
+              announcements.record(event, [
+                ...this.getProviderEndpoints(p, false),
+                ...this.getProviderEndpoints(p, true),
+              ]);
               for (const endpoint of endpoints) {
                 addBase(endpoint, event.pubkey);
               }
@@ -1091,9 +1112,15 @@ export class ModelManager {
         : undefined
     );
 
-    // Add additional configured providers
+    // Persist what the announcements said before returning: the review sync,
+    // cached-state resolution and the next warm start all read this registry.
+    this.applyProviderNodeUpdates(announcements.updates());
+    this.pruneRetiredProviderCaches();
+
+    // Add additional configured providers, following a node's current
+    // endpoint when the configured URL is one it has left.
     for (const url of this.includeProviderUrls) {
-      const normalized = this.normalizeUrl(url);
+      const normalized = this.canonicalConfiguredUrl(url, torMode);
       if (!torMode || normalized.includes(".onion")) {
         bases.add(normalized);
       }
@@ -1125,6 +1152,7 @@ export class ModelManager {
 
       const bases = new Set<string>();
       this.providerNodePubkeysByUrl = new Map();
+      const identityUpdates: ProviderNodeUpdate[] = [];
       for (const p of providers) {
         const endpoints = this.getProviderEndpoints(p, torMode);
         for (const endpoint of endpoints) {
@@ -1132,10 +1160,25 @@ export class ModelManager {
           bases.add(endpoint);
           this.addProviderNode(this.providerNodePubkeysByUrl, endpoint, p?.pubkey);
         }
+        if (p?.pubkey) {
+          // The directory is secondary evidence: merge endpoints, never retire
+          // one that only the node's own announcement knows about.
+          identityUpdates.push({
+            pubkey: p.pubkey,
+            urls: [
+              ...this.getProviderEndpoints(p, false),
+              ...this.getProviderEndpoints(p, true),
+            ],
+            name: typeof p?.name === "string" ? p.name : undefined,
+            source: "directory",
+          });
+        }
       }
+      this.applyProviderNodeUpdates(identityUpdates);
+      this.pruneRetiredProviderCaches();
 
       for (const url of this.includeProviderUrls) {
-        const normalized = this.normalizeUrl(url);
+        const normalized = this.canonicalConfiguredUrl(url, torMode);
         if (!torMode || normalized.includes(".onion")) {
           bases.add(normalized);
         }
@@ -1212,6 +1255,11 @@ export class ModelManager {
       }
       this.providerNodePubkeysByUrl = providerNodes;
     }
+    // Prefer the registry when it has evidence: it also carries directory and
+    // `/v1/info` records, so a node that only announced itself over HTTP still
+    // gets reviewed. An empty registry must not discard a caller-supplied map.
+    const fromRegistry = this.providerNodesFromRegistry();
+    if (fromRegistry.size > 0) providerNodes = fromRegistry;
 
     const reviewLabels = await this.fetchReviewLabels(forceRefresh);
     return this.applyReviewDisables(baseUrls, providerNodes, reviewLabels);
@@ -1455,6 +1503,8 @@ export class ModelManager {
       undefined,
       (event) => this.isProviderListingEvidence(event)
     );
+    const announcements = this.createAnnouncementCollector();
+
     for (const event of events) {
       if (!this.isProviderAnnouncement(event)) continue;
       const eventUrls: string[] = [];
@@ -1465,6 +1515,7 @@ export class ModelManager {
       }
 
       if (eventUrls.length > 0) {
+        announcements.record(event, eventUrls);
         for (const url of eventUrls) {
           addNode(url, event.pubkey);
         }
@@ -1481,6 +1532,7 @@ export class ModelManager {
             ...this.getProviderEndpoints(p, false),
             ...this.getProviderEndpoints(p, true),
           ];
+          announcements.record(event, endpoints);
           for (const endpoint of endpoints) {
             addNode(endpoint, event.pubkey);
           }
@@ -1489,6 +1541,8 @@ export class ModelManager {
         /* unparseable content — ignore */
       }
     }
+
+    this.applyProviderNodeUpdates(announcements.updates());
 
     return map;
   }
@@ -1557,6 +1611,12 @@ export class ModelManager {
         this.normalizeUrl(url)
       )
     );
+    // Identity-aware adapters resolve the URL to the node, so enabling one
+    // transport of a node also exempts the other.
+    const isManuallyEnabled = (url: string): boolean =>
+      this.adapter.isProviderManuallyEnabled
+        ? this.adapter.isProviderManuallyEnabled(url)
+        : manuallyEnabled.has(this.normalizeUrl(url));
 
     // Defaults (lgtm and friends) plus any labels the user opted into (e.g.
     // `sandbox`). A label outside this set — including `sandbox` by default —
@@ -1577,7 +1637,7 @@ export class ModelManager {
     const disabledByReview: string[] = [];
     for (const url of baseUrls) {
       const normalized = this.normalizeUrl(url);
-      if (manuallyEnabled.has(normalized)) continue;
+      if (isManuallyEnabled(normalized)) continue;
       const nodePubkeys = providerNodes.get(normalized) || new Set<string>();
       const labels = Array.from(nodePubkeys).map((pubkey) =>
         reviewLabels.get(pubkey)
@@ -1618,6 +1678,212 @@ export class ModelManager {
     const existing = map.get(normalized) || new Set<string>();
     existing.add(pubkey);
     map.set(normalized, existing);
+  }
+
+  /**
+   * Accumulate the newest kind-38421 announcement per author and turn it into
+   * registry updates. Newest-per-author matters: kind 38421 is addressable, so
+   * one node's endpoint set is the latest event's `u` tags, and an older event
+   * must not resurrect a domain the node has left.
+   */
+  private createAnnouncementCollector(): {
+    record: (event: NostrEvent, urls: Iterable<string>) => void;
+    updates: () => ProviderNodeUpdate[];
+  } {
+    const announcements = new Map<
+      string,
+      { urls: Set<string>; updatedAt: number; name?: string }
+    >();
+
+    return {
+      record: (event, urls) => {
+        const previous = announcements.get(event.pubkey);
+        if (previous && previous.updatedAt > event.created_at) return;
+        const entry =
+          previous && previous.updatedAt === event.created_at
+            ? previous
+            : { urls: new Set<string>(), updatedAt: event.created_at };
+        for (const url of urls) {
+          const normalized = this.normalizeUrl(url);
+          if (normalized) entry.urls.add(normalized);
+        }
+        const name = this.providerNameFromEvent(event);
+        if (name) entry.name = name;
+        announcements.set(event.pubkey, entry);
+      },
+      updates: () =>
+        [...announcements.entries()]
+          .filter(([, entry]) => entry.urls.size > 0)
+          .map(([pubkey, entry]) => ({
+            pubkey,
+            urls: [...entry.urls],
+            name: entry.name,
+            updatedAt: entry.updatedAt,
+            source: "announcement",
+          })),
+    };
+  }
+
+  /** Display name from a kind-38421 announcement's JSON content, if any. */
+  private providerNameFromEvent(event: NostrEvent): string | undefined {
+    if (!event.content) return undefined;
+    try {
+      const parsed = JSON.parse(event.content);
+      const name = Array.isArray(parsed)
+        ? parsed.find((entry) => entry?.name)?.name
+        : parsed?.name;
+      return typeof name === "string" && name.trim() ? name.trim() : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Merge node identity evidence into the adapter's registry.
+   *
+   * Authoritative updates (kind 38421) replace a node's endpoint set and
+   * retire what dropped out; merges (directory, `/v1/info`) only add. Adapters
+   * without identity support keep the legacy URL-as-identity behaviour and
+   * this is a no-op.
+   */
+  private applyProviderNodeUpdates(updates: ProviderNodeUpdate[]): void {
+    const usable = updates.filter(
+      (update) => (update.urls?.length ?? 0) > 0 || update.npub || update.pubkey
+    );
+    if (usable.length === 0) return;
+
+    if (this.adapter.updateProviderNodes) {
+      this.adapter.updateProviderNodes(usable);
+      return;
+    }
+    if (!this.adapter.setProviderNodes) return;
+
+    const index = new ProviderNodeIndex(this.adapter.getProviderNodes?.() ?? {});
+    let changed = false;
+    for (const update of usable) {
+      if (index.upsert(update)) changed = true;
+    }
+    if (changed) this.adapter.setProviderNodes(index.snapshot());
+  }
+
+  /**
+   * URL -> advertising node pubkeys, taken from the registry when the adapter
+   * has one (it also carries directory and `/v1/info` evidence) and from the
+   * kind-38421 pass otherwise.
+   */
+  private providerNodesFromRegistry(): Map<string, Set<string>> {
+    const records = this.adapter.getProviderNodes?.();
+    if (!records) return this.providerNodePubkeysByUrl;
+
+    const map = new Map<string, Set<string>>();
+    for (const record of Object.values(records)) {
+      for (const url of [...record.urls, ...record.retiredUrls]) {
+        this.addProviderNode(map, url, record.pubkey);
+      }
+    }
+    return map.size > 0 ? map : this.providerNodePubkeysByUrl;
+  }
+
+  /**
+   * Drop derived caches for endpoints a node has retired.
+   *
+   * Model/mint/info caches are transport-scoped (they describe what a URL
+   * serves right now). After a domain change the old URL must not stay in the
+   * ranking: it would be tried and fail before failover reaches the node's new
+   * endpoint. URLs still advertised by any node, or explicitly included by the
+   * caller, are kept.
+   */
+  private pruneRetiredProviderCaches(): void {
+    const records = this.adapter.getProviderNodes?.();
+    if (!records || Object.keys(records).length === 0) return;
+
+    const current = new Set<string>();
+    const retired = new Set<string>();
+    for (const record of Object.values(records)) {
+      for (const url of record.urls) current.add(this.normalizeUrl(url));
+      for (const url of record.retiredUrls) retired.add(this.normalizeUrl(url));
+    }
+    for (const url of current) retired.delete(url);
+    if (retired.size === 0) return;
+
+    const prune = <T>(map: Record<string, T>): {
+      value: Record<string, T>;
+      changed: boolean;
+    } => {
+      let changed = false;
+      const next: Record<string, T> = {};
+      for (const [key, value] of Object.entries(map)) {
+        if (retired.has(this.normalizeUrl(key))) {
+          changed = true;
+        } else {
+          next[key] = value;
+        }
+      }
+      return { value: changed ? next : map, changed };
+    };
+
+    const models = prune(this.adapter.getCachedModels());
+    if (models.changed) this.adapter.setCachedModels(models.value);
+    const mints = prune(this.adapter.getCachedMints());
+    if (mints.changed) this.adapter.setCachedMints(mints.value);
+    const info = prune(this.adapter.getCachedProviderInfo());
+    if (info.changed) this.adapter.setCachedProviderInfo(info.value);
+  }
+
+  /**
+   * Persisted identity records, keyed by npub. Empty for adapters without
+   * identity support.
+   */
+  getProviderNodes(): Record<string, ProviderNodeRecord> {
+    return this.adapter.getProviderNodes?.() ?? {};
+  }
+
+  /**
+   * Resolve a provider URL to the node that owns it. Without an identity-aware
+   * adapter this reports the URL as its own identity, which is the legacy
+   * behaviour.
+   */
+  resolveProviderIdentity(
+    baseUrl: string,
+    options: { torMode?: boolean } = {}
+  ): ResolvedProviderIdentity {
+    if (this.adapter.resolveProviderIdentity) {
+      return this.adapter.resolveProviderIdentity(baseUrl, options);
+    }
+    const normalized = this.normalizeUrl(baseUrl);
+    return {
+      npub: null,
+      key: urlIdentityKey(normalized),
+      baseUrl: normalized,
+      currentUrl: normalized,
+      lastKnownUrl: normalized,
+      ambiguous: false,
+    };
+  }
+
+  /**
+   * The URL to use for a caller-configured provider. When the configured URL
+   * is a node's retired endpoint, follow the node to its current one instead
+   * of pinning traffic to a domain it has left.
+   */
+  private canonicalConfiguredUrl(url: string, torMode: boolean): string {
+    const normalized = this.normalizeUrl(url);
+    const identity = this.resolveProviderIdentity(normalized, { torMode });
+    return identity.npub ? identity.currentUrl ?? normalized : normalized;
+  }
+
+  /** A node's currently advertised endpoints (both transports). */
+  getNodeUrls(npub: string): string[] {
+    const record = this.getProviderNodes()[npub];
+    return record ? [...record.urls] : [];
+  }
+
+  /** A node's endpoint for a transport, if it has one. */
+  getNodeUrl(npub: string, options: { torMode?: boolean } = {}): string | undefined {
+    return new ProviderNodeIndex(this.getProviderNodes()).currentUrl(
+      npub,
+      options.torMode ?? false
+    );
   }
 
 

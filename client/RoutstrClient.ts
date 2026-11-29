@@ -3698,6 +3698,11 @@ export class RoutstrClient {
         timestamp: Date.now(),
         modelId,
         baseUrl,
+        // Usage follows the node across a domain change; baseUrl records the
+        // transport the request actually used.
+        nodeId:
+          this.discoveryAdapter?.resolveProviderIdentity?.(baseUrl).npub ??
+          undefined,
         requestId: finalRequestId,
         nodeRequestId: response.headers.get("x-routstr-request-id") ?? undefined,
         ...usageAttestationMetadata(response),

@@ -19,6 +19,9 @@ export interface SdkStorageState {
   lastModelsUpdate: Record<string, number>;
   lastBaseUrlsUpdate: number | null;
   apiKeys: Array<{
+    /** Node identity (npub) when known; the key follows the node across domains. */
+    npub?: string;
+    /** Transport endpoint: the node's current URL, or the stored one if unknown. */
     baseUrl: string;
     key: string;
     /** Provider-reported available sats, already net of `reserved`. */
@@ -33,6 +36,8 @@ export interface SdkStorageState {
     refundPendingAt?: number;
   }>;
   childKeys: Array<{
+    /** Node identity (npub) when known. */
+    npub?: string;
     parentBaseUrl: string;
     childKey: string;
     balance: number;

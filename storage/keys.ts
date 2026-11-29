@@ -30,6 +30,7 @@ export const SDK_STORAGE_KEYS = {
   LAST_FAILED: "last_failed",
   MODEL_FAILURE_STREAKS: "model_failure_streaks",
   PROVIDERS_ON_COOLDOWN: "providers_on_cooldown",
+  PROVIDER_NODES: "provider_nodes",
 } as const;
 
 export type SdkStorageKey =

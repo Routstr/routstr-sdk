@@ -244,9 +244,19 @@ export async function resolveRequestContext(
 
   if (forcedProvider) {
     pinnedProvider = true;
-    const normalizedProvider = forcedProvider.endsWith("/")
+    const configuredProvider = forcedProvider.endsWith("/")
       ? forcedProvider
       : `${forcedProvider}/`;
+    // A pin is a node pin, not a domain pin: when the configured URL is an
+    // endpoint the node has left, follow the node to its current one.
+    const configuredIdentity = discoveryAdapter.resolveProviderIdentity?.(
+      configuredProvider,
+      { torMode }
+    );
+    const normalizedProvider =
+      configuredIdentity?.npub && configuredIdentity.currentUrl
+        ? configuredIdentity.currentUrl
+        : configuredProvider;
 
     if (providerEligible?.(normalizedProvider) === false) throw noProvider();
 
@@ -254,7 +264,10 @@ export async function resolveRequestContext(
     // This includes manually-disabled providers that must never be
     // re-enabled by a Nostr review sync cycle.
     const disabledProviders = discoveryAdapter.getDisabledProviders();
-    if (disabledProviders.includes(normalizedProvider)) {
+    const isDisabled = discoveryAdapter.isProviderDisabled
+      ? discoveryAdapter.isProviderDisabled(normalizedProvider)
+      : disabledProviders.includes(normalizedProvider);
+    if (isDisabled) {
       throw new Error(
         `Provider ${normalizedProvider} is disabled. Use 'routstrd providers enable' to re-enable it.`
       );

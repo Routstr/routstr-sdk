@@ -50,6 +50,51 @@
   not cumulative spending. API-key bootstrap and recovery remain after the
   removal of per-request X-Cashu.
 
+### Provider identity is the node npub, not its domain
+
+- A Routstr node is now identified by its Nostr key (`npub`), not by its
+  `base_url`. A node can move to a new domain, or advertise clearnet and onion
+  endpoints at the same time, and keep a single identity.
+- Discovery maintains a persisted `provider_nodes` registry. The node's signed
+  kind-38421 announcement is authoritative for its endpoint set; the HTTP
+  provider directory (which mirrors those announcements over TLS) can seed a
+  node the SDK has not heard from but never overrides a signed one. When a node
+  stops advertising a URL it is *retired*, not treated as a second provider,
+  and it stays associated with the node so state written under the old URL is
+  adopted.
+- `/v1/info`'s `npub` field is deliberately **not** an identity source. A domain
+  that lapses can be taken over, and an unsigned claim there would let the new
+  owner inherit the node's identity and receive its API key. Identity comes
+  from signed announcements (and the directory mirror). `ProviderInfo` still
+  types the field for callers that want to display it.
+- Node-scoped state follows the npub across a move: the provider wallet API key
+  with its balance/reserved/refund-quarantine snapshot, child keys, the
+  outgoing-token ledger, and the user's manual enable/disable choice.
+  `getApiKey()`/`getAllApiKeys()` resolve by node and report the node's current
+  endpoint. A `forcedProvider` or `includeProviderUrls` entry that points at a
+  retired endpoint follows the node to its current one instead of pinning
+  traffic to a dead domain.
+- Derived caches for a retired endpoint (models, mints, `/v1/info`) are dropped
+  so a dead domain is never ranked. Provider/model cooldown and failure state
+  stay transport-scoped on purpose: a new domain gets a fresh health check
+  rather than inheriting the old endpoint's outage.
+- Usage tracking records the serving node's npub (`UsageTrackingEntry.nodeId`),
+  and `list()`/`aggregate()` accept `nodeId` as a filter and a `groupBy`
+  dimension. Historical rows keep the transport URL they used; grouping by
+  `nodeId` follows the node across a move.
+- Stored keys are adopted into a node identity as soon as discovery learns it,
+  including on a warm start before any relay answers. A node with no signed or
+  directory evidence keeps the URL as its fallback identity.
+- `DiscoveryAdapter` gains optional identity methods
+  (`resolveProviderIdentity`, `getProviderNodes`, `setProviderNodes`,
+  `updateProviderNodes`, `isProviderDisabled`,
+  `isProviderManuallyEnabled`). Custom adapters that omit them keep the
+  URL-as-identity behaviour. `ProviderManager` rankings expose `npub`, and
+  `ProviderInfo` types the `npub`/`http_url`/`onion_url` fields `/v1/info`
+  already publishes.
+- New exports: `core/nodeIdentity` (npub/hex normalisation and identity keys)
+  and `discovery/nodeRegistry` (`ProviderNodeIndex`, `ProviderNodeRegistry`).
+
 ### Unresolved refunds quarantine their API key
 
 - A refund that fails without a definitive answer (the 30 s timeout, a lost

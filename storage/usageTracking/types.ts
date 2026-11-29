@@ -5,6 +5,9 @@ export interface UsageTrackingEntry {
   timestamp: number;
   modelId: string;
   baseUrl: string;
+  /** Node identity (npub) that served the request, when known. Grouping by
+   *  this follows a node across a domain change; `baseUrl` is the transport. */
+  nodeId?: string;
   requestId: string;
   nodeRequestId?: string;
   upstreamResponseId?: string;

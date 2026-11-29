@@ -43,6 +43,8 @@ const sqlGroupExpr = (
       return { expr: "model_id", usesTz: false };
     case "baseUrl":
       return { expr: "base_url", usesTz: false };
+    case "nodeId":
+      return { expr: "node_id", usesTz: false };
     case "client":
       return { expr: "client", usesTz: false };
     case "sessionId":
@@ -123,6 +125,8 @@ const jsGroupKey = (
       return entry.modelId ?? null;
     case "baseUrl":
       return entry.baseUrl ?? null;
+    case "nodeId":
+      return entry.nodeId ?? null;
     case "client":
       return entry.client ?? null;
     case "sessionId":

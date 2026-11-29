@@ -5,3 +5,4 @@ export * from "./errorTypes";
 export * from "./modelMappings";
 
 export * from "./modelPathWhitelist";
+export * from "./nodeIdentity";

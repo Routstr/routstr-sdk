@@ -3,7 +3,19 @@
  * Exports all discovery-related classes and interfaces
  */
 
-export type { DiscoveryAdapter, ModelPathWhitelistEvents, ProviderInfo } from "./interfaces";
+export type {
+  DiscoveryAdapter,
+  ModelPathWhitelistEvents,
+  ProviderInfo,
+  ProviderNodeRecord,
+  ProviderNodeUpdate,
+  ResolvedProviderIdentity,
+} from "./interfaces";
+export {
+  ProviderNodeIndex,
+  ProviderNodeRegistry,
+  getProviderNodeRegistry,
+} from "./nodeRegistry";
 export {
   ModelManager,
   DEFAULT_ENABLED_REVIEW_LABELS,

@@ -327,6 +327,8 @@ export interface StreamingResult {
  */
 export interface CandidateProvider {
   baseUrl: string;
+  /** Node identity (npub) behind `baseUrl`, when known. */
+  npub?: string;
   model: Model;
   cost: number;
 }
@@ -352,6 +354,14 @@ export interface PendingTokenEntry {
  */
 export interface ProviderInfo {
   mints?: string[];
+  /** Node identity as published by `/v1/info`. */
+  npub?: string;
+  /** Display name published by `/v1/info`. */
+  name?: string;
+  /** Clearnet endpoint the node publishes. */
+  http_url?: string | null;
+  /** Onion endpoint the node publishes. */
+  onion_url?: string | null;
   [key: string]: any;
 }
 

@@ -6,6 +6,8 @@ export interface ListUsageTrackingOptions {
   after?: number;
   modelId?: string;
   baseUrl?: string;
+  /** Node identity (npub), independent of the domain it served from. */
+  nodeId?: string;
   sessionId?: string;
   client?: string;
   /** Match any of these client ids (SQL `client IN (...)`). Complements `client`. */
@@ -17,6 +19,7 @@ export interface ListUsageTrackingOptions {
 export type UsageGroupBy =
   | "modelId"
   | "baseUrl"
+  | "nodeId"
   | "client"
   | "sessionId"
   | "provider"
