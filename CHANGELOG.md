@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Clearing the model-path cache now prevents older pending requests from
+  repopulating it. Failed per-model lookups no longer return routes that
+  reached the one-hour stale limit.
+
 ### Unresolved refunds quarantine their API key
 
 - A refund that fails without a definitive answer (the 30 s timeout, a lost
