@@ -12,6 +12,7 @@ import {
 } from "../discovery/nodeRegistry";
 import { normalizeBaseUrl } from "../core/nodeIdentity";
 import { isOnionUrl } from "../utils/torUtils";
+import { refundKeyIdentity } from "../wallet/apiKeyIdentity";
 import { SDK_STORAGE_KEYS } from "./keys";
 import type { StorageDriver, SdkStorageState } from "./types";
 
@@ -36,62 +37,94 @@ const currentUrlFor = (
   registry.resolve(baseUrl, isOnionUrl(baseUrl)).currentUrl ??
   normalizeBaseUrl(baseUrl);
 
+/** A stored credential is a bootstrap Cashu token, not a canonical `sk-` key. */
+const isBootstrapCredential = (entry: { key: string }): boolean =>
+  entry.key.startsWith("cashu");
+
 /**
- * Adopt node identities into stored API keys and drop duplicates that turn
- * out to be the same node at two URLs.
+ * The credential a request/funding operation should use for a node. Latest
+ * `lastUsed` wins; a canonical `sk-` key outranks a bootstrap token; ties keep
+ * the first stored row. Deterministic so repeated reads agree.
+ */
+const pickActiveApiKey = (
+  entries: SdkStorageState["apiKeys"]
+): SdkStorageState["apiKeys"][number] | null => {
+  if (entries.length === 0) return null;
+  return entries.reduce((best, entry) => {
+    // A quarantined row must never become the funding target while a healthy
+    // sibling exists: funding it is refused, and a refund sweep that touched
+    // its lastUsed would otherwise make it "most recent".
+    const bestPending = best.refundPendingAt !== undefined;
+    const entryPending = entry.refundPendingAt !== undefined;
+    if (entryPending !== bestPending) return entryPending ? best : entry;
+    const bestUsed = best.lastUsed ?? 0;
+    const entryUsed = entry.lastUsed ?? 0;
+    if (entryUsed !== bestUsed) return entryUsed > bestUsed ? entry : best;
+    return !isBootstrapCredential(entry) && isBootstrapCredential(best)
+      ? entry
+      : best;
+  });
+};
+
+/**
+ * Adopt node identities into stored API keys.
  *
  * A key is issued by the node's wallet, so it stays valid across a domain
- * change. When an old-URL entry and a new-URL entry exist for one npub, the
- * most recently used credential wins; a refund quarantine from either side is
- * kept, because clearing it would let the next top-up strand a payout.
+ * change: every row for one npub is re-pointed at the node's current endpoint.
+ *
+ * Entries are merged only when they are the *same node-side key row* — equal
+ * `refundKeyIdentity`, which treats a bootstrap `cashu…` token and the `sk-…`
+ * form the node promotes it to as one row. Two different `sk-…` credentials
+ * are separate rows with separate balances (a user can accumulate one per
+ * domain change), and collapsing them would forget a funded credential. They
+ * stay as distinct entries; `pickActiveApiKey` chooses which one requests use,
+ * and the refund sweep settles the others through the node's current endpoint.
  */
 const adoptApiKeyIdentities = (
   keys: SdkStorageState["apiKeys"],
   registry: ProviderNodeRegistry
 ): SdkStorageState["apiKeys"] => {
-  const byIdentity = new Map<string, SdkStorageState["apiKeys"][number]>();
+  const byRow = new Map<string, SdkStorageState["apiKeys"][number]>();
 
   for (const entry of keys) {
-    const resolved = registry.resolve(entry.baseUrl);
+    const resolved = registry.resolve(entry.baseUrl, isOnionUrl(entry.baseUrl));
     const npub = entry.npub ?? resolved.npub ?? undefined;
     const baseUrl = npub
-      ? registry.currentUrl(npub) ?? normalizeBaseUrl(entry.baseUrl)
+      ? resolved.currentUrl ?? normalizeBaseUrl(entry.baseUrl)
       : normalizeBaseUrl(entry.baseUrl);
     const candidate = {
       ...entry,
       baseUrl,
       ...(npub ? { npub } : {}),
     };
-    const key = npub ? `node:${npub}` : `url:${baseUrl}`;
-    const existing = byIdentity.get(key);
+    // Identity + node-side row. Distinct rows under one node must survive.
+    const identity = npub ? `node:${npub}` : `url:${baseUrl}`;
+    const rowKey = `${identity}\u0000${refundKeyIdentity(entry.key)}`;
+    const existing = byRow.get(rowKey);
     if (!existing) {
-      byIdentity.set(key, candidate);
+      byRow.set(rowKey, candidate);
       continue;
     }
 
     const existingUsed = existing.lastUsed ?? 0;
     const candidateUsed = candidate.lastUsed ?? 0;
-    // A canonical `sk-...` credential is preferable to a bootstrap `cashu...`
-    // token for the same node; both resolve to the same key row on the node.
-    const isCanonical = (entry: { key: string }) =>
-      entry.key.startsWith("cashu") ? 0 : 1;
     const preferred =
       candidateUsed !== existingUsed
         ? candidateUsed > existingUsed
           ? candidate
           : existing
-        : isCanonical(candidate) > isCanonical(existing)
+        : !isBootstrapCredential(candidate) && isBootstrapCredential(existing)
           ? candidate
           : existing;
     const other = preferred === candidate ? existing : candidate;
-    byIdentity.set(key, {
+    byRow.set(rowKey, {
       ...preferred,
       refundPendingAt:
         preferred.refundPendingAt ?? other.refundPendingAt,
     });
   }
 
-  return [...byIdentity.values()];
+  return [...byRow.values()];
 };
 
 type XCashuTokenWrite = Omit<XCashuTokenEntry, "createdAt" | "tryCount"> &
@@ -1042,14 +1075,22 @@ export const createStorageAdapterFromStore = (
   ): string =>
     entry.npub ? `node:${entry.npub}` : identityKeyFor(registry, entry.baseUrl);
 
-  const findApiKey = (baseUrl: string) => {
-    const key = identityKeyFor(registry, baseUrl);
-    return (
-      store
-        .getState()
-        .apiKeys.find((entry) => entryIdentityKey(entry) === key) ?? null
-    );
+  /** Every credential row stored for the node behind `baseUrl`. */
+  const apiKeyRows = (baseUrl: string) => {
+    const identity = identityKeyFor(registry, baseUrl);
+    return store
+      .getState()
+      .apiKeys.filter((entry) => entryIdentityKey(entry) === identity);
   };
+
+  /** The credential requests and funding use for `baseUrl`'s node. */
+  const findApiKey = (baseUrl: string) => pickActiveApiKey(apiKeyRows(baseUrl));
+
+  /** True when `entry` is the node-side row identified by `key`. */
+  const isSameKeyRow = (
+    entry: { key: string },
+    key: string
+  ): boolean => refundKeyIdentity(entry.key) === refundKeyIdentity(key);
 
   const apiKeyTransport = (baseUrl: string) => {
     const resolved = registry.resolve(baseUrl, isOnionUrl(baseUrl));
@@ -1095,7 +1136,12 @@ export const createStorageAdapterFromStore = (
   return bindStorageIdentity({
   flush: () => store.getState().flush(),
   getApiKeyDistribution: () => {
-    const apiKeys = store.getState().apiKeys;
+    // Adopt first: a node's rows must be grouped under its current endpoint,
+    // not split across the old and new domains it used over time.
+    const apiKeys = adoptApiKeyIdentities(
+      store.getState().apiKeys,
+      registry
+    );
     const distributionMap: Record<
       string,
       { amount: number; reserved: number }
@@ -1154,11 +1200,12 @@ export const createStorageAdapterFromStore = (
     store.getState().setApiKeys(next);
   },
 
-  updateApiKeyBalance: (baseUrl, balance, reserved) => {
-    const identity = identityKeyFor(registry, baseUrl);
-    const keys = store.getState().apiKeys;
-    const next = keys.map((entry) =>
-      entryIdentityKey(entry) === identity
+  updateApiKeyBalance: (baseUrl, balance, reserved, key) => {
+    const rows = apiKeyRows(baseUrl);
+    const targetKey = key ?? findApiKey(baseUrl)?.key;
+    if (targetKey === undefined) return;
+    const next = store.getState().apiKeys.map((entry) =>
+      rows.includes(entry) && isSameKeyRow(entry, targetKey)
         ? {
             ...entry,
             balance,
@@ -1171,30 +1218,35 @@ export const createStorageAdapterFromStore = (
     store.getState().setApiKeys(next);
   },
 
-  touchApiKeyLastUsed: (baseUrl) => {
-    const identity = identityKeyFor(registry, baseUrl);
-    const keys = store.getState().apiKeys;
-    const next = keys.map((entry) =>
-      entryIdentityKey(entry) === identity
+  touchApiKeyLastUsed: (baseUrl, key) => {
+    const rows = apiKeyRows(baseUrl);
+    const targetKey = key ?? findApiKey(baseUrl)?.key;
+    if (targetKey === undefined) return;
+    const next = store.getState().apiKeys.map((entry) =>
+      rows.includes(entry) && isSameKeyRow(entry, targetKey)
         ? { ...entry, lastUsed: Date.now() }
         : entry
     );
     store.getState().setApiKeys(next);
   },
 
-  removeApiKey: (baseUrl) => {
-    const identity = identityKeyFor(registry, baseUrl);
+  removeApiKey: (baseUrl, key) => {
+    const rows = apiKeyRows(baseUrl);
+    const targetKey = key ?? findApiKey(baseUrl)?.key;
+    if (targetKey === undefined) return;
     const next = store
       .getState()
-      .apiKeys.filter((entry) => entryIdentityKey(entry) !== identity);
+      .apiKeys.filter(
+        (entry) => !(rows.includes(entry) && isSameKeyRow(entry, targetKey))
+      );
     store.getState().setApiKeys(next);
   },
 
   markApiKeyRefundPending: (baseUrl, key) => {
-    const identity = identityKeyFor(registry, baseUrl);
+    const rows = apiKeyRows(baseUrl);
     const keys = store.getState().apiKeys;
     const index = keys.findIndex(
-      (entry) => entryIdentityKey(entry) === identity && entry.key === key
+      (entry) => rows.includes(entry) && isSameKeyRow(entry, key)
     );
     if (index < 0 || keys[index].refundPendingAt !== undefined) return;
     const next = [...keys];
@@ -1203,13 +1255,13 @@ export const createStorageAdapterFromStore = (
   },
 
   clearApiKeyRefundPending: (baseUrl, key) => {
-    const identity = identityKeyFor(registry, baseUrl);
+    const rows = apiKeyRows(baseUrl);
     const keys = store.getState().apiKeys;
     let changed = false;
     const next = keys.map((entry) => {
       if (
-        entryIdentityKey(entry) !== identity ||
-        entry.key !== key ||
+        !rows.includes(entry) ||
+        !isSameKeyRow(entry, key) ||
         entry.refundPendingAt === undefined
       ) {
         return entry;
@@ -1222,14 +1274,17 @@ export const createStorageAdapterFromStore = (
   },
 
   replaceApiKey: (baseUrl, key) => {
-    const identity = identityKeyFor(registry, baseUrl);
-    const keys = store.getState().apiKeys;
     // The node resolves the bootstrap Cashu token and its canonical `sk-` form
     // to the same key row, so an unresolved refund follows the credential
     // swap. Dropping the marker here would let the next top-up strand a payout
     // the node already issued for this key.
-    const previous = keys.find((entry) => entryIdentityKey(entry) === identity);
-    const next = keys.filter((entry) => entryIdentityKey(entry) !== identity);
+    const previous = findApiKey(baseUrl);
+    const rows = apiKeyRows(baseUrl);
+    const next = store.getState().apiKeys.filter(
+      (entry) =>
+        !rows.includes(entry) ||
+        (previous !== null && !isSameKeyRow(entry, previous.key))
+    );
     next.push({
       ...apiKeyTransport(baseUrl),
       key,

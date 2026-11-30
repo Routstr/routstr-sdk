@@ -8,6 +8,7 @@
 import type { BalanceManager } from "./BalanceManager";
 import type { StorageAdapter } from "./interfaces";
 import { getBalanceInSats } from "./tokenUtils";
+import { refundKeyIdentity } from "./apiKeyIdentity";
 
 /**
  * Order in which balance reads are issued.
@@ -48,7 +49,11 @@ export type BalanceRead = Awaited<
 type ApiKeyStorage = Pick<
   StorageAdapter,
   "getApiKey" | "updateApiKeyBalance"
->;
+> & {
+  /** Present on the store adapter; lets a balance be saved onto a non-active
+   *  credential row (a node that changed domains can hold several). */
+  getAllApiKeys?: StorageAdapter["getAllApiKeys"];
+};
 
 /** A read as this writer takes it: a hand-built or test-double read need not
  *  carry the stamp, and is then written without the ordering check. */
@@ -86,7 +91,21 @@ export function persistApiKeyBalance(
   read: PersistedBalanceRead | null | undefined
 ): { balance: number; reserved: number } | undefined {
   if (!read) return undefined;
-  if (storage.getApiKey(baseUrl)?.key !== key) return undefined;
+
+  // Only write while storage still holds this exact credential row: a
+  // concurrent swap means the numbers belong to a key we no longer use. The
+  // row need not be the node's active one — a refund sweep refreshes stranded
+  // rows too — so fall back to the multi-row view.
+  const target = refundKeyIdentity(key);
+  const active = storage.getApiKey(baseUrl);
+  const activeIsTarget =
+    active !== null && refundKeyIdentity(active.key) === target;
+  const row = activeIsTarget
+    ? active
+    : (storage.getAllApiKeys?.() ?? []).find(
+        (entry) => refundKeyIdentity(entry.key) === target
+      );
+  if (!row) return undefined;
 
   // Retire older reads whether or not this one is usable: an unusable read is
   // still newer information than one issued before it.
@@ -108,6 +127,12 @@ export function persistApiKeyBalance(
   }
   const balance = Math.floor(getBalanceInSats(read.amount, read.unit));
   const reserved = Math.floor(getBalanceInSats(read.reserved, read.unit));
-  storage.updateApiKeyBalance(baseUrl, balance, reserved);
+  // Address the row by key only when it is not the provider's active one;
+  // the historical three-argument call shape stays for the common case.
+  if (activeIsTarget) {
+    storage.updateApiKeyBalance(baseUrl, balance, reserved);
+  } else {
+    storage.updateApiKeyBalance(baseUrl, balance, reserved, key);
+  }
   return { balance, reserved };
 }

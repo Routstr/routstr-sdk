@@ -13,7 +13,12 @@ import { throwIfFundingAborted } from "./fundingCancellation";
  * Extracted from hooks/useCashuWithXYZ.ts
  */
 
-import type { RecoveryCredential, WalletAdapter, StorageAdapter } from "./interfaces";
+import type {
+  ApiKeyEntry,
+  RecoveryCredential,
+  WalletAdapter,
+  StorageAdapter,
+} from "./interfaces";
 import type { SpendResult, SdkLogger } from "../core/types";
 import { consoleLogger } from "../core/types";
 import { InsufficientBalanceError, ProviderMintBalanceError } from "../core/errors";
@@ -23,6 +28,7 @@ import {
 } from "../core/errorTypes";
 import { BalanceManager } from "./BalanceManager";
 import { persistApiKeyBalance } from "./apiKeyBalance";
+import { refundKeyIdentity } from "./apiKeyIdentity";
 import { getBalanceInSats, isNetworkErrorMessage } from "./tokenUtils";
 import { getTokenMetadata } from "@cashu/cashu-ts";
 
@@ -872,136 +878,192 @@ export class CashuSpender {
   ): Promise<{ baseUrl: string; success: boolean }[]> {
     const results: { baseUrl: string; success: boolean }[] = [];
 
-    const apiKeyDistribution = this.storageAdapter.getApiKeyDistribution();
+    // Sweep every stored credential row, not one per provider. A node that
+    // changed domains before this SDK version can hold a funded key at the old
+    // endpoint and another at the new one; both belong to the same node wallet,
+    // and its current endpoint's refund API settles either row (the key, not
+    // the domain, is the credential).
+    const apiKeys = this._refundableApiKeyRows();
 
-    // Refresh balances from providers before refunding
-    for (const apiKeyEntry of apiKeyDistribution) {
-      const apiKeyEntryFull = this.storageAdapter.getApiKey(
-        apiKeyEntry.baseUrl
-      );
+    for (const stored of apiKeys) {
+      const baseUrl = stored.baseUrl;
 
-      if (apiKeyEntryFull && this.balanceManager) {
-        try {
-          const balanceResult = await this.balanceManager.getTokenBalance(
-            apiKeyEntryFull.key,
-            apiKeyEntry.baseUrl
-          );
-
-          if (balanceResult.isInvalidApiKey) {
-            // A stale balance probe cannot authorize removal of a replacement.
-            if (this.storageAdapter.getApiKey(apiKeyEntry.baseUrl)?.key !== apiKeyEntryFull.key) {
-              results.push({ baseUrl: apiKeyEntry.baseUrl, success: false });
-              continue;
-            }
-            // Only the refund endpoint can settle an unresolved claim. Keep
-            // the credential and fall through to the refund retry below.
-            if (!this.balanceManager.isApiKeyRefundPending(apiKeyEntry.baseUrl, apiKeyEntryFull.key)) {
-              this.logger.warn(
-                `refundProviders: ${apiKeyEntry.baseUrl} returned invalid API key; removing local key and treating as success`
-              );
-              this.storageAdapter.removeApiKey(apiKeyEntry.baseUrl);
-              results.push({
-                baseUrl: apiKeyEntry.baseUrl,
-                success: true,
-              });
-              continue;
-            }
-          } else {
-            const refreshedBalance = persistApiKeyBalance(
-              this.storageAdapter,
-              apiKeyEntry.baseUrl,
-              apiKeyEntryFull.key,
-              balanceResult
-            );
-            // `persistApiKeyBalance` refuses a negative available figure on
-            // purpose: it means the key is momentarily over-reserved, a state
-            // that clears as the in-flight holds settle. Keep the last
-            // non-negative snapshot and warn instead of writing a number that is
-            // stale by the time it lands.
-            if (
-              !refreshedBalance &&
-              !balanceResult.balanceUnknown &&
-              balanceResult.amount < 0
-            ) {
-              this.logger.warn(
-                `refundProviders: balance refresh for ${apiKeyEntry.baseUrl} returned negative amount; keeping stale local balance=${apiKeyEntryFull.balance}`
-              );
-            }
-          }
-        } catch (error) {
-          // Balance check failed — proceed with stale local balance
-          this.logger.warn(
-            `refundProviders: balance refresh threw for ${apiKeyEntry.baseUrl}; proceeding with stale local balance`,
-            error
-          );
-        }
-
-        // Re-read the entry after balance refresh (may have been removed above)
-        const refreshedEntry = this.storageAdapter.getApiKey(
-          apiKeyEntry.baseUrl
+      if (!this.balanceManager) {
+        this.logger.warn(
+          `refundProviders: cannot refund ${baseUrl}; balanceManager=${Boolean(this.balanceManager)}`
         );
-        if (!refreshedEntry) {
-          continue;
-        }
+        results.push({ baseUrl, success: false });
+        continue;
+      }
 
-        let refundResult: Awaited<ReturnType<BalanceManager["refundApiKey"]>>;
-        try {
-          refundResult = await this.balanceManager.refundApiKey({
-            mintUrl,
-            baseUrl: apiKeyEntry.baseUrl,
-            apiKey: refreshedEntry.key,
-            // A pending claim is a retry, not a new refund. A recent lastUsed
-            // (including one set by a previous sweep) must not suppress it.
-            forceRefund: forceRefund || this.balanceManager.isApiKeyRefundPending(
-              apiKeyEntry.baseUrl, refreshedEntry.key
-            ),
-          });
-        } catch (error) {
-          if (!(error instanceof ProviderPrewriteError)) throw error;
-          results.push({ baseUrl: apiKeyEntry.baseUrl, success: false });
-          continue;
-        }
+      // Refresh this row's balance from the node before refunding.
+      try {
+        const balanceResult = await this.balanceManager.getTokenBalance(
+          stored.key,
+          baseUrl
+        );
 
-        if (refundResult.success) {
-          // refundApiKey() already removed the key it refunded; this covers the
-          // dead-key outcomes it treats as success. A replacement stored while
-          // the refund was in flight must survive the sweep.
-          const currentEntry = this.storageAdapter.getApiKey(
-            apiKeyEntry.baseUrl
-          );
-          if (currentEntry && currentEntry.key === refreshedEntry.key) {
-            this.storageAdapter.removeApiKey(apiKeyEntry.baseUrl);
+        if (balanceResult.isInvalidApiKey) {
+          // A stale balance probe cannot authorize removal of a replacement.
+          const current = this._storedApiKeyRow(stored.key, baseUrl);
+          if (!current) {
+            results.push({ baseUrl, success: false });
+            continue;
+          }
+          // Only the refund endpoint can settle an unresolved claim. Keep
+          // the credential and fall through to the refund retry below.
+          if (
+            !this.balanceManager.isApiKeyRefundPending(
+              current.baseUrl,
+              current.key
+            )
+          ) {
+            this.logger.warn(
+              `refundProviders: ${baseUrl} returned invalid API key; removing local key and treating as success`
+            );
+            this._removeApiKeyRow(current);
+            results.push({ baseUrl, success: true });
+            continue;
           }
         } else {
-          const currentEntry = this.storageAdapter.getApiKey(
-            apiKeyEntry.baseUrl
+          const refreshedBalance = persistApiKeyBalance(
+            this.storageAdapter,
+            baseUrl,
+            stored.key,
+            balanceResult
           );
-          this.logger.warn(
-            `refundProviders: refund failed for ${apiKeyEntry.baseUrl}; currentEntry=${Boolean(currentEntry)} balance=${currentEntry?.balance ?? "none"}. Touching lastUsed to rate-limit retries.`
-          );
-          if (currentEntry) {
-            this.storageAdapter.touchApiKeyLastUsed(
-              apiKeyEntry.baseUrl
-            ); // rate-limit: don't retry refund for 5 mins.
+          // `persistApiKeyBalance` refuses a negative available figure on
+          // purpose: it means the key is momentarily over-reserved, a state
+          // that clears as the in-flight holds settle. Keep the last
+          // non-negative snapshot and warn instead of writing a number that is
+          // stale by the time it lands.
+          if (
+            !refreshedBalance &&
+            !balanceResult.balanceUnknown &&
+            balanceResult.amount < 0
+          ) {
+            this.logger.warn(
+              `refundProviders: balance refresh for ${baseUrl} returned negative amount; keeping stale local balance=${stored.balance}`
+            );
           }
         }
-
-        results.push({
-          baseUrl: apiKeyEntry.baseUrl,
-          success: refundResult.success,
-        });
-      } else {
+      } catch (error) {
+        // Balance check failed — proceed with stale local balance
         this.logger.warn(
-          `refundProviders: cannot refund ${apiKeyEntry.baseUrl}; apiKeyEntryFull=${Boolean(apiKeyEntryFull)} balanceManager=${Boolean(this.balanceManager)}`
+          `refundProviders: balance refresh threw for ${baseUrl}; proceeding with stale local balance`,
+          error
         );
-        results.push({
-          baseUrl: apiKeyEntry.baseUrl,
-          success: false,
-        });
       }
+
+      // Re-read the row after the balance refresh (it may have been removed).
+      const current = this._storedApiKeyRow(stored.key, baseUrl);
+      if (!current) continue;
+
+      let refundResult: Awaited<ReturnType<BalanceManager["refundApiKey"]>>;
+      try {
+        refundResult = await this.balanceManager.refundApiKey({
+          mintUrl,
+          // The row's own current endpoint: after a domain move this is the
+          // node's new URL, which is where its refund API answers.
+          baseUrl: current.baseUrl,
+          apiKey: current.key,
+          // A pending claim is a retry, not a new refund. A recent lastUsed
+          // (including one set by a previous sweep) must not suppress it.
+          forceRefund:
+            forceRefund ||
+            this.balanceManager.isApiKeyRefundPending(
+              current.baseUrl,
+              current.key
+            ),
+        });
+      } catch (error) {
+        if (!(error instanceof ProviderPrewriteError)) throw error;
+        results.push({ baseUrl: current.baseUrl, success: false });
+        continue;
+      }
+
+      if (refundResult.success) {
+        // refundApiKey() already removed the row it refunded; this covers the
+        // dead-key outcomes it treats as success. A replacement stored while
+        // the refund was in flight must survive the sweep.
+        const stillStored = this._storedApiKeyRow(
+          current.key,
+          current.baseUrl
+        );
+        if (stillStored) this._removeApiKeyRow(stillStored);
+      } else {
+        const stillStored = this._storedApiKeyRow(
+          current.key,
+          current.baseUrl
+        );
+        this.logger.warn(
+          `refundProviders: refund failed for ${current.baseUrl}; currentEntry=${Boolean(stillStored)} balance=${stillStored?.balance ?? "none"}. Touching lastUsed to rate-limit retries.`
+        );
+        // rate-limit: don't retry this row's refund for 5 mins.
+        if (stillStored) this._touchApiKeyRow(stillStored);
+      }
+
+      results.push({
+        baseUrl: current.baseUrl,
+        success: refundResult.success,
+      });
     }
 
     return results;
+  }
+
+  /** The stored credential row with this node-side identity, if still present. */
+  private _storedApiKeyRow(key: string, baseUrl?: string): ApiKeyEntry | null {
+    const target = refundKeyIdentity(key);
+    const match = (this.storageAdapter.getAllApiKeys?.() ?? []).find(
+      (entry) => refundKeyIdentity(entry.key) === target
+    );
+    if (match) return match;
+    // Single-key adapters expose the row through getApiKey only. Its entry may
+    // omit the URL, so carry the caller's endpoint onto it.
+    const active = baseUrl ? this.storageAdapter.getApiKey(baseUrl) : null;
+    return active && refundKeyIdentity(active.key) === target
+      ? { ...active, baseUrl: active.baseUrl ?? baseUrl }
+      : null;
+  }
+
+  /**
+   * Every credential row to sweep. A node can hold one row per domain change,
+   * so the multi-row view is authoritative; adapters that expose only the
+   * active key per provider fall back to the distribution list.
+   */
+  private _refundableApiKeyRows(): ApiKeyEntry[] {
+    const rows = this.storageAdapter.getAllApiKeys?.() ?? [];
+    if (rows.length > 0) return rows;
+
+    return this.storageAdapter
+      .getApiKeyDistribution()
+      .flatMap((distribution) => {
+        const entry = this.storageAdapter.getApiKey(distribution.baseUrl);
+        // The distribution carries the URL; a single-key adapter's entry may
+        // not, and the sweep needs it for the refund and the balance probe.
+        return entry ? [{ ...entry, baseUrl: distribution.baseUrl }] : [];
+      });
+  }
+
+  /** Remove exactly the row that was refunded, keeping its siblings. */
+  private _removeApiKeyRow(entry: ApiKeyEntry): void {
+    const active = this.storageAdapter.getApiKey(entry.baseUrl);
+    if (active && refundKeyIdentity(active.key) === refundKeyIdentity(entry.key)) {
+      this.storageAdapter.removeApiKey(entry.baseUrl);
+    } else {
+      this.storageAdapter.removeApiKey(entry.baseUrl, entry.key);
+    }
+  }
+
+  /** Rate-limit retries for one row without touching its siblings. */
+  private _touchApiKeyRow(entry: ApiKeyEntry): void {
+    const active = this.storageAdapter.getApiKey(entry.baseUrl);
+    if (active && refundKeyIdentity(active.key) === refundKeyIdentity(entry.key)) {
+      this.storageAdapter.touchApiKeyLastUsed(entry.baseUrl);
+    } else {
+      this.storageAdapter.touchApiKeyLastUsed(entry.baseUrl, entry.key);
+    }
   }
 
   /**

@@ -1,5 +1,4 @@
-import { sha256 } from "@noble/hashes/sha2.js";
-import { bytesToHex, utf8ToBytes } from "@noble/hashes/utils.js";
+import { refundKeyIdentity } from "./apiKeyIdentity";
 import { FundingCallers, throwIfFundingAborted } from "./fundingCancellation";
 /**
  * BalanceManager - Handles refunding and topping up tokens from providers
@@ -48,13 +47,6 @@ import {
   isNetworkErrorMessage,
   selectMintWithBalance,
 } from "./tokenUtils";
-
-// routstr-core's /v1/wallet/info returns `sk-` plus the SHA-256 of the
-// original Cashu bearer. Compare that row identity without storing proofs or
-// rewriting the credential sent on the wire.
-function refundKeyIdentity(key: string): string {
-  return key.startsWith("cashu") ? `sk-${bytesToHex(sha256(utf8ToBytes(key)))}` : key;
-}
 
 /**
  * Options for refunding API key balance
@@ -436,10 +428,43 @@ export class BalanceManager {
     }
   }
 
+  /**
+   * The stored credential row this refund response belongs to.
+   *
+   * A node can hold several rows (one per domain change, each with its own
+   * balance), so look the row up across every stored key instead of assuming
+   * it is the node's active one. The URL only breaks ties.
+   */
   private _storedRefundKey(baseUrl: string, key: string) {
+    const target = refundKeyIdentity(key);
+    const candidates = (this.storageAdapter.getAllApiKeys?.() ?? []).filter(
+      (entry) => refundKeyIdentity(entry.key) === target
+    );
+    const match =
+      candidates.find(
+        (entry) =>
+          walletEndpointBaseUrl(entry.baseUrl) ===
+          walletEndpointBaseUrl(baseUrl)
+      ) ?? candidates[0];
+    if (match) return match;
+    // Adapters that expose a single active key per provider (custom adapters,
+    // older test doubles) never populate the multi-row view.
     const stored = this.storageAdapter.getApiKey?.(baseUrl);
-    return stored && (stored.key === key || refundKeyIdentity(stored.key) === refundKeyIdentity(key))
-      ? stored : null;
+    return stored && refundKeyIdentity(stored.key) === target ? stored : null;
+  }
+
+  /**
+   * Remove one credential row. The active row is removed by provider (the
+   * historical, single-key call shape); any other row is addressed by key so
+   * a node that holds several rows keeps the ones it did not refund.
+   */
+  private _removeStoredRefundKey(baseUrl: string, key: string): void {
+    const active = this.storageAdapter.getApiKey?.(baseUrl);
+    if (active && refundKeyIdentity(active.key) === refundKeyIdentity(key)) {
+      this.storageAdapter.removeApiKey(baseUrl);
+    } else {
+      this.storageAdapter.removeApiKey(baseUrl, key);
+    }
   }
 
   /**
@@ -573,7 +598,7 @@ export class BalanceManager {
 
     // If forceRefund is not true, skip refund if the API key was used in the last 5 minutes
     if (!forceRefund) {
-      const apiKeyEntry = this.storageAdapter.getApiKey(baseUrl);
+      const apiKeyEntry = this._storedRefundKey(baseUrl, apiKey);
       if (apiKeyEntry?.lastUsed) {
         const fiveMinutesAgo = Date.now() - 5 * 60 * 1000;
         if (apiKeyEntry.lastUsed > fiveMinutesAgo) {
@@ -621,7 +646,7 @@ export class BalanceManager {
         // Never delete a key that replaced this one while the request was in
         // flight — same guard as the token_already_spent / key_not_found paths.
         if (this._storedRefundKey(baseUrl, apiKey)) {
-          this.storageAdapter.removeApiKey(baseUrl);
+          this._removeStoredRefundKey(baseUrl, apiKey);
         }
         return { success: true, message: "No balance to refund, key cleaned up" };
       }
@@ -636,7 +661,7 @@ export class BalanceManager {
         // The refund response may belong to a key that was replaced while the
         // request was in flight. Never delete a newer key for the same provider.
         if (this._storedRefundKey(baseUrl, apiKey)) {
-          this.storageAdapter.removeApiKey(baseUrl);
+          this._removeStoredRefundKey(baseUrl, apiKey);
         }
         return {
           success: false,
@@ -658,7 +683,7 @@ export class BalanceManager {
         );
         if (apiKey.startsWith("cashu")) this.cashuSpender.cacheReceiveToken(apiKey);
         if (this._storedRefundKey(baseUrl, apiKey)) {
-          this.storageAdapter.removeApiKey(baseUrl);
+          this._removeStoredRefundKey(baseUrl, apiKey);
         }
         return {
           success: false,
@@ -682,7 +707,7 @@ export class BalanceManager {
           if (directReceive.success) {
             this.clearApiKeyRefundPending(baseUrl, apiKey);
             if (this._storedRefundKey(baseUrl, apiKey)) {
-              this.storageAdapter.removeApiKey(baseUrl);
+              this._removeStoredRefundKey(baseUrl, apiKey);
             }
             const refundedAmount =
               directReceive.unit === "msat"
@@ -721,7 +746,7 @@ export class BalanceManager {
         // proofs to receive, including when the node replays this receipt.
         this.clearApiKeyRefundPending(baseUrl, apiKey);
         if (this._storedRefundKey(baseUrl, apiKey)) {
-          this.storageAdapter.removeApiKey(baseUrl);
+          this._removeStoredRefundKey(baseUrl, apiKey);
         }
         return {
           success: true,
@@ -772,7 +797,7 @@ export class BalanceManager {
       // The refunded key is spent; a replacement stored while the request
       // was in flight is not.
       if (this._storedRefundKey(baseUrl, apiKey)) {
-        this.storageAdapter.removeApiKey(baseUrl);
+        this._removeStoredRefundKey(baseUrl, apiKey);
       }
 
       return {

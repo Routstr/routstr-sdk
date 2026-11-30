@@ -67,13 +67,28 @@
   owner inherit the node's identity and receive its API key. Identity comes
   from signed announcements (and the directory mirror). `ProviderInfo` still
   types the field for callers that want to display it.
-- Node-scoped state follows the npub across a move: the provider wallet API key
-  with its balance/reserved/refund-quarantine snapshot, child keys, the
+- Node-scoped state follows the npub across a move: the provider wallet API
+  keys with their balance/reserved/refund-quarantine snapshots, child keys, the
   outgoing-token ledger, and the user's manual enable/disable choice.
   `getApiKey()`/`getAllApiKeys()` resolve by node and report the node's current
   endpoint. A `forcedProvider` or `includeProviderUrls` entry that points at a
   retired endpoint follows the node to its current one instead of pinning
   traffic to a dead domain.
+- A node can hold **several credential rows** — one per bootstrap token or
+  Lightning invoice, and, before this version, one per domain it used. Adoption
+  keeps every distinct row with its balance instead of collapsing them;
+  `getApiKey()` picks the active row (never a quarantined one while a healthy
+  sibling exists; then most recently used; then canonical `sk-…` over a
+  bootstrap `cashu…` token) and `getAllApiKeys()` returns all of them. A
+  `cashu…` token and the `sk-…` form the node promotes it to are the same
+  node-side row (`wallet/apiKeyIdentity.ts`) and are merged.
+- `refundProviders()` sweeps every row through the node's **current** endpoint:
+  refund authentication is the key, not the domain, so a key stranded under a
+  dead domain is settled by the node that issued it instead of being forgotten.
+  `removeApiKey`, `touchApiKeyLastUsed` and `updateApiKeyBalance` take an
+  optional key to address one row; without it they act on the active row and
+  leave its siblings alone. Balance snapshots and `getApiKeyDistribution()`
+  group all of a node's rows under its current endpoint.
 - Derived caches for a retired endpoint (models, mints, `/v1/info`) are dropped
   so a dead domain is never ranked. Provider/model cooldown and failure state
   stay transport-scoped on purpose: a new domain gets a fresh health check

@@ -164,15 +164,19 @@ export interface StorageAdapter {
   updateApiKeyBalance(
     baseUrl: string,
     balance: number,
-    reserved?: number
+    reserved?: number,
+    /** Update this credential row instead of the node's active key. */
+    key?: string
   ): void;
 
   /** Mark an API key as recently used (sets `lastUsed = Date.now()`)
-   *  without changing its balance.  Used for rate-limiting refund retries. */
-  touchApiKeyLastUsed(baseUrl: string): void;
+   *  without changing its balance.  Used for rate-limiting refund retries.
+   *  Pass `key` to target one credential row on a node that holds several. */
+  touchApiKeyLastUsed(baseUrl: string, key?: string): void;
 
-  /** Remove API key for a provider */
-  removeApiKey(baseUrl: string): void;
+  /** Remove API key for a provider. Pass `key` to remove one credential row;
+   *  without it the node's active key is removed and other rows are kept. */
+  removeApiKey(baseUrl: string, key?: string): void;
 
   /** Record that a refund claim for `key` started but its outcome is unknown.
    *  Identity-guarded: does nothing when the stored key is no longer `key`. */
