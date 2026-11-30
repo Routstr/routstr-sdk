@@ -1,5 +1,6 @@
 import { createHash, X509Certificate } from "node:crypto";
 import { createServer } from "node:https";
+import type { ServerResponse } from "node:http";
 import type { TLSSocket } from "node:tls";
 import { EventStore } from "applesauce-core";
 import { finalizeEvent, getPublicKey, type Filter, type NostrEvent } from "applesauce-core/helpers";
@@ -54,6 +55,7 @@ async function setup(failProof?: number, refreshOnProof?: number, ttlMs = 30_000
   const paid: { path: string; auth?: string; body: string; socket: TLSSocket }[] = [];
   const appraised: { socket: TLSSocket; observedSpki: string | undefined }[] = [];
   let origin: string;
+  let inferenceReply: ((res: ServerResponse) => void) | undefined;
   const server = createServer({ key, cert }, (req, res) => {
     const url = new URL(req.url!, origin);
     const socket = req.socket as TLSSocket;
@@ -68,6 +70,7 @@ async function setup(failProof?: number, refreshOnProof?: number, ttlMs = 30_000
     req.on("data", chunk => chunks.push(chunk));
     req.on("end", () => {
       paid.push({ path: url.pathname, auth: req.headers.authorization, body: Buffer.concat(chunks).toString(), socket });
+      if (url.pathname === inferencePath && inferenceReply) return inferenceReply(res);
       const payload = url.pathname === "/v1/wallet/info" ? { balance: 100_000, api_key: canonicalKey }
         : url.pathname === "/v1/wallet/topup" ? {}
         : url.pathname === "/v1/wallet/refund" ? { token: "cashu-local-refund" }
@@ -160,7 +163,8 @@ async function setup(failProof?: number, refreshOnProof?: number, ttlMs = 30_000
   vi.stubGlobal("fetch", ambient);
   const route = () => client.routeRequest({ baseUrl, mintUrl, path: inferencePath, method: "POST", modelId,
     pinnedProvider: true, teeRequired: true, body: { model: modelId, messages: [{ role: "user", content: prompt }] } });
-  return { client, storage, baseUrl, usage, paid, proofs, appraised, httpBytes, certBySocket, ambient, route, sendToken, receiveToken, eventStore, modelManager, withdrawal, coordinate, origin };
+  return { setInferenceReply: (reply: (res: ServerResponse) => void) => { inferenceReply = reply; },
+    client, storage, baseUrl, usage, paid, proofs, appraised, httpBytes, certBySocket, ambient, route, sendToken, receiveToken, eventStore, modelManager, withdrawal, coordinate, origin };
 }
 
 it("exchanges a bootstrap token, routes inference, and tops up on appraised HTTPS sockets", async () => {
@@ -249,4 +253,50 @@ it("vetoes the paid write when discovery receives a signed withdrawal during an 
   expect(t.httpBytes.get(t.appraised[1].socket)).toBeUndefined();
   expect(await t.usage.list()).toEqual([]);
   expect(t.ambient).not.toHaveBeenCalled();
+});
+
+it.each(["idle", "caller"] as const)("preserves a pinned SSE %s abort and only records provider stalls", async kind => {
+  const t = await setup();
+  t.setInferenceReply(res => {
+    res.writeHead(200, { "content-type": "Text/Event-Stream ; charset=utf-8" });
+    res.write("data: {}\n\n");
+  });
+  const markFailed = vi.spyOn(t.client.getProviderManager(), "markFailed");
+  const controller = new AbortController();
+  const response = await t.client.routeRequest({ baseUrl: t.baseUrl, mintUrl, modelId, path: inferencePath, method: "POST",
+    body: { model: modelId, stream: true }, teeRequired: true, pinnedProvider: true,
+    signal: controller.signal, deadlines: { idleMs: 150 } });
+  const reader = response.body!.getReader();
+  expect(new TextDecoder().decode((await reader.read()).value)).toBe("data: {}\n\n");
+  const pending = reader.read();
+  if (kind === "caller") {
+    const reason = new DOMException("caller timeout", "TimeoutError");
+    controller.abort(reason);
+    await expect(pending).rejects.toBe(reason);
+    expect(markFailed).not.toHaveBeenCalled();
+  } else {
+    await expect(pending).rejects.toMatchObject({ name: "TimeoutError", phase: "idle" });
+    expect(markFailed).toHaveBeenCalledWith(t.baseUrl, "Inference stream stalled", modelId, undefined);
+  }
+  await response.finalize?.();
+});
+
+it("rejects stalled pinned JSON instead of returning a 200 with a dead body", async () => {
+  const t = await setup();
+  let sent!: () => void;
+  const headers = new Promise<void>(resolve => { sent = resolve; });
+  t.setInferenceReply(res => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    res.writeHead(200, { "content-type": "application/json" }).write("{");
+    sent();
+  });
+  try {
+    const route = expect(t.route()).rejects.toMatchObject({ name: "TimeoutError" });
+    await headers;
+    // Let HTTP deliver headers and reach its body read. The SDK did not
+    // configure bodyMs; only the fallback read-inactivity timer is running.
+    await vi.waitUntil(() => vi.getTimerCount() > 0);
+    await vi.advanceTimersByTimeAsync(300_001);
+    await route;
+  } finally { vi.useRealTimers(); }
 });

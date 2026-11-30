@@ -14,6 +14,8 @@ import {
   type EnclavaPolicy,
   type EnclavaWasmVerifier,
 } from "./EnclavaAttest";
+import { DEFAULT_TTFB_TIMEOUT_MS } from "./deadlines";
+import { isEventStreamContentType } from "./sse";
 import { verifyEnclavaListing, verifyEnclavaRelease } from "./EnclavaRelease";
 import { setAttestationMetadata } from "./attestationMetadata";
 import { ProviderDeadlineError, ProviderPrewriteError, type ProviderFetch } from "./ProviderFetch";
@@ -36,6 +38,8 @@ const REQUIRED_CHECKS = [
   "supply_chain.signatures", "platform.runtime_class", "platform.sidecars", "platform.release", "deployment.identity",
 ];
 const BUFFER_LIMIT = 16 * 1024 * 1024;
+// https.request has no equivalent of fetch/undici's default non-streaming body inactivity limit.
+const BODY_READ_TIMEOUT_MS = 300_000;
 
 export interface EnclavaProviderConfig {
   coordinate: string;
@@ -47,7 +51,7 @@ export interface EnclavaProviderConfig {
   /** Synchronously read current, already-loaded, review-admitted identity; throw if not admitted. */
   resolveIdentity(): { announcement: NostrEvent; release: NostrEvent };
   ca?: string;
-  /** Request budget through response headers, excluding stream consumption. */
+  /** Optional additional budget through response headers. Otherwise use the caller's signal, or 180 s for standalone calls without one. */
   timeoutMs?: number;
   /** Independent budget for proof retrieval and for each appraiser invocation. */
   proofTimeoutMs?: number;
@@ -155,13 +159,23 @@ function toResponseStream(
   incoming: IncomingMessage,
   limit: number,
   cleanup: () => void,
+  signal: AbortSignal,
+  isEventStream: boolean,
 ): ReadableStream<Uint8Array> {
   const iterator = incoming[Symbol.asyncIterator]();
   let length = 0;
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
+      // Bound a pending read, not the whole body or a pause by the consumer.
+      // The SDK owns the SSE inter-chunk deadline (which can be disabled).
+      const timer = isEventStream ? undefined : setTimeout(() => {
+        incoming.destroy(new ProviderDeadlineError("Enclava response body read timed out"));
+      }, BODY_READ_TIMEOUT_MS);
+      timer?.unref();
       try {
+        signal.throwIfAborted();
         const next = await iterator.next();
+        signal.throwIfAborted();
         if (next.done) {
           controller.close();
           cleanup();
@@ -171,12 +185,16 @@ function toResponseStream(
         if (length > limit) throw new Error(`Enclava response exceeds ${limit} bytes`);
         controller.enqueue(next.value);
       } catch (error) {
-        controller.error(error);
+        // Node commonly reports ECONNRESET after an abort. Preserve the SDK
+        // deadline or caller cancellation instead of attributing the wrong fault.
+        controller.error(signal.aborted ? signal.reason : error);
         cleanup();
+      } finally {
+        clearTimeout(timer);
       }
     },
     cancel: cleanup,
-  });
+  }, { highWaterMark: 0 });
 }
 
 /** Own the exact socket until EOF, cancellation or failure, not just until headers. */
@@ -220,7 +238,7 @@ function send(
             headers.append(incoming.rawHeaders[i], incoming.rawHeaders[i + 1]);
           }
           const bodyless = args.method === "HEAD" || [204, 205, 304].includes(status);
-          const isSse = /^text\/event-stream(?:;|$)/i.test(headers.get("content-type") ?? "");
+          const isSse = isEventStreamContentType(headers.get("content-type"));
           const limit = args.limit ?? (isSse ? Infinity : BUFFER_LIMIT);
           if (!bodyless && Number(headers.get("content-length")) > limit) {
             throw new Error(`Enclava response exceeds ${limit} bytes`);
@@ -228,7 +246,7 @@ function send(
           // Ensure a socket failure after headers can't become an unhandled Node
           // error even if constructing the Response below fails before attachment.
           incoming.on("error", fail);
-          const response = new Response(bodyless ? null : toResponseStream(incoming, limit, cleanup), {
+          const response = new Response(bodyless ? null : toResponseStream(incoming, limit, cleanup, signal, isSse), {
             status, statusText: incoming.statusMessage, headers,
           });
           args.onHeaders?.();
@@ -280,7 +298,7 @@ export function createEnclavaProviderFetch(config: EnclavaProviderConfig): Provi
   }
   if (typeof appraiser !== "function") throw new Error("A trusted Enclava appraiser is required");
   const policy = typeof config.policy === "string" ? config.policy : new Uint8Array(config.policy);
-  const parsed = JSON.parse(typeof policy === "string" ? policy : new TextDecoder("utf-8", { fatal: true }).decode(policy));
+  const parsed = JSON.parse(typeof policy === "string" ? policy : new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(policy));
   const checks = parsed?.required_checks;
   const digests = parsed?.target?.image_digests;
   if (parsed?.schema_version !== "enclava-trust-policy-v1" || parsed?.transport?.require_tls_channel_spki !== true ||
@@ -290,7 +308,7 @@ export function createEnclavaProviderFetch(config: EnclavaProviderConfig): Provi
   }
   const expectedDigest = digests[0];
   const required = new Set<string>([...checks, "transport.tls_channel_spki"]);
-  const timeoutMs = duration(config.timeoutMs ?? 60_000, "request timeout", 1);
+  const explicitTimeoutMs = config.timeoutMs === undefined ? undefined : duration(config.timeoutMs, "request timeout", 1);
   const proofTimeoutMs = duration(config.proofTimeoutMs ?? DEFAULT_ENCLAVA_FETCH_TIMEOUT_MS, "proof timeout", 1);
   const failureTtlMs = duration(config.failureTtlMs ?? 5_000, "failure TTL", 0);
   const ttlMs = Math.min(duration(config.ttlMs ?? 30_000, "attestation TTL", 0), 300_000);
@@ -355,14 +373,17 @@ export function createEnclavaProviderFetch(config: EnclavaProviderConfig): Provi
     const callerSignal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
     const startedAt = performance.now();
     const deadline = new AbortController();
-    const timeout = new Error(`Enclava request exceeded its ${timeoutMs} ms headers budget`);
-    const timer = setTimeout(() => deadline.abort(timeout), timeoutMs);
-    timer.unref();
+    // The SDK supplies its own signal: streaming and non-streaming inference
+    // deliberately have different headers budgets. Do not silently shorten them.
+    const timeoutMs = explicitTimeoutMs ?? (callerSignal ? undefined : DEFAULT_TTFB_TIMEOUT_MS);
+    const timeout = () => new ProviderDeadlineError(`Enclava request exceeded its ${timeoutMs} ms headers budget`);
+    const timer = timeoutMs === undefined ? undefined : setTimeout(() => deadline.abort(timeout()), timeoutMs);
+    timer?.unref();
     const signal = callerSignal ? AbortSignal.any([callerSignal, deadline.signal]) : deadline.signal;
     const checkBudget = () => {
       signal.throwIfAborted();
       // A synchronous WASM appraisal can block the timer callback.
-      if (performance.now() - startedAt >= timeoutMs) throw timeout;
+      if (timeoutMs !== undefined && performance.now() - startedAt >= timeoutMs) throw timeout();
     };
     let socket: TLSSocket | undefined;
     let submitted = false;
@@ -441,8 +462,8 @@ export function createEnclavaProviderFetch(config: EnclavaProviderConfig): Provi
       if (callerSignal?.aborted && signal.reason === callerSignal.reason) {
         const reason = callerSignal.reason;
         if (submitted || !(reason instanceof ProviderDeadlineError)) throw reason;
-        error = reason;
       }
+      if (signal.aborted) error = signal.reason;
       if (submitted || error instanceof ProviderPrewriteError) throw error;
       throw new EnclavaProviderPrewriteError("ENCLAVA_CHANNEL_UNVERIFIED", "Enclava request failed before sending provider bytes", error);
     } finally {

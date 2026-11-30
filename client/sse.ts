@@ -2,6 +2,10 @@ import { Transform } from "stream";
 import { StringDecoder } from "string_decoder";
 import { extractUsageFromSSEJson, type UsageTrackingData } from "./usage";
 
+/** Match the MIME essence; parameters, case and surrounding whitespace are immaterial. */
+export const isEventStreamContentType = (value: string | null): boolean =>
+  value?.split(";", 1)[0].trim().toLowerCase() === "text/event-stream";
+
 type TokenUsageEvent = {
   type?: string;
   usage?: Record<string, unknown>;

@@ -1,4 +1,4 @@
-import { guardedProviderFetch, ambientProviderFetch, ProviderPrewriteError, type ProviderFetch } from "./ProviderFetch";
+import { guardedProviderFetch, ambientProviderFetch, ProviderDeadlineError, ProviderPrewriteError, type ProviderFetch } from "./ProviderFetch";
 import { copyAttestationMetadata, setAttestationMetadata, usageAttestationMetadata, type AttestationMetadata } from "./attestationMetadata";
 import { FundingCallers, throwIfFundingAborted } from "../wallet/fundingCancellation";
 import { awaitWithAbort } from "./abortable";
@@ -86,7 +86,7 @@ import {
   extractUsageFromResponseHeaders,
   type UsageTrackingData,
 } from "./usage";
-import { inspectSSEWebStream } from "./sse";
+import { inspectSSEWebStream, isEventStreamContentType } from "./sse";
 import { createDeadlineHandle, withProgress, type InferenceDeadlines } from "./deadlines";
 import {
   isTinfoilModel,
@@ -175,7 +175,7 @@ class RefundPendingKeyError extends Error {
 }
 
 class EnclavaDepositCapError extends Error {
-  constructor(maxDeposit: number) {
+  constructor(readonly maxDeposit: number) {
     super(`TEE bootstrap deposit exceeds enclavaMaxDepositSats (${maxDeposit})`);
     this.name = "EnclavaDepositCapError";
   }
@@ -754,7 +754,7 @@ export class RoutstrClient {
             endedAt: Date.now(), ...(outcome === "failed" && original.ok ? { failurePhase: "stream" as const } : {}),
             upstreamResponseId: original.upstreamResponseId,
           });
-          await lifecycle.event(original.headers.get("content-type")?.includes("text/event-stream")
+          await lifecycle.event(isEventStreamContentType(original.headers.get("content-type"))
             ? outcome === "succeeded" ? "stream_completed" : outcome === "aborted" ? "stream_cancelled" : "stream_error"
             : "response_completed");
           await lifecycle.finish({ outcome, httpStatus: original.status,
@@ -778,11 +778,11 @@ export class RoutstrClient {
       const onAbort = () => {
         if (transportComplete) return;
         void finish("aborted").then(() => {
-          try { streamController?.error(new DOMException("Request aborted", "AbortError")); } catch { /* already closed */ }
+          try { streamController?.error(params.signal?.reason); } catch { /* already closed */ }
           void streamReader?.cancel().catch(() => {});
         });
       };
-      if (!original.ok || !original.headers.get("content-type")?.includes("text/event-stream") || !original.body) {
+      if (!original.ok || !isEventStreamContentType(original.headers.get("content-type")) || !original.body) {
         await finish(params.signal?.aborted ? "aborted" : original.ok ? "succeeded" : "failed");
         // No stream to release it later, and no per-chunk re-arm to drive it.
         (original as any).releaseDeadline?.();
@@ -866,7 +866,7 @@ export class RoutstrClient {
     try {
       const contentType =
         prepared.response.headers.get("content-type") || "";
-      const isSSE = contentType.includes("text/event-stream");
+      const isSSE = isEventStreamContentType(contentType);
 
       // Error payment recovery is handled in _handleErrorResponse. There is no
       // successful usage to account for; keep finalization off passthrough errors.
@@ -901,7 +901,7 @@ export class RoutstrClient {
           // legitimate read failures (EHBP/encrypted payloads, non-JSON
           // bodies). Handing back a response whose body is already dead would
           // report success for a request that failed, and record no fault.
-          if (prepared.deadlineExpired?.()) throw error;
+          if (prepared.deadlineExpired?.() || error instanceof ProviderDeadlineError) throw error;
           // Encrypted (EHBP/Tinfoil) or non-JSON body: usage then comes from the
           // response headers, exactly as when accounting read the body itself.
           jsonBody = undefined;
@@ -1005,7 +1005,9 @@ export class RoutstrClient {
         }
         attempted.add(current.baseUrl);
         if (!current.modelId) throw error;
-        const fundedOnly = error instanceof EnclavaDepositCapError;
+        // A nonzero cap may fit another provider's request price. Only a
+        // zero cap calls for skipping candidates that need a bootstrap key.
+        const fundedOnly = error instanceof EnclavaDepositCapError && error.maxDeposit === 0;
         const fundedMints = fundedOnly ? [] : Object.entries(
           await this.walletAdapter.getBalances()
         )
@@ -1273,6 +1275,12 @@ export class RoutstrClient {
     const { token, selectedMintUrl } = await (async () => {
       try {
         await this._assertFundingReady(baseUrl, params.signal);
+        // Reject a capped bootstrap before an empty local wallet can mask
+        // it and prevent fallback to a provider with existing credit.
+        if (this.isEnclavaProvider(baseUrl) && !this.storageAdapter.getApiKey(baseUrl)) {
+          this.balanceManager.assertNoUnresolvedTopUp(baseUrl);
+          this._bootstrapDepositAmount(baseUrl, requiredSats);
+        }
         await this._checkBalance(baseUrl);
         const spendResult = await this._spendToken({
           mintUrl, amount: requiredSats, baseUrl, signal: params.signal,
@@ -1352,7 +1360,7 @@ export class RoutstrClient {
 
       if (
         !(response as any).passthrough &&
-        contentType.includes("text/event-stream") &&
+        isEventStreamContentType(contentType) &&
         response.body
       ) {
         // Tee the upstream Web stream: one branch goes untouched to the client,
@@ -1648,7 +1656,7 @@ export class RoutstrClient {
       // or an optional overall budget for a non-streaming body, where silence
       // until the complete body is expected.
       if (deadline.timedOut()) throw deadline.reason();
-      const isEventStream = (response.headers.get("content-type") || "").includes("text/event-stream");
+      const isEventStream = isEventStreamContentType(response.headers.get("content-type"));
 
       // Bound only the window in which the upstream is actually being waited on
       // (see withProgress): a consumer that stops reading is backpressure, not a
@@ -1806,7 +1814,7 @@ export class RoutstrClient {
         this.providerManager.recordSuccess(baseUrl, modelId, modelPath);
       }
 
-      if (!contentType.includes("text/event-stream")) {
+      if (!isEventStreamContentType(contentType)) {
         void this.requestResponseLogSink?.logResponseBody?.(requestLogId, response.clone());
       }
 
@@ -1829,13 +1837,14 @@ export class RoutstrClient {
       // the system error code the runtime attaches (Bun: `error.code`, undici:
       // `error.cause.code`) so a reworded runtime message cannot silently send
       // a transport failure back to the caller as-is.
-      const transportMessage = error?.message || String(error);
+      const transportMessage = typeof error?.message === "string" ? error.message : String(error);
       const transportCode =
         (error as { code?: unknown })?.code ??
         (error as { cause?: { code?: unknown } })?.cause?.code;
       // A local deadline is a provider stall, not a caller abort: it must reach
       // the failover path even though the composed signal is now aborted.
       const localTimeout = deadline.timedOut();
+      const networkFailure = isNetworkErrorMessage(transportMessage) || isNetworkErrorCode(transportCode);
       if (!headersReceived && !signal?.aborted && error instanceof ProviderPrewriteError) {
         deadline.dispose();
         return await this._handleErrorResponse(params, token, -1, undefined, undefined,
@@ -1845,6 +1854,13 @@ export class RoutstrClient {
       // a bootstrap token. No ambiguous TEE failure can authorize replay or
       // bootstrap-token recovery (only the typed no-write error above can fail over).
       if (this.isEnclavaProvider(baseUrl)) {
+        // Keep future routing healthy without reusing this paid attempt.
+        // Once headers have arrived, a transport rejection can belong to a
+        // nested failover attempt, which records its own failure.
+        const providerTimeout = localTimeout || error instanceof ProviderDeadlineError;
+        if (!headersReceived && !signal?.aborted && error?.name !== "AbortError" && (providerTimeout || networkFailure)) {
+          this.providerManager.markFailed(baseUrl, providerTimeout ? "Inference deadline expired" : "Inference transport failed");
+        }
         deadline.dispose();
         throw error;
       }
@@ -1881,7 +1897,7 @@ export class RoutstrClient {
       if (
         !headersReceived &&
         !signal?.aborted &&
-        (isNetworkErrorMessage(transportMessage) || isNetworkErrorCode(transportCode))
+        networkFailure
       ) {
         const fetchUrl = `${baseUrl.replace(/\/$/, "")}${path}`;
         this._log("ERROR", "[RoutstrClient] Network error fetching from provider", {
@@ -3596,7 +3612,7 @@ export class RoutstrClient {
       if (!usage || !upstreamResponseId) {
         const contentType = response.headers.get("content-type") || "";
 
-        if (contentType.includes("text/event-stream")) {
+        if (isEventStreamContentType(contentType)) {
           usage = usage ?? (response as any).usage;
           requestId =
             requestId ??
@@ -3884,6 +3900,15 @@ export class RoutstrClient {
     return awaitWithAbort(entry.promise, signal);
   }
 
+  private _bootstrapDepositAmount(baseUrl: string, requiredSats: number): number {
+    const amount = Math.max(Math.ceil(requiredSats * TOPUP_MARGIN), MIN_DEPOSIT_SATS);
+    const maxDeposit = this._maxProviderDeposit(baseUrl);
+    if (maxDeposit !== undefined && (!Number.isFinite(amount) || amount > maxDeposit)) {
+      throw new EnclavaDepositCapError(maxDeposit);
+    }
+    return amount;
+  }
+
   /**
    * Spend a token using CashuSpender with standardized error handling
    */
@@ -3961,14 +3986,7 @@ export class RoutstrClient {
         "DEBUG",
         `[RoutstrClient] _spendToken: No existing API key for ${baseUrl}, creating new one via Cashu`
       );
-      const initialAmount = Math.max(
-        Math.ceil(amount * TOPUP_MARGIN),
-        MIN_DEPOSIT_SATS
-      );
-      const maxDeposit = this._maxProviderDeposit(baseUrl);
-      if (maxDeposit !== undefined && (!Number.isFinite(initialAmount) || initialAmount > maxDeposit)) {
-        throw new EnclavaDepositCapError(maxDeposit);
-      }
+      const initialAmount = this._bootstrapDepositAmount(baseUrl, amount);
       const spendResult = await this.cashuSpender.spend({
         mintUrl: mintUrl,
         amount: initialAmount,

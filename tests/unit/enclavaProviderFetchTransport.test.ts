@@ -9,7 +9,7 @@ import { ENCLAVA_PROOF_BUNDLE_MEDIA_TYPE, enclavaSha256Hex, spkiSha256FromPeerCe
 import { createEnclavaProviderFetch, type EnclavaProviderConfig } from "../../client/NodeEnclavaTransport";
 import { getAttestationMetadata } from "../../client/attestationMetadata";
 import { createDeadlineHandle } from "../../client/deadlines";
-import { ProviderPrewriteError } from "../../client/ProviderFetch";
+import { ProviderDeadlineError, ProviderPrewriteError } from "../../client/ProviderFetch";
 import { ENCLAVA_TEST_TLS_CERT as cert, ENCLAVA_TEST_TLS_KEY as key } from "../fixtures/enclavaTls";
 
 import { enclavaTestPolicy, passEnclavaTestAppraisal as pass } from "../fixtures/enclavaAppraisal";
@@ -147,6 +147,51 @@ describe("Enclava attested fetch over loopback TLS", () => {
     expect(connections).toHaveLength(0);
   });
 
+  it("rejects a BOM-prefixed byte policy at configuration time", () => {
+    expect(() => createEnclavaProviderFetch({ ...options(), policy: new TextEncoder().encode(`\uFEFF${policy}`) })).toThrow();
+  });
+
+  it("does not impose a 60s header deadline on a caller-budgeted request", async () => {
+    const now = performance.now.bind(performance);
+    const clock = vi.spyOn(performance, "now").mockImplementation(now);
+    const config = options();
+    const readIdentity = config.resolveIdentity;
+    let reads = 0;
+    config.resolveIdentity = () => {
+      // Advance past the old transport-only budget at the pre-write recheck.
+      if (++reads === 2) clock.mockImplementation(() => now() + 65_000);
+      return readIdentity();
+    };
+    try {
+      const response = await createEnclavaProviderFetch(config)(`${origin}/v1/messages`, {
+        ...paid, signal: new AbortController().signal,
+      });
+      expect(await response.text()).toBe("provider response");
+    } finally { clock.mockRestore(); }
+  });
+
+  it("times out a pending JSON body read and closes its socket with default settings", async () => {
+    reply = res => { res.writeHead(200, { "content-type": "application/json" }).flushHeaders(); };
+    const response = await createEnclavaProviderFetch(options())(`${origin}/v1/responses`, paid);
+    const closed = new Promise(resolve => requests[0].socket.once("close", resolve));
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const read = expect(response.text()).rejects.toMatchObject({ name: "TimeoutError" });
+      await vi.advanceTimersByTimeAsync(300_001);
+      await read;
+      await closed;
+    } finally { vi.useRealTimers(); }
+  }, 2_000);
+
+  it("does not cap large SSEs advertised with MIME whitespace", async () => {
+    reply = res => { res.writeHead(200, { "content-type": "Text/Event-Stream ; charset=utf-8",
+      "content-length": 16 * 1024 * 1024 + 1 }).write("data: ok\n\n"); };
+    const response = await createEnclavaProviderFetch(options())(`${origin}/v1/responses`, paid);
+    const reader = response.body!.getReader();
+    expect(new TextDecoder().decode((await reader.read()).value)).toBe("data: ok\n\n");
+    await reader.cancel();
+  });
+
   it("rejects an overrun of the monotonic write budget even when appraisal blocks the event loop", async () => {
     appraiseHook = async input => {
       const appraisal = await pass(input);
@@ -161,6 +206,22 @@ describe("Enclava attested fetch over loopback TLS", () => {
     expect(proofs).toHaveLength(1);
     expect(bytes.get(connections[0])).toBeUndefined();
     expect(requests).toHaveLength(0);
+  });
+
+  it("retains an explicit transport headers timeout after submission even with a caller signal", async () => {
+    const submitted = deferred();
+    reply = () => submitted.resolve();
+    const providerFetch = createEnclavaProviderFetch({ ...options(), timeoutMs: 90_000 });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const rejection = expect(providerFetch(`${origin}/v1/messages`, {
+        ...paid, signal: new AbortController().signal,
+      })).rejects.toBeInstanceOf(ProviderDeadlineError);
+      await submitted.promise;
+      await vi.advanceTimersByTimeAsync(90_001);
+      await rejection;
+      expect(requests).toHaveLength(1);
+    } finally { vi.useRealTimers(); }
   });
 
   it.each(["proof", "postwrite"] as const)("classifies an SDK deadline in %s by submission state", async phase => {
@@ -256,8 +317,9 @@ describe("Enclava attested fetch over loopback TLS", () => {
     const socket = requests[0].socket;
     const closed = new Promise(resolve => socket.once("close", resolve));
     const pending = reader.read();
-    const rejection = expect(pending).rejects.toThrow();
-    controller.abort();
+    const reason = new Error("caller stopped stream");
+    const rejection = expect(pending).rejects.toBe(reason);
+    controller.abort(reason);
     await rejection;
     await closed;
   });
