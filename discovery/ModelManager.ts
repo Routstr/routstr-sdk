@@ -1385,7 +1385,15 @@ export class ModelManager {
       kinds: [38425], authors: [this.routstrPubkey],
     }));
     const label = labels.get(announcement.pubkey);
-    if (!label || !this.getEnabledReviewLabels().includes(label) || NEGATIVE_REVIEW_LABELS.has(label)) {
+    // An explicit manual enable is the operator's own trust decision for this
+    // URL, so it can stand in for a missing or disabled review label. A later
+    // negative review still blocks: it is a warning, not an absence of one.
+    const manuallyEnabled = (this.adapter.getManuallyEnabledProviders?.() ?? []).some(base => {
+      try { return new URL(this.normalizeUrl(base)).origin === origin; }
+      catch { return false; }
+    });
+    if (NEGATIVE_REVIEW_LABELS.has(label ?? "") ||
+        (!manuallyEnabled && (!label || !this.getEnabledReviewLabels().includes(label)))) {
       throw new Error("Enclava provider is missing an enabled review or has a negative review");
     }
     const [release] = this.readStoredEvents(store, { kinds: [ENCLAVA_RELEASE_KIND], ids: [releaseId] });

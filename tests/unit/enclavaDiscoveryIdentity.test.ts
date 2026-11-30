@@ -123,12 +123,11 @@ describe("Enclava discovery/client identity", () => {
     await expect(client.ready(origin)).rejects.toMatchObject({ code: "ENCLAVA_POLICY_MISMATCH" });
   });
 
-  it("requires the pinned node's own positive review even when URL review is overridden", async () => {
+  it("lets an explicit manual enable stand in for a missing review, but not a negative one", async () => {
     const signedRelease = release();
     const { manager, client, eventStore, discovery } = await setup([signedRelease, announce(signedRelease), review(other)]);
-    discovery.setManuallyEnabledProviders?.([`${origin}/`]);
     expect(() => manager.readEnclavaIdentity(coordinate, origin)).toThrow(/missing an enabled review/);
-    eventStore.add(review(author));
+    discovery.setManuallyEnabledProviders?.([`${origin}/`]);
     await expect(client.ready(origin)).resolves.toBeUndefined();
     eventStore.add(review(author, "avoid", now + 1));
     expect(() => manager.readEnclavaIdentity(coordinate, origin)).toThrow(/negative review/);

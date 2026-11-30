@@ -12,6 +12,9 @@
   identity before routing. Completed successful appraisals are not cached;
   concurrent same-peer work can be shared. Responses and usage rows can carry
   locally recorded appraisal hashes.
+- A manual provider enable is an explicit operator override: it can stand in
+  for a missing review label on a pinned origin, but a negative review still
+  blocks admission.
 - Public catalog and mint-discovery reads remain unattested. The client caps
   individual automatic deposits to pinned origins (default: no new deposits),
   not cumulative spending. API-key bootstrap and recovery remain after the

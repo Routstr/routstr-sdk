@@ -102,7 +102,9 @@ the example does not contact a provider or spend funds.
    image digest and mandatory TLS channel binding. Configure the trusted review
    signer on the shared manager if not using the default. An enabled review
    must match the pinned node's pubkey; another node's review at that URL is
-   not enough.
+   not enough. An explicit manual enable (`setManuallyEnabledProviders`) is the
+   operator's own trust decision and can stand in for a missing or disabled
+   review label; a later negative review still blocks.
 2. Bootstrap providers and fetch models normally. Trust pins are **not** a
    provider registry. Call `await client.primeEnclavaProviders()` before
    routing and inspect each entry of the returned map (per-origin fulfilled or
