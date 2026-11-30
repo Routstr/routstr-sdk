@@ -489,3 +489,137 @@ describe("kind 38426 mappings are not identity-widened", () => {
     expect(await manager.fetchModelIdMappings(true)).toEqual({ "variant-a": "canonical-a" });
   });
 });
+
+/**
+ * A local document overrides the advertiser per model. That makes "omit the
+ * key" mean "the advertiser decides", so turning the advertiser's curation off
+ * for one model needs its own spelling: `{ unpinned: true }`.
+ */
+describe("per-model opt-out", () => {
+  const unpinned = { unpinned: true } as const;
+  const advertised = {
+    "model-a": policy("https://external-a.example/v1"),
+    "model-b": policy("https://external-b.example/v1"),
+    "model-c": policy("https://external-c.example/v1"),
+  };
+
+  // Local writes must land in a later second than the previous one, so each
+  // test that writes twice advances the mocked clock by one second.
+  let clockStart = 0;
+  let clockOffset = 0;
+  beforeEach(() => {
+    relay.events = []; relay.filters = []; relay.published = [];
+    clockStart = Date.now();
+    clockOffset = 0;
+    vi.spyOn(Date, "now").mockImplementation(() => clockStart + clockOffset);
+  });
+  afterEach(() => {
+    relay.events = []; relay.filters = []; relay.published = [];
+    vi.restoreAllMocks();
+  });
+  const tick = () => { clockOffset += 1000; };
+
+  async function withAdvertiser() {
+    const opened = await open({ identityPubkey, identitySigner: signer(identity) });
+    relay.events = [whitelistEvent(advertised)];
+    await opened.manager.fetchModelPathWhitelist(true);
+    return opened;
+  }
+
+  it("keeps the advertiser's policy for models the local document does not name", async () => {
+    const { manager } = await withAdvertiser();
+    const effective = await manager.setModelPathWhitelistFromIdentity({
+      "model-a": policy("https://mine.example/v1"),
+    });
+    expect(modelPathPolicyFor("model-a", effective)?.routes[0]?.url).toBe("https://mine.example/v1");
+    expect(modelPathPolicyFor("model-b", effective)?.routes[0]?.url).toBe("https://external-b.example/v1");
+  });
+
+  it("drops the advertiser's entry for an opted-out model and routes it unpinned", async () => {
+    const { manager } = await withAdvertiser();
+    const effective = await manager.setModelPathWhitelistFromIdentity({ "model-b": unpinned });
+    expect(effective["model-b"]).toBeUndefined();
+    expect(modelPathPolicyFor("model-b", effective)).toBeUndefined();
+    // The opt-out is local state, not an effective policy with no routes.
+    expect(manager.getLocalModelPathDocument()["model-b"]).toEqual({ unpinned: true });
+    expect(manager.getLocalModelPathWhitelist()["model-b"]).toBeUndefined();
+  });
+
+  it("reports which tier supplied each model", async () => {
+    const { manager } = await withAdvertiser();
+    await manager.setModelPathWhitelistFromIdentity({
+      "model-a": policy("https://mine.example/v1"),
+      "model-b": unpinned,
+    });
+    expect(manager.getModelPathPolicySource("model-a")).toBe("local");
+    expect(manager.getModelPathPolicySource("model-b")).toBe("unpinned");
+    expect(manager.getModelPathPolicySource("model-c")).toBe("nostr");
+    expect(manager.getModelPathPolicySource("model-d")).toBe("none");
+  });
+
+  it("rejects an opt-out that carries routes or a non-true flag", async () => {
+    const { manager } = await withAdvertiser();
+    for (const entry of [
+      { unpinned: true, routes: [{ url: "https://mine.example/v1" }] },
+      { unpinned: false },
+      { unpinned: "yes" },
+    ]) {
+      await expect(
+        manager.setModelPathWhitelistFromIdentity({ "model-a": entry } as any),
+      ).rejects.toThrow(/invalid unpinned entry/);
+    }
+  });
+
+  it("merges edits without dropping another model's opt-out", async () => {
+    const { manager } = await withAdvertiser();
+    await manager.setModelPathWhitelistFromIdentity({ "model-b": unpinned });
+    tick();
+    const effective = await manager.setModelPathWhitelistFromIdentity(
+      { "model-a": policy("https://mine.example/v1") },
+      { merge: true },
+    );
+    expect(modelPathPolicyFor("model-a", effective)?.routes[0]?.url).toBe("https://mine.example/v1");
+    expect(modelPathPolicyFor("model-b", effective)).toBeUndefined();
+    expect(manager.getLocalModelPathDocument()["model-b"]).toEqual({ unpinned: true });
+  });
+
+  it("removes one model without touching the rest", async () => {
+    const { manager } = await withAdvertiser();
+    await manager.setModelPathWhitelistFromIdentity({
+      "model-a": policy("https://mine-a.example/v1"),
+      "model-b": unpinned,
+    });
+    tick();
+    const effective = await manager.setModelPathWhitelistFromIdentity(
+      {},
+      { merge: true, remove: ["model-b"] },
+    );
+    expect(modelPathPolicyFor("model-a", effective)?.routes[0]?.url).toBe("https://mine-a.example/v1");
+    expect(modelPathPolicyFor("model-b", effective)?.routes[0]?.url).toBe("https://external-b.example/v1");
+    expect(manager.getLocalModelPathDocument()["model-b"]).toBeUndefined();
+  });
+
+  it("keeps the opt-out across a restart", async () => {
+    const first = await withAdvertiser();
+    await first.manager.setModelPathWhitelistFromIdentity({ "model-b": unpinned });
+    // Same adapter state, fresh event store: the signed local document is the
+    // only copy of the opt-out.
+    const restarted = await open({ identityPubkey, identitySigner: signer(identity), driver: first.driver });
+    const effective = await restarted.manager.fetchModelPathWhitelist(true);
+    expect(effective["model-b"]).toBeUndefined();
+    expect(restarted.manager.getModelPathPolicySource("model-b")).toBe("unpinned");
+  });
+
+  it("clears the local document when the last entry is removed", async () => {
+    const { manager } = await withAdvertiser();
+    await manager.setModelPathWhitelistFromIdentity({ "model-b": unpinned });
+    tick();
+    const effective = await manager.setModelPathWhitelistFromIdentity(
+      {},
+      { merge: true, remove: ["model-b"] },
+    );
+    expect(manager.getLocalModelPathDocument()).toEqual({});
+    expect(manager.getModelPathPolicySource("model-b")).toBe("nostr");
+    expect(modelPathPolicyFor("model-b", effective)?.routes[0]?.url).toBe("https://external-b.example/v1");
+  });
+});

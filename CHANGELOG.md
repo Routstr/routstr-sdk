@@ -13,6 +13,12 @@
 - A local kind-38427 whitelist overrides the advertiser per model, including
   aliases, rather than replacing the entire advertised whitelist. Clearing
   the local policy restores the advertiser's policy, or leaves no whitelist.
+- A local entry may be `{"unpinned": true}` to turn the advertiser's curation
+  off for one model and route it on price order instead. Omitting a model keeps
+  the advertiser's policy, so the opt-out needs its own spelling.
+- `setModelPathWhitelistFromIdentity` accepts `{ merge, remove }`, so editing
+  one model cannot drop another model's policy or opt-out, and
+  `getModelPathPolicySource` reports which tier supplied a model.
 - Both bundled discovery adapters persist the two signed documents separately
   so the same policy and its source survive an offline restart.
 - A local policy edit with a timestamp that cannot supersede the existing local

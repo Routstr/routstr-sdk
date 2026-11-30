@@ -191,6 +191,10 @@ is a complete replacement, for example:
 {"version":1,"models":{"canonical-model-id":{"routes":[{"url":"https://upstream.example/v1"}],"nodes":["https://node.example"]}}}
 ```
 
+An entry may also be `{"unpinned": true}`: that model gets no whitelist entry at
+all and routes on the ordinary price ranking, as if it were never curated. It
+matters in the local tier, where omitting a model means "the advertiser decides".
+
 This is a **routing preference, not an egress control**: when no listed node or route
 is usable, the request degrades to the ordinary price ranking and the node picks its own
 upstream. The policy shapes which routes the SDK prefers; it does not fence traffic.
@@ -262,9 +266,12 @@ version of them — see the note below.
 
 - **Local wins per model.** Your whitelist overrides the advertiser only for
   models it names (including mappings/aliases of those models). The other models
-  continue to use the advertiser's whitelist. Each tier tracks its own latest
-  signed document. `setModelPathWhitelistFromIdentity({})` clears the local
-  document and falls back to the advertiser, or to no whitelist if none exists.
+  continue to use the advertiser's whitelist. An entry of `{"unpinned": true}`
+  turns the advertiser's curation off for that model instead, routing it on
+  plain price order; omitting the model cannot express that, because omission
+  means "the advertiser decides". Each tier tracks its own latest signed
+  document. `setModelPathWhitelistFromIdentity({})` clears the local document
+  and falls back to the advertiser, or to no whitelist if none exists.
   Both bundled adapters retain both signed documents across restarts. Custom
   adapters can opt in with `getModelPathWhitelistEvents` and
   `setModelPathWhitelistEvents`.
@@ -276,9 +283,15 @@ version of them — see the note below.
 
 ```ts
 await manager.setModelPathWhitelistFromIdentity({ /* models */ }); // local only
-await manager.publishModelPathWhitelist();                         // separate, explicit
-manager.getLocalModelPathWhitelist();  // only your tier
+await manager.setModelPathWhitelistFromIdentity(
+  { "model-a": { routes: [/* ... */] }, "model-b": { unpinned: true } },
+  { merge: true, remove: ["model-c"] },  // edit one model, keep the rest
+);
+await manager.publishModelPathWhitelist(); // separate, explicit
+manager.getLocalModelPathDocument();   // your tier, including opt-outs
+manager.getLocalModelPathWhitelist();  // your tier's policies only
 manager.getModelPathWhitelist();       // effective merged view
+manager.getModelPathPolicySource(id);  // "local" | "unpinned" | "nostr" | "none"
 ```
 
 `setModelPathWhitelistFromIdentity` signs with `identitySigner`, validates the
