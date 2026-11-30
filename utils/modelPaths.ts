@@ -465,8 +465,12 @@ export function deepSeekModelPathHeaders(
 const MODEL_PATHS_TTL_MS = 10 * 60 * 1000;
 const modelPathsCache = new Map<string, { paths: NodeModelPaths; at: number }>();
 
+// A clear invalidates writes from pending lookups, not their original callers.
+let modelPathsGeneration = 0;
+
 /** Drop cached /v1/models/paths payloads (tests, manual refresh). */
 export function clearModelPathsCache(): void {
+  modelPathsGeneration++;
   modelPathsCache.clear();
   modelPathsForModelCache.clear();
   modelPathsForModelFailures.clear();
@@ -484,9 +488,12 @@ export async function getNodeModelPaths(
   if (cached && Date.now() - cached.at < MODEL_PATHS_TTL_MS) {
     return cached.paths;
   }
+  const generation = modelPathsGeneration;
   const fetched = await fetchModelPaths(baseUrl);
   if (fetched) {
-    modelPathsCache.set(baseUrl, { paths: fetched, at: Date.now() });
+    if (generation === modelPathsGeneration) {
+      modelPathsCache.set(baseUrl, { paths: fetched, at: Date.now() });
+    }
     return fetched;
   }
   return cached?.paths ?? null;
@@ -710,8 +717,10 @@ export function getNodeModelPathsForModel(
   const startFetch = (): Promise<NodeModelPaths | null> => {
     const existing = modelPathsForModelInFlight.get(key);
     if (existing) return existing;
+    const generation = modelPathsGeneration;
     const promise = fetchModelPathsForSpellings(baseUrl, spellings)
       .then((paths) => {
+        if (generation !== modelPathsGeneration) return paths;
         if (paths) {
           modelPathsForModelCache.set(key, { paths, at: Date.now() });
           modelPathsForModelFailures.delete(key);
@@ -730,7 +739,7 @@ export function getNodeModelPathsForModel(
       })
       .catch(() => null)
       .finally(() => {
-        modelPathsForModelInFlight.delete(key);
+        if (generation === modelPathsGeneration) modelPathsForModelInFlight.delete(key);
       });
     modelPathsForModelInFlight.set(key, promise);
     return promise;
@@ -750,7 +759,7 @@ export function getNodeModelPathsForModel(
     return Promise.resolve(cached.paths);
   }
   if (inBackoff) return Promise.resolve(null);
-  return startFetch().then((paths) => paths ?? cached?.paths ?? null);
+  return startFetch();
 }
 
 

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Clearing the model-path cache now prevents older pending requests from
+  repopulating it. Failed per-model lookups no longer return routes that
+  reached the one-hour stale limit.
+
 ### Node-only Enclava provider attestation
 
 - `NodeRoutstrClient` gates pinned origins for inference and wallet info,
