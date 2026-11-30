@@ -3,6 +3,13 @@
  * These types are shared across wallet and client modules
  */
 
+/** SHA-256 digests from the SDK's appraisal of the TLS connection that served a reply. */
+export interface AttestationMetadata {
+  readonly bundle_sha256: string;
+  readonly policy_sha256: string;
+  readonly channel_spki_sha256: string;
+}
+
 export interface SdkLogger {
   log(...args: unknown[]): void;
   warn(...args: unknown[]): void;

@@ -1,7 +1,7 @@
 import type { StorageAdapter } from "../../wallet/interfaces";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { RoutstrClient } from "../../client/RoutstrClient";
-import { BalanceManager } from "../../wallet/BalanceManager";
+import { BalanceManager, ProviderTopUpUnresolvedError } from "../../wallet/BalanceManager";
 import { CashuSpender } from "../../wallet/CashuSpender";
 import {
   CashuRedemptionError,
@@ -534,7 +534,7 @@ describe("BalanceManager standalone refund recovery", () => {
 });
 
 describe("BalanceManager structured top-up recovery", () => {
-  it("returns the parsed error and actual recovery result", async () => {
+  it("retains the parsed error when failed recovery makes the top-up terminal", async () => {
     const manager = new BalanceManager(wallet(), storage(), discovery());
     vi.spyOn(manager, "createProviderToken").mockResolvedValue({
       success: true,
@@ -560,18 +560,13 @@ describe("BalanceManager structured top-up recovery", () => {
     });
     vi.spyOn(manager as any, "_recoverFailedTopUp").mockResolvedValue(false);
 
-    const result = await manager.topUp({
-      mintUrl: MINT_URL,
-      baseUrl: BASE_URL,
-      amount: 100,
-      token: "api-key",
+    const result = manager.topUp({
+      mintUrl: MINT_URL, baseUrl: BASE_URL, amount: 100, token: "api-key",
     });
-
-    expect(result.recoveredToken).toBe(false);
-    expect(result.parsedError).toMatchObject({
-      type: CoreErrorType.TOKEN_CONSUMED,
-      code: CoreErrorCode.CASHU_TOKEN_CONSUMED,
-    });
+    await expect(result).rejects.toBeInstanceOf(ProviderTopUpUnresolvedError);
+    await expect(result).rejects.toMatchObject({ parsedError: {
+      type: CoreErrorType.TOKEN_CONSUMED, code: CoreErrorCode.CASHU_TOKEN_CONSUMED,
+    } });
   });
 });
 
@@ -622,9 +617,10 @@ describe("unrecovered topup persistence", () => {
     const create = vi.spyOn(manager, "createProviderToken").mockResolvedValue({ success: true, token: "cashu_topup", selectedMintUrl: MINT_URL });
     const parsedError = { type: "mint_error", code: "cashu_foreign_mint_swap_failed", raw: false };
     vi.spyOn(manager as any, "_postTopUp").mockResolvedValue({ success: false, parsedError });
-    const result = await manager.topUp({ mintUrl: MINT_URL, baseUrl: BASE_URL, amount: 100, token: "api-key" });
+    const result = manager.topUp({ mintUrl: MINT_URL, baseUrl: BASE_URL, amount: 100, token: "api-key" });
+    await expect(result).rejects.toBeInstanceOf(ProviderTopUpUnresolvedError);
+    await expect(result).rejects.toMatchObject({ parsedError });
     expect(create).toHaveBeenCalledOnce();
-    expect(result).toMatchObject({ success: false, recoveredToken: false, parsedError });
     expect(tokens).toEqual(["cashu_topup"]);
     expect(cached).toEqual([]);
     await (manager as any)._recoverFailedTopUp("cashu_topup");

@@ -2,6 +2,10 @@ import { Transform } from "stream";
 import { StringDecoder } from "string_decoder";
 import { extractUsageFromSSEJson, type UsageTrackingData } from "./usage";
 
+/** Match the MIME essence; parameters, case and surrounding whitespace are immaterial. */
+export const isEventStreamContentType = (value: string | null): boolean =>
+  value?.split(";", 1)[0].trim().toLowerCase() === "text/event-stream";
+
 type TokenUsageEvent = {
   type?: string;
   usage?: Record<string, unknown>;
@@ -117,6 +121,8 @@ export async function inspectSSEWebStream(
   onUsage: (usage: UsageTrackingData) => void,
   onResponseId?: (responseId: string) => void,
   options?: {
+    /** Stop inspection when the caller cancels its branch of the stream. */
+    signal?: AbortSignal;
     /** Safe notification only; never exposes/stores the raw upstream error. */
     onErrorEnvelope?: () => void;
     /** Called with each raw chunk read from the tee'd inspection branch. */
@@ -127,6 +133,9 @@ export async function inspectSSEWebStream(
   capturedResponseId?: string;
 }> {
   const reader = stream.getReader();
+  const stop = () => { void reader.cancel(options?.signal?.reason).catch(() => {}); };
+  if (options?.signal?.aborted) stop();
+  else options?.signal?.addEventListener("abort", stop, { once: true });
   const decoder = new TextDecoder("utf-8");
   let buffer = "";
   let capturedUsage: UsageTrackingData | null = null;
@@ -219,6 +228,7 @@ export async function inspectSSEWebStream(
   } catch {
     // Swallow — inspection is best-effort. The client branch is independent.
   } finally {
+    options?.signal?.removeEventListener("abort", stop);
     try {
       reader.releaseLock();
     } catch {

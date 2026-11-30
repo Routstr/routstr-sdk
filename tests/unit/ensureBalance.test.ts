@@ -127,7 +127,7 @@ describe("automatic ensure-balance funding", () => {
     expect(ctx.sendToken.mock.calls.map(call => call[1])).toEqual([120]);
   });
 
-  it("isolates keys, providers and wallets while another key is settling", async () => {
+  it("waits for the same provider across keys without blocking independent providers and wallets", async () => {
     const ctx = await setup(), other = await setup();
     const manager = ctx.manager(), otherManager = other.manager();
     const entered = gate(), release = gate();
@@ -138,11 +138,12 @@ describe("automatic ensure-balance funding", () => {
     }).mockResolvedValue({ success: true });
     vi.spyOn(otherManager as any, "_postTopUp").mockResolvedValue({ success: true });
     const pending = manager.ensureBalance(ensure()); await entered.promise;
-    await Promise.all([manager.ensureBalance(ensure({ token: "other-key" })),
-      manager.ensureBalance(ensure({ baseUrl: "https://other.invalid/" })), otherManager.ensureBalance(ensure())]);
-    expect(ctx.sendToken).toHaveBeenCalledTimes(3);
+    const sameProvider = manager.ensureBalance(ensure({ token: "other-key" }));
+    await Promise.all([manager.ensureBalance(ensure({ baseUrl: "https://other.invalid/" })), otherManager.ensureBalance(ensure())]);
+    expect(ctx.sendToken).toHaveBeenCalledTimes(2);
     expect(other.sendToken).toHaveBeenCalledTimes(1);
-    release.release(); await pending;
+    release.release(); await Promise.all([pending, sameProvider]);
+    expect(ctx.sendToken).toHaveBeenCalledTimes(3);
   });
 
   it("keeps explicit manual deposits additive", async () => {

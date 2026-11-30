@@ -172,7 +172,7 @@ describe("402 topup sizing uses the node's available balance", () => {
     // 500 sat on the key, all of it held by in-flight requests.
     stubBalance(client, { amount: 0, reserved: 500_000 });
     const topUp = vi
-      .spyOn(client.getBalanceManager(), "topUp")
+      .spyOn(client.getBalanceManager() as any, "_topUpImpl")
       .mockResolvedValue({ success: true, toppedUpAmount: 140, message: "ok" });
     vi.spyOn(client as any, "_makeRequest").mockResolvedValue(
       new Response("ok", { status: 200 })
@@ -196,7 +196,7 @@ describe("402 topup sizing uses the node's available balance", () => {
     // Exact payload from core's test_balance_info_matches_chat_available_balance.
     stubBalance(client, { amount: -6_297, reserved: 4_410_636 });
     const topUp = vi
-      .spyOn(client.getBalanceManager(), "topUp")
+      .spyOn(client.getBalanceManager() as any, "_topUpImpl")
       .mockResolvedValue({ success: true, toppedUpAmount: 149, message: "ok" });
     vi.spyOn(client as any, "_makeRequest").mockResolvedValue(
       new Response("ok", { status: 200 })
@@ -217,7 +217,7 @@ describe("402 topup sizing uses the node's available balance", () => {
     // available = exactly the request price; the 40 sat hold is already
     // reflected in it. Subtracting it again would look 40 sat short.
     stubBalance(client, { amount: 100_000, reserved: 40_000 });
-    const topUp = vi.spyOn(client.getBalanceManager(), "topUp");
+    const topUp = vi.spyOn(client.getBalanceManager() as any, "_topUpImpl");
     const retry = vi
       .spyOn(client as any, "_makeRequest")
       .mockResolvedValue(new Response("ok", { status: 200 }));

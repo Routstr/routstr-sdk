@@ -1,3 +1,5 @@
+import { ProviderDeadlineError } from "./ProviderFetch";
+
 /**
  * Client-side deadlines for inference requests.
  *
@@ -73,7 +75,7 @@ export type DeadlinePhase = "ttfb" | "idle" | "body";
  * `name` is `TimeoutError` so it classifies like a runtime timeout rather than
  * inventing a new error class for callers that switch on `error.name`.
  */
-export class InferenceTimeoutError extends Error {
+export class InferenceTimeoutError extends ProviderDeadlineError {
   readonly phase: DeadlinePhase;
   readonly timeoutMs: number;
 

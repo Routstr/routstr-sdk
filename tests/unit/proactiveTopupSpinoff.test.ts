@@ -157,7 +157,7 @@ describe("RoutstrClient proactive (pre-request) topup", () => {
       apiKey: API_KEY,
     });
     const topUp = vi
-      .spyOn(balanceManager, "topUp")
+      .spyOn(balanceManager as any, "_topUpImpl")
       .mockResolvedValue({ success: true, toppedUpAmount: 120, message: "ok" });
 
     topUpIfNeeded(client);
@@ -185,7 +185,7 @@ describe("RoutstrClient proactive (pre-request) topup", () => {
       apiKey: API_KEY,
     });
     const topUp = vi
-      .spyOn(balanceManager, "topUp")
+      .spyOn(balanceManager as any, "_topUpImpl")
       .mockResolvedValue({ success: true, message: "ok" });
 
     // target = 140. The gap is 140 - 120 = 20, floored to 21. Subtracting
@@ -214,7 +214,7 @@ describe("RoutstrClient proactive (pre-request) topup", () => {
       apiKey: API_KEY,
     });
     const topUp = vi
-      .spyOn(balanceManager, "topUp")
+      .spyOn(balanceManager as any, "_topUpImpl")
       .mockResolvedValue({ success: true, message: "ok" });
 
     topUpIfNeeded(client, { tokenBalance: 125 });
@@ -233,7 +233,7 @@ describe("RoutstrClient proactive (pre-request) topup", () => {
   it("never tops up less than the minimum deposit", async () => {
     const { client } = createClient();
     const topUp = vi
-      .spyOn(client.getBalanceManager(), "topUp")
+      .spyOn(client.getBalanceManager() as any, "_topUpImpl")
       .mockResolvedValue({ success: true, message: "ok" });
 
     vi.spyOn(client.getBalanceManager(), "getTokenBalance").mockResolvedValue({
@@ -259,7 +259,7 @@ describe("RoutstrClient proactive (pre-request) topup", () => {
     const read = vi.spyOn(manager, "getTokenBalance").mockResolvedValue({
       amount: 150_000, reserved: 10_000, unit: "msat", apiKey: API_KEY,
     });
-    const deposit = vi.spyOn(manager, "topUp");
+    const deposit = vi.spyOn(manager as any, "_topUpImpl");
     await topUpIfNeeded(client);
     expect(read).toHaveBeenCalledOnce();
     expect(deposit).not.toHaveBeenCalled();
@@ -267,7 +267,7 @@ describe("RoutstrClient proactive (pre-request) topup", () => {
 
   it("does not spin off when the snapshot balance is already sufficient", async () => {
     const { client } = createClient();
-    const topUp = vi.spyOn(client.getBalanceManager(), "topUp");
+    const topUp = vi.spyOn(client.getBalanceManager() as any, "_topUpImpl");
 
     topUpIfNeeded(client, { tokenBalance: 200 }); // ≥ required * 1.4 (margin)
     await new Promise((r) => setTimeout(r, 10));
@@ -277,7 +277,7 @@ describe("RoutstrClient proactive (pre-request) topup", () => {
 
   it("does not spin off when the balance snapshot is unknown", async () => {
     const { client } = createClient();
-    const topUp = vi.spyOn(client.getBalanceManager(), "topUp");
+    const topUp = vi.spyOn(client.getBalanceManager() as any, "_topUpImpl");
 
     topUpIfNeeded(client, { tokenBalanceUnknown: true, tokenBalance: 0 });
     await new Promise((r) => setTimeout(r, 10));
@@ -295,7 +295,7 @@ describe("RoutstrClient proactive (pre-request) topup", () => {
       apiKey: API_KEY,
     });
     const topUp = vi
-      .spyOn(balanceManager, "topUp")
+      .spyOn(balanceManager as any, "_topUpImpl")
       .mockResolvedValue({
         success: false,
         message: "Insufficient balance: need 500 have 96",
@@ -315,7 +315,7 @@ describe("RoutstrClient proactive (pre-request) topup", () => {
       apiKey: API_KEY,
     });
     const topUp = vi
-      .spyOn(balanceManager, "topUp")
+      .spyOn(balanceManager as any, "_topUpImpl")
       .mockResolvedValue({ success: true, message: "ok" });
 
     await topUpIfNeeded(client);
@@ -339,7 +339,7 @@ describe("RoutstrClient proactive (pre-request) topup", () => {
       apiKey: API_KEY,
     });
     const topUp = vi
-      .spyOn(balanceManager, "topUp")
+      .spyOn(balanceManager as any, "_topUpImpl")
       .mockImplementation(
         () => new Promise<TopUpResult>((r) => setTimeout(() =>
           r({ success: true, message: "ok" }), 5))
@@ -361,7 +361,7 @@ describe("RoutstrClient proactive (pre-request) topup", () => {
     });
     let resolveTopUp!: (r: TopUpResult) => void;
     const topUp = vi
-      .spyOn(balanceManager, "topUp")
+      .spyOn(balanceManager as any, "_topUpImpl")
       .mockImplementation(
         () =>
           new Promise<TopUpResult>((res) => {
@@ -387,7 +387,7 @@ describe("RoutstrClient proactive (pre-request) topup", () => {
       apiKey: API_KEY,
     });
     let resolveTopUp!: (r: TopUpResult) => void;
-    const topUp = vi.spyOn(balanceManager, "topUp").mockImplementation(
+    const topUp = vi.spyOn(balanceManager as any, "_topUpImpl").mockImplementation(
       () =>
         new Promise<TopUpResult>((res) => {
           resolveTopUp = res;
@@ -450,7 +450,7 @@ describe("RoutstrClient proactive (pre-request) topup", () => {
       apiKey: API_KEY,
     });
     let resolveTopUp!: (r: TopUpResult) => void;
-    const topUp = vi.spyOn(balanceManager, "topUp").mockImplementation(
+    const topUp = vi.spyOn(balanceManager as any, "_topUpImpl").mockImplementation(
       () =>
         new Promise<TopUpResult>((resolve) => {
           resolveTopUp = resolve;

@@ -1,0 +1,199 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { EventStore } from "applesauce-core";
+import { finalizeEvent, getPublicKey, type Filter, type NostrEvent } from "applesauce-core/helpers";
+import { of } from "rxjs";
+import { RoutstrClient } from "../../client/RoutstrClient";
+import { noopLogger } from "../../core/types";
+import { NodeRoutstrClient, ModelManager, type EnclavaProviderPin } from "../../node";
+import { createDiscoveryAdapterFromStore, createMemoryDriver, createSdkStore, createStorageAdapterFromStore } from "../../storage";
+import type { WalletAdapter } from "../../wallet/interfaces";
+
+const relay = vi.hoisted(() => ({ queries: [] as Filter[], events: [] as NostrEvent[] }));
+vi.mock("applesauce-relay", () => ({
+  RelayPool: class {
+    request(_urls: string[], filter: Filter) {
+      relay.queries.push(filter);
+      return of(...relay.events.filter(event =>
+        filter.kinds?.includes(event.kind) && (!filter.authors || filter.authors.includes(event.pubkey)) &&
+        (!filter.ids || filter.ids.includes(event.id))
+      ));
+    }
+  },
+}));
+
+const key = (n: number) => Uint8Array.from({ length: 32 }, (_, i) => i === 31 ? n : 0);
+const author = key(1), reviewer = key(2), releaseSigner = key(3), other = key(4);
+const now = Math.floor(Date.now() / 1000);
+const coordinate = `38421:${getPublicKey(author)}:test-node`;
+const origin = "https://enclave.invalid";
+const imageRepository = "ghcr.io/routstr/core";
+const digest = `sha256:${"e".repeat(64)}`;
+const release = (imageDigest = digest, signer = releaseSigner, created_at = now) => finalizeEvent({
+  kind: 8428, created_at, tags: [], content: JSON.stringify({
+    schema: "routstr.enclava-image-release.v1", scheme: "enclava-tee", image_digest: imageDigest,
+    image: `${imageRepository}@${imageDigest}`,
+  }),
+}, signer);
+const announce = (reference: NostrEvent, created_at = now) => finalizeEvent({
+  kind: 38421, created_at, tags: [["d", "test-node"], ["u", origin], ["attestation", "enclava-tee", origin, reference.id]],
+  content: "",
+}, author);
+const review = (node: Uint8Array, label = "lgtm", created_at = now) => finalizeEvent({
+  kind: 38425, created_at, tags: [["d", getPublicKey(node)], ["node", getPublicKey(node)], ["t", label]], content: "",
+}, reviewer);
+const pin: EnclavaProviderPin = {
+  origin, coordinate, releasePubkey: getPublicKey(releaseSigner), imageRepository,
+  policy: JSON.stringify({
+    schema_version: "enclava-trust-policy-v1",
+    target: { image_digests: [digest] },
+    transport: { require_tls_channel_spki: true },
+    required_checks: [
+      "binding.challenge_nonce", "binding.target_origin", "binding.tls_leaf_certificate", "binding.report_data",
+      "amd.certificate_chain", "amd.report_signature", "amd.vcek_binding", "amd.revocation.freshness",
+      "amd.measurement", "amd.tcb", "amd.guest_policy", "artifacts.signatures", "artifacts.relationships",
+      "artifacts.descriptor_measurement", "supply_chain.image_policy", "supply_chain.portable_integrity",
+      "supply_chain.signatures", "platform.runtime_class", "platform.sidecars", "platform.release", "deployment.identity",
+    ],
+  }),
+  appraiser: async () => { throw new Error("Tests must not connect to the provider"); },
+};
+
+class TestClient extends NodeRoutstrClient {
+  fetchFor(baseUrl: string) { return this.providerFetch(baseUrl); }
+  ready(baseUrl: string) { return this.assertEnclavaReady(baseUrl); }
+}
+
+async function setup(inStore: NostrEvent[] = [], register = true) {
+  const { store, hydrate } = createSdkStore({ driver: createMemoryDriver() });
+  await hydrate;
+  const discovery = createDiscoveryAdapterFromStore(store);
+  if (register) discovery.setBaseUrlsList([`${origin}/`]);
+  const storage = createStorageAdapterFromStore(store);
+  const eventStore = new EventStore();
+  for (const event of inStore) eventStore.add(event);
+  const config = { eventStore, routstrPubkey: getPublicKey(reviewer), logger: noopLogger };
+  const manager = new ModelManager(discovery, config);
+  const sendToken = vi.fn(async () => { throw new Error("No wallet send expected"); });
+  const wallet: WalletAdapter = {
+    getBalances: async () => ({ "https://mint.invalid": 100 }),
+    getMintUnits: () => ({ "https://mint.invalid": "sat" }), getActiveMintUrl: () => "https://mint.invalid",
+    sendToken, receiveToken: async () => ({ success: false, amount: 0, unit: "sat" }),
+  };
+  const options = { enclava: [pin], modelManager: manager, logger: noopLogger };
+  const client = new TestClient(wallet, storage, discovery, "min", "apikeys", options);
+  return { discovery, eventStore, manager, client, wallet, storage, options, config, sendToken };
+}
+
+afterEach(() => { relay.queries.length = 0; relay.events.length = 0; });
+
+describe("Enclava discovery/client identity", () => {
+  it("fails closed before funding when cold, then permits a warm identity without relays", async () => {
+    const { client, manager, sendToken } = await setup();
+    await expect(client.routeRequest({ baseUrl: origin, path: "/v1/chat/completions", method: "POST",
+      mintUrl: "https://mint.invalid", body: {}, teeRequired: true, pinnedProvider: true,
+    })).rejects.toThrow(/identity is not ready/i);
+    expect(sendToken).not.toHaveBeenCalled();
+    expect(relay.queries).toEqual([]);
+    const signedRelease = release();
+    relay.events.push(announce(signedRelease), review(author), signedRelease);
+    expect((await client.primeEnclavaProviders()).get(origin)).toEqual({ status: "fulfilled", value: undefined });
+    expect(relay.queries.map(q => q.kinds?.[0])).toEqual([38421, 38425, 8428]);
+    expect(relay.queries.at(-1)?.ids).toEqual([signedRelease.id]);
+    relay.queries.length = 0;
+    relay.events.length = 0;
+    expect(manager.readEnclavaIdentity(coordinate, origin).release.id).toBe(signedRelease.id);
+    await client.ready(`${origin}/some-prefix/`);
+    expect(client.supportsEnclavaProvider(`${origin}/some-prefix/`)).toBe(true);
+    expect(client.fetchFor(origin)).toBe(client.fetchFor(`${origin}/some-prefix/`));
+    expect(relay.queries).toEqual([]);
+  });
+
+  it("uses preloaded shared state and rejects a newly referenced release until it is loaded", async () => {
+    const initial = release();
+    const next = release(`sha256:${"a".repeat(64)}`);
+    const { client, eventStore } = await setup([initial, announce(initial), review(author)]);
+    await expect(client.ready(origin)).resolves.toBeUndefined();
+    eventStore.add(announce(next, now + 1));
+    await expect(client.ready(origin)).rejects.toMatchObject({ code: "ENCLAVA_IDENTITY_UNAVAILABLE" });
+    expect(relay.queries).toEqual([]);
+    relay.events.push(announce(next, now + 1), next, review(author));
+    expect((await client.primeEnclavaProviders()).get(origin)).toMatchObject({
+      status: "rejected", reason: { code: "ENCLAVA_POLICY_MISMATCH" },
+    });
+    await expect(client.ready(origin)).rejects.toMatchObject({ code: "ENCLAVA_POLICY_MISMATCH" });
+  });
+
+  it("lets an explicit manual enable stand in for a missing review, but not a negative one", async () => {
+    const signedRelease = release();
+    const { manager, client, eventStore, discovery } = await setup([signedRelease, announce(signedRelease), review(other)]);
+    expect(() => manager.readEnclavaIdentity(coordinate, origin)).toThrow(/missing an enabled review/);
+    discovery.setManuallyEnabledProviders?.([`${origin}/`]);
+    await expect(client.ready(origin)).resolves.toBeUndefined();
+    eventStore.add(review(author, "avoid", now + 1));
+    expect(() => manager.readEnclavaIdentity(coordinate, origin)).toThrow(/negative review/);
+    expect(relay.queries).toEqual([]);
+  });
+
+  it("does not substitute a stale valid tuple for a newer signed withdrawal", async () => {
+    const signedRelease = release();
+    const { client, eventStore, manager } = await setup([signedRelease, announce(signedRelease), review(author)]);
+    const withdrawn = finalizeEvent({ kind: 38421, created_at: now + 1, tags: [["d", "test-node"]], content: "" }, author);
+    eventStore.add(withdrawn);
+    await manager.pruneSupersededDiscoveryEvents();
+    expect(eventStore.getTimeline({ ids: [withdrawn.id] })).toHaveLength(1);
+    await expect(client.ready(origin)).rejects.toMatchObject({ code: "ENCLAVA_IDENTITY_UNAVAILABLE" });
+    expect(relay.queries).toEqual([]);
+  });
+
+  it.each(["listing first", "withdrawal first"])("honors a winning same-second withdrawal (%s)", async order => {
+    // Fixed timestamps produce stable event IDs; this withdrawal is the NIP-01 tie winner.
+    const timestamp = 1_700_000_000;
+    const signedRelease = release(digest, releaseSigner, timestamp);
+    const listed = announce(signedRelease, timestamp);
+    const withdrawn = finalizeEvent({ kind: 38421, created_at: timestamp, tags: [["d", "test-node"]], content: "" }, author);
+    expect(withdrawn.id < listed.id).toBe(true);
+    const { manager, eventStore, client } = await setup([signedRelease, review(author)]);
+    relay.events.push(...(order === "listing first" ? [listed, withdrawn] : [withdrawn, listed]));
+
+    await expect(manager.primeEnclavaIdentity(coordinate, origin, true)).rejects.toThrow(/announcement does not match/i);
+    await manager.pruneSupersededDiscoveryEvents();
+    expect(eventStore.getTimeline({ kinds: [38421] }).map(event => event.id)).toEqual([withdrawn.id]);
+    await expect(client.ready(origin)).rejects.toMatchObject({ code: "ENCLAVA_IDENTITY_UNAVAILABLE" });
+  });
+
+  it("rejects an exact-ID release from an unpinned signer even when it advertises the pinned digest", async () => {
+    const untrusted = release(digest, other);
+    const { client } = await setup([untrusted, announce(untrusted), review(author)]);
+    await expect(client.ready(origin)).rejects.toMatchObject({ code: "ENCLAVA_IDENTITY_MISMATCH" });
+    expect(relay.queries).toEqual([]);
+  });
+
+  it("primes independently per origin and does not register configured pins as discovered providers", async () => {
+    const signedRelease = release();
+    const { options, wallet, storage, discovery } = await setup([signedRelease, announce(signedRelease), review(author)]);
+    const second = { ...pin, origin: "https://second.invalid", coordinate: `38421:${getPublicKey(other)}:other-node` };
+    const client = new TestClient(wallet, storage, discovery, "min", "apikeys", { ...options, enclava: [pin, second] });
+    const primed = await client.primeEnclavaProviders();
+    expect(primed.get(origin)?.status).toBe("fulfilled");
+    expect(primed.get(second.origin)?.status).toBe("rejected");
+    expect(client.fetchFor(origin)).not.toBe(client.fetchFor(second.origin));
+    expect(discovery.getBaseUrlsList()).toEqual([`${origin}/`]);
+  });
+
+  it("requires normal provider registration for routing and rejects duplicate or browser pins", async () => {
+    const signedRelease = release();
+    const { client, discovery, options, wallet, storage } = await setup([signedRelease, announce(signedRelease), review(author)], false);
+    await expect(client.ready(origin)).rejects.toThrow(/No TEE provider discovered/);
+    expect(client.supportsEnclavaProvider(origin)).toBe(true); // config never downgrades to ambient
+    discovery.setBaseUrlsList([origin]);
+    await expect(client.ready(`${origin}/some-prefix/`)).resolves.toBeUndefined();
+    discovery.setBaseUrlsList([`${origin}/some-prefix/`]);
+    await expect(client.ready(origin)).resolves.toBeUndefined();
+    expect(() => new NodeRoutstrClient(wallet, storage, discovery, "min", "apikeys", { ...options, enclava: [pin, pin] }))
+      .toThrow(/Duplicate Enclava/);
+    const otherClient = await setup();
+    expect(() => new NodeRoutstrClient(wallet, storage, discovery, "min", "apikeys", { ...options, modelManager: otherClient.manager }))
+      .toThrow(/requires the shared ModelManager/);
+    expect(() => new RoutstrClient(wallet, storage, discovery, "min", "apikeys", options)).toThrow(/requires NodeRoutstrClient/);
+  });
+});

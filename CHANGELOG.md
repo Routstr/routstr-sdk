@@ -30,6 +30,26 @@
   never leaves the accepted future-dated window: at that edge the call fails
   before signing, with the second to retry at.
 
+### Node-only Enclava provider attestation
+
+- `NodeRoutstrClient` gates pinned origins for inference and wallet info,
+  top-up, and refund. `teeRequired: true` restricts routing and failover to
+  pinned origins. Each sensitive request is bound to the TLS connection used
+  to send it; redirects are not followed.
+- Share a `ModelManager` with normal discovery and prime the signed provider
+  identity before routing. A `PASS` is reused briefly (default 30 s) only when
+  the same verifier also passes at the end of the window; concurrent same-peer
+  work is shared. Proof-endpoint 429s get bounded retry/backoff and are never
+  negatively cached. Responses and usage rows can carry
+  locally recorded appraisal hashes.
+- A manual provider enable is an explicit operator override: it can stand in
+  for a missing review label on a pinned origin, but a negative review still
+  blocks admission.
+- Public catalog and mint-discovery reads remain unattested. The client caps
+  individual automatic deposits to pinned origins (default: no new deposits),
+  not cumulative spending. API-key bootstrap and recovery remain after the
+  removal of per-request X-Cashu.
+
 ### Unresolved refunds quarantine their API key
 
 - A refund that fails without a definitive answer (the 30 s timeout, a lost
@@ -42,7 +62,7 @@
   (`TopUpResult.refundPending`), a dead bootstrap key is not replaced with a
   fresh deposit, and the key is not removed. Unpinned requests skip a provider
   whose bootstrap key is both invalid and refund-pending. To retry the refund, call
-  `CashuSpender.refundProviders(mintUrl)` or run `scripts/refund-all.ts`; the SDK does
+  `CashuSpender.refundProviders(mintUrl)` on the configured client; the SDK does
   not schedule API-key sweeps. The quarantine lifts when the payout token is
   durably ours, the node confirms a paid Lightning refund, or it reports no
   recoverable payout (no balance, balance too small, in-flight requests, or a

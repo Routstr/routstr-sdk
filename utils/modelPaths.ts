@@ -117,7 +117,7 @@ export async function fetchModelPaths(
   try {
     payload = await withProviderDeadline(async (signal) => {
       const response = await fetchImpl(url.toString(), {
-        headers: { accept: "application/json" }, signal,
+        headers: { accept: "application/json" }, credentials: "omit", signal,
       });
       if (!response.ok) return null;
       return await response.json();
@@ -629,7 +629,7 @@ export async function fetchModelPathsForModel(
   try {
     return await withProviderDeadline(async (signal) => {
       const response = await fetchImpl(url.toString(), {
-        headers: { accept: "application/json" }, signal,
+        headers: { accept: "application/json" }, credentials: "omit", signal,
       });
       if (response.status === 404) return { data: [], updatedAt: null };
       if (!response.ok) return null;

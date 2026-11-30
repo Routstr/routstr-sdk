@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { BalanceManager } from "../../wallet/BalanceManager";
+import { BalanceManager, ProviderTopUpUnresolvedError } from "../../wallet/BalanceManager";
 import type { DiscoveryAdapter } from "../../discovery/interfaces";
 import type { StorageAdapter, WalletAdapter } from "../../wallet/interfaces";
 
@@ -155,14 +155,14 @@ describe("BalanceManager request-scoped mint selection", () => {
       baseUrl: PROVIDER,
       amount: 10,
       excludeMints: [],
-    });
+    }, true);
     expect(createTokenSpy).toHaveBeenNthCalledWith(2, {
       signal: expect.any(AbortSignal),
       mintUrl: MINT_A,
       baseUrl: PROVIDER,
       amount: 10,
       excludeMints: [MINT_A],
-    });
+    }, true);
   });
 
   it("retries a topup rejected as untrusted_mint with that mint excluded", async () => {
@@ -208,7 +208,7 @@ describe("BalanceManager request-scoped mint selection", () => {
       baseUrl: PROVIDER,
       amount: 10,
       excludeMints: [MINT_A],
-    });
+    }, true);
   });
 
   it("retries a rate-limited topup with the throttled mint excluded", async () => {
@@ -256,7 +256,7 @@ describe("BalanceManager request-scoped mint selection", () => {
       baseUrl: PROVIDER,
       amount: 10,
       excludeMints: [MINT_A],
-    });
+    }, true);
 
     createTokenSpy.mockResolvedValueOnce({ success: true, token: "token-b2", selectedMintUrl: MINT_B });
     postSpy.mockResolvedValueOnce({ success: true });
@@ -267,7 +267,7 @@ describe("BalanceManager request-scoped mint selection", () => {
       baseUrl: PROVIDER,
       amount: 10,
       excludeMints: [MINT_A],
-    });
+    }, true);
   });
 });
 
@@ -292,10 +292,10 @@ describe("topup recovery spending invariant", () => {
       success: false,
       parsedError: { type: "mint_unreachable", code: "cashu_mint_unreachable", raw: false },
     });
-    const result = await manager.topUp({ mintUrl: MINT_A, baseUrl: PROVIDER, amount: 10, token: "api-key" });
+    await expect(manager.topUp({ mintUrl: MINT_A, baseUrl: PROVIDER, amount: 10, token: "api-key" }))
+      .rejects.toBeInstanceOf(ProviderTopUpUnresolvedError);
     expect(sendToken).toHaveBeenCalledOnce();
     expect(create).toHaveBeenCalledOnce();
-    expect(result).toMatchObject({ success: false, recoveredToken: false });
     expect(tokens).toEqual([`token:${MINT_A}`]);
     expect(cached).toEqual([]);
   });

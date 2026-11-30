@@ -1,7 +1,8 @@
 import { CREDENTIAL_KEYS, isCredentialStorageKey } from "./credentialKeys";
 import { createStore, type StoreApi } from "zustand/vanilla";
 import type { DiscoveryAdapter, ModelPathWhitelistEvents } from "../discovery/interfaces";
-import type { CachedReceiveTokenWrite, StorageAdapter } from "../wallet/interfaces";
+import type { CachedReceiveTokenWrite, StorageAdapter, XCashuTokenEntry } from "../wallet/interfaces";
+import { bindStorageIdentity } from "../wallet/storageIdentity";
 import type { ProviderInfo, Model } from "../core";
 import type { ModelIdMappings } from "../core/modelMappings";
 import type { ModelPathWhitelist } from "../core/modelPathWhitelist";
@@ -10,6 +11,9 @@ import type { StorageDriver, SdkStorageState } from "./types";
 
 const normalizeBaseUrl = (baseUrl: string): string =>
   baseUrl.endsWith("/") ? baseUrl : `${baseUrl}/`;
+
+type XCashuTokenWrite = Omit<XCashuTokenEntry, "createdAt" | "tryCount"> &
+  Partial<Pick<XCashuTokenEntry, "createdAt" | "tryCount">>;
 
 export interface SdkStoreOptions {
   driver: StorageDriver;
@@ -54,15 +58,7 @@ export interface SdkStorageStore extends SdkStorageState {
     }>
   ) => void;
   setXcashuTokens: (
-    value: Record<
-      string,
-      Array<{
-        baseUrl: string;
-        token: string;
-        createdAt?: number;
-        tryCount?: number;
-      }>
-    >
+    value: Record<string, XCashuTokenWrite[]>
   ) => void;
   updateXcashuTokenTryCount: (token: string, tryCount: number) => void;
   setModelIdMappingsEvent: (value: import("applesauce-core/helpers").NostrEvent) => void;
@@ -286,15 +282,7 @@ const createEmptyStore = (
       });
     },
     setXcashuTokens: (value) => {
-      const normalized: Record<
-        string,
-        Array<{
-          baseUrl: string;
-          token: string;
-          createdAt: number;
-          tryCount: number;
-        }>
-      > = {};
+      const normalized: SdkStorageState["xcashuTokens"] = {};
       for (const [baseUrl, tokens] of Object.entries(value)) {
         normalized[normalizeBaseUrl(baseUrl)] = tokens.map((entry) => ({
           ...entry,
@@ -559,17 +547,7 @@ const hydrateStoreFromDriver = async (
         createdAt?: number;
       }>
     >(SDK_STORAGE_KEYS.CHILD_KEYS, []),
-    driver.getItem<
-      Record<
-        string,
-        Array<{
-          baseUrl: string;
-          token: string;
-          createdAt?: number;
-          tryCount?: number;
-        }>
-      >
-    >(SDK_STORAGE_KEYS.XCASHU_TOKENS, {}),
+    driver.getItem<Record<string, XCashuTokenWrite[]>>(SDK_STORAGE_KEYS.XCASHU_TOKENS, {}),
     driver.getItem<import("applesauce-core/helpers").NostrEvent | null>(SDK_STORAGE_KEYS.MODEL_ID_MAPPINGS_EVENT, null),
     driver.getItem<import("applesauce-core/helpers").NostrEvent | null>(SDK_STORAGE_KEYS.MODEL_PATH_WHITELIST_EVENT, null),
     driver.getItem<ModelPathWhitelistEvents | null>(SDK_STORAGE_KEYS.MODEL_PATH_WHITELIST_EVENTS, null),
@@ -679,6 +657,10 @@ const hydrateStoreFromDriver = async (
         token: entry.token,
         createdAt: entry.createdAt ?? Date.now(),
         tryCount: entry.tryCount ?? 0,
+        ...(entry.topUpState === "unsent" || entry.topUpState === "pending" || entry.topUpState === "settled_cleanup_pending"
+          ? { topUpState: entry.topUpState }
+          : {}),
+        ...(entry.topUpPending === true ? { topUpPending: true as const } : {}),
       })),
     ])
   );
@@ -883,7 +865,7 @@ export const createDiscoveryAdapterFromStore = (
 
 export const createStorageAdapterFromStore = (
   store: SdkStore
-): StorageAdapter => ({
+): StorageAdapter => bindStorageIdentity({
   flush: () => store.getState().flush(),
   getApiKeyDistribution: () => {
     const apiKeys = store.getState().apiKeys;
@@ -1168,6 +1150,32 @@ export const createStorageAdapterFromStore = (
     store.getState().setXcashuTokens(next);
   },
 
+  setXcashuTopUpState: (baseUrl, token, state) => {
+    const normalized = normalizeBaseUrl(baseUrl);
+    const tokens = store.getState().xcashuTokens;
+    const existing = tokens[normalized];
+    if (!existing?.some(entry => entry.token === token)) return;
+    store.getState().setXcashuTokens({
+      ...tokens,
+      [normalized]: existing.map(entry => entry.token === token
+        ? { ...entry, topUpState: state, topUpPending: state === "pending" ? true : undefined }
+        : entry),
+    });
+  },
+
+  setXcashuTopUpPending: (baseUrl, token, pending) => {
+    const normalized = normalizeBaseUrl(baseUrl);
+    const tokens = store.getState().xcashuTokens;
+    const existing = tokens[normalized];
+    if (!existing?.some(entry => entry.token === token)) return;
+    store.getState().setXcashuTokens({
+      ...tokens,
+      [normalized]: existing.map(entry => entry.token === token
+        ? { ...entry, topUpState: undefined, topUpPending: pending ? true : undefined }
+        : entry),
+    });
+  },
+
   removeXcashuToken: (baseUrl, token) => {
     const normalized = normalizeBaseUrl(baseUrl);
     const tokens = store.getState().xcashuTokens;
@@ -1191,4 +1199,4 @@ export const createStorageAdapterFromStore = (
   updateXcashuTokenTryCount: (token, tryCount) => {
     store.getState().updateXcashuTokenTryCount(token, tryCount);
   },
-});
+}, store);

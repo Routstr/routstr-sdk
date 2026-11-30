@@ -3,6 +3,18 @@
 // browser-safe default and @routstr/sdk/browser entrypoints.
 
 export * from "./index";
+export { NodeRoutstrClient, type NodeRoutstrClientConfig, type EnclavaProviderPin } from "./client/NodeRoutstrClient";
+export {
+  createEnclavaProviderFetch,
+  createNodeEnclavaAppraiser,
+  EnclavaProviderPrewriteError,
+  type EnclavaProviderConfig,
+} from "./client/NodeEnclavaTransport";
+export {
+  type EnclavaAppraiser,
+  type EnclavaPolicy,
+  type EnclavaWasmVerifier,
+} from "./client/EnclavaAttest";
 export { createSqliteDriver, type SqliteDriverOptions } from "./storage/drivers/sqlite";
 export {
   createSqliteUsageTrackingDriver,

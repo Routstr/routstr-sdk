@@ -356,7 +356,15 @@ describe("paying with stored credentials", () => {
     expect(result.success).toBe(false);
     expect(network).not.toHaveBeenCalled();
     expect(c.wallet.receiveToken).toHaveBeenCalledWith(TOKEN);
+    // The wallet has its proofs back. Keep a cleanup record while storage is
+    // down, then only retry removing it; neither the provider nor mint is called.
+    expect(c.storage.getXcashuTokensForBaseUrl(PROVIDER)).toMatchObject([{ topUpState: "settled_cleanup_pending" }]);
+    control.broken = false;
+    control.release();
+    await expect(c.routstr.getCashuSpender().refundXcashuTokens(MINT)).resolves.toMatchObject([{ success: true }]);
     expect(c.storage.getXcashuTokensForBaseUrl(PROVIDER)).toEqual([]);
+    expect(c.wallet.receiveToken).toHaveBeenCalledOnce();
+    expect(network).not.toHaveBeenCalled();
   });
 });
 

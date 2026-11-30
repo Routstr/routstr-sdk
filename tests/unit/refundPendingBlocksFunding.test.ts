@@ -293,7 +293,7 @@ describe("the refund marker survives a restart", () => {
     expect(manager.isApiKeyRefundPending(PROVIDER, KEY)).toBe(succeeds || wasPending);
   });
 
-  it.each(["not sent", "in flight", "ambiguous"] as const)("a failed write does not undo another manager's claim: %s", async (otherState) => {
+  it.each(["not sent", "ambiguous"] as const)("a failed write does not undo another manager's claim: %s", async (otherState) => {
     const sdk = createSdkStore({ driver: createMemoryDriver() });
     await sdk.hydrate;
     const storage = createStorageAdapterFromStore(sdk.store);
@@ -303,6 +303,7 @@ describe("the refund marker survives a restart", () => {
     const second = new BalanceManager(wallet, storage);
     const opts = { mintUrl: MINT, baseUrl: PROVIDER, apiKey: KEY, forceRefund: true };
     let failFirst!: () => void;
+    const persistedFlush = storage.flush!.bind(storage);
     const flush = vi.spyOn(storage, "flush").mockImplementationOnce(() => new Promise<void>((_, reject) => {
       failFirst = () => reject(new Error("first write failed"));
     }));
@@ -312,6 +313,7 @@ describe("the refund marker survives a restart", () => {
     let finishSecond!: () => void;
     const wait = new Promise<void>(resolve => { finishSecond = resolve; });
     if (otherState === "not sent") {
+      flush.mockImplementationOnce(persistedFlush); // rollback for the first attempt
       flush.mockImplementationOnce(async () => { await wait; throw new Error("second write failed"); });
     }
     let dispatch!: () => void;
@@ -322,11 +324,11 @@ describe("the refund marker survives a restart", () => {
       return { success: false, error: "response lost" };
     });
     const b = second.refundApiKey(opts);
-    if (otherState !== "not sent") await dispatched;
-    if (otherState === "ambiguous") { finishSecond(); await b; }
+    expect(secondRequest).not.toHaveBeenCalled();
     failFirst();
     await a;
     expect(firstRequest).not.toHaveBeenCalled();
+    if (otherState !== "not sent") await dispatched;
     expect(second.isApiKeyRefundPending(PROVIDER, KEY)).toBe(true);
     finishSecond();
     await b;

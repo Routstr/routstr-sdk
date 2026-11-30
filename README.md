@@ -87,6 +87,133 @@ const client = new RoutstrClient(
 );
 ```
 
+## Require Enclava attestation (Node.js)
+
+Use `NodeRoutstrClient` from `@routstr/sdk/node` with independently selected
+trust pins and the **same** `ModelManager` and discovery adapter used for
+normal routing. The browser/base client cannot inspect a TLS peer key and
+cannot use these pins. The [typed Node example](examples/enclava-node.ts)
+shows how to verify local verifier artifacts and prepare the client. Importing
+the example does not contact a provider or spend funds.
+
+1. Pin the canonical HTTPS origin (no path or trailing slash), the full
+   `38421:<hex node pubkey>:<d>` coordinate, the kind `8428` release signer's
+   hex pubkey, the GHCR image repository, and a local policy with one expected
+   image digest and mandatory TLS channel binding. Configure the trusted review
+   signer on the shared manager if not using the default. An enabled review
+   must match the pinned node's pubkey; another node's review at that URL is
+   not enough. An explicit manual enable (`setManuallyEnabledProviders`) is the
+   operator's own trust decision and can stand in for a missing or disabled
+   review label; a later negative review still blocks.
+2. Bootstrap providers and fetch models normally. Trust pins are **not** a
+   provider registry. Call `await client.primeEnclavaProviders()` before
+   routing and inspect each entry of the returned map (per-origin fulfilled or
+   rejected results). As part of discovery refresh, prime again; pass `true`
+   to force a refresh. Request-time identity checks use loaded discovery state,
+   not relays. Priming signed listings and reviews is **not** TLS appraisal.
+3. Pass `teeRequired: true` and the prepared `client` when using the routing
+   helpers. Supply the same `modelManager` to avoid a second bootstrap.
+   `teeRequired: true` never selects or fails over to a non-pinned origin.
+   Without the flag, matching pinned origins are still gated, but ordinary
+   providers are eligible. An explicitly forced provider is not a failover
+   pool.
+
+Configured origins require a `PASS` bound to the TLS peer's SPKI before
+writing inference (including streaming) or `/v1/wallet/info`,
+`/v1/wallet/topup`, or `/v1/wallet/refund` requests. The sensitive request is
+sent on that same socket. Sensitive provider calls do not follow redirects,
+including when the initial provider is unpinned: a redirect must never
+forward the prompt or replay a payment outside the selected transport.
+Configure the final canonical endpoint rather than a redirecting alias. Concurrent requests
+with the same pins and peer key can share an in-flight appraisal, without
+one caller's cancellation aborting it for others. A `PASS` is reused for at
+most `ttlMs` (default 30 s, `0` disables, capped at 300 s), and only after the
+same local verifier also returns `PASS` at the end of that window and the new
+socket presents the same SPKI. Proof-endpoint 429s are retried with bounded
+backoff and are never negatively cached. The first request after a miss pays
+for the extra oracle appraisal; a synchronous WASM appraisal can block the
+Node event loop even when over budget.
+
+This protects the outbound request to the pinned deployment, not its upstream
+model vendor, traffic metadata (e.g. TLS SNI), or a malicious pinned image.
+Public reads (`/v1/info`, `/v1/models`, `/v1/models/paths`, and
+`/v1/models/paths/model?model_id=…`) omit credentials and are not attested.
+The per-model lookup exposes the model ID in the query. These responses can
+influence provider ranking, advertised model-path selectors, deposit sizing,
+or choice among funded mints; they can also prevent routing altogether. Mint
+I/O itself is outside the provider TLS gate. If catalog and mint integrity are
+required, do not treat these reads as trusted payment policy.
+
+`enclavaMaxDepositSats` is a client-wide maximum **per automatic bootstrap or
+top-up deposit** to a pinned origin, not a per-request, session, or wallet
+budget. The default `0` disables new automatic deposits, not charges against
+an existing provider balance. Use an isolated test wallet/balance when testing.
+Removing per-request X-Cashu did not remove the outgoing-token ledger or
+bootstrap/top-up recovery. Creating a local bootstrap token can precede the
+appraisal of its wallet connection. A typed pre-write failure means nothing
+sensitive was sent on **that request**; it does not undo earlier wallet calls.
+After a request is submitted, a timeout or lost response can be ambiguous:
+do not replay a chargeable action solely because no response was received,
+and retain unresolved refund/recovery state. A gated refund is not guaranteed
+recovery. An unrecovered, possibly submitted top-up raises
+`ProviderTopUpUnresolvedError` and blocks another automatic deposit to the
+same provider. The built-in store distinguishes unsent top-ups (recover
+from the mint without blocking new deposits), possibly submitted top-ups
+(recover from the mint while funding stays blocked), and settled top-ups
+whose ledger deletion needs to be retried (cleanup only, no new mint receive).
+Custom `StorageAdapter`s need `setXcashuTopUpState`, persisted
+`XCashuTokenEntry.topUpState`, and `flush()` for equivalent restart protection.
+Do not clear a pending marker merely because the client timed out. If the
+provider did credit a deposit but its reply was lost, the mint cannot return
+those spent proofs. The SDK cannot infer settlement of a specific deposit from
+an aggregate key balance. Once you have independently confirmed the exact
+deposit settled, use
+`await client.getBalanceManager().reconcileSettledTopUp(baseUrl, token)` to
+remove its record, flush storage, and release the funding block on that client.
+Until then the quarantine can persist indefinitely.
+
+On an SDK response, `response.attestation` optionally carries the locally
+recorded `bundle_sha256`, `policy_sha256`, and `channel_spki_sha256`. The SDK
+also records them on the usage row when usage is tracked. These are not
+provider-supplied headers; pin and retain independent appraisal evidence if
+needed for audits. Consume/forward the response body before awaiting the
+optional `response.finalize()` accounting hook.
+
+### Operate and re-pin
+
+- Obtain the Enclava web verifier loader and matching WASM binary from the
+  **same pinned** [`enclava-labs/cap` release](https://github.com/enclava-labs/cap/releases)
+  (`enclava-verifier-web`), or build both from a reviewed revision. Verify
+  provenance and independently approved hashes of both files before loading
+  code. Keep them in a local directory that the provider and other untrusted
+  users cannot modify. `createNodeEnclavaAppraiser` reads local WASM bytes;
+  never fetch executable verifier files from the provider being verified.
+- After a deployment/platform release, verify the new signed image provenance,
+  expected deployment identity, measurement, runtime and platform release out
+  of band. Verify the kind `8428` release is signed by the expected key, names
+  the exact repository and digest, and is referenced by the pinned `38421`
+  listing for that origin. Rebuild the policy using the verified values and
+  re-appraise with a fresh challenge. Do not adopt a policy skeleton, origin,
+  new coordinate, or signer merely because the live node advertises it.
+- Treat an unexpected coordinate or signer change as an identity incident.
+  A known redeploy or platform upgrade may require a reviewed policy re-pin
+  even if the coordinate is unchanged. Replace the policy and reconstruct the
+  client, refresh discovery, and prime again; never disable verification to
+  restore service. The `EnclavaProviderPrewriteError` code can distinguish
+  identity unavailable/mismatch, release-policy mismatch, and unverified
+  channels. Inspect the cause before choosing a recovery action.
+
+A live SDK check requires the canonical origin to serve
+`/.well-known/confidential/proof-bundle`, the signed kind `38421` attestation
+tuple and exact `8428` release on reachable relays, an enabled kind `38425`
+review, a catalog entry for an available model, and a verified local policy and
+verifier. The example's optional paid smoke also needs a configured mint and an
+isolated, pre-funded provider key with enough balance for a small request.
+Check HTTP success and the three local hashes, then consume the body and await
+accounting. A standalone verifier PASS does not establish that SDK routing,
+wallet operations, or streaming work against the deployment; no live SDK
+verification is claimed here.
+
 ## Exponential model cooldowns
 
 Model/provider and pinned upstream-path/provider failures immediately trigger a
@@ -150,13 +277,15 @@ the hydrated value, and payments remain blocked until persistence succeeds.
 
 The `xcashuTokens` list is the outgoing-token ledger. It holds temporary wallet
 handover copies and top-up tokens, plus provider IOUs left by older clients that
-used the removed per-request `X-Cashu` mode. Refund sweeps treat these entries
-through the same recovery path; there is no token-purpose field yet. **The
-client does not automatically sweep this list.** Applications must call
-`refundXcashuTokens` or use `scripts/refund-all.ts --xcashu`; default script mode
-handles cached receive tokens and API keys. Do not run recovery sweeps
-concurrently with active payments. Alternate-mint top-up retries require
-successful recovery of the first token.
+used the removed per-request `X-Cashu` mode. **The client does not automatically
+sweep this list.** Use `client.getCashuSpender().refundXcashuTokens(mintUrl)`
+for the ledger, `client.getCashuSpender().recoverCachedReceiveTokens()` for
+already-cached payouts, and `client.getCashuSpender().refundProviders(mintUrl)`
+for API keys. Take the spender from the already-configured client so it keeps
+that client's transport.
+**Pins are per client, not a policy persisted in the credential store.**
+Do not run recovery sweeps concurrently with active payments. Alternate-mint
+top-up retries require successful recovery of the first token.
 
 ### Nostr model ID mapping snapshots
 

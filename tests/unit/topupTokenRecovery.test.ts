@@ -1,6 +1,6 @@
 import { CashuSpender } from "../../wallet/CashuSpender";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { BalanceManager } from "../../wallet/BalanceManager";
+import { BalanceManager, ProviderTopUpUnresolvedError } from "../../wallet/BalanceManager";
 import {
   createMemoryDriver,
   createSdkStore,
@@ -61,9 +61,7 @@ describe("top-up token recovery", () => {
       throw new Error("network unavailable");
     }));
 
-    const result = await t.topUp();
-
-    expect(result).toMatchObject({ success: false, recoveredToken: false });
+    await expect(t.topUp()).rejects.toBeInstanceOf(ProviderTopUpUnresolvedError);
     expect(await t.storedOnDisk()).toEqual([TOPUP_TOKEN]);
     expect(t.storage.getCachedReceiveTokens()).toEqual([]);
   });
@@ -71,7 +69,7 @@ describe("top-up token recovery", () => {
   it("does not cache a thrown mint-fetch failure in a second store", async () => {
     const t = await setup(async () => { throw new Error("Failed to fetch mint"); });
     vi.stubGlobal("fetch", vi.fn(async () => { throw new Error("offline"); }));
-    await t.topUp();
+    await expect(t.topUp()).rejects.toBeInstanceOf(ProviderTopUpUnresolvedError);
     expect(await t.storedOnDisk()).toEqual([TOPUP_TOKEN]);
     expect(t.storage.getCachedReceiveTokens()).toEqual([]);
   });
@@ -83,11 +81,9 @@ describe("top-up token recovery", () => {
       return received();
     });
     vi.stubGlobal("fetch", vi.fn(async () => { throw new Error("offline"); }));
-    await t.topUp();
+    await expect(t.topUp()).rejects.toBeInstanceOf(ProviderTopUpUnresolvedError);
     const spender = new CashuSpender(t.wallet, t.storage, discovery, t.manager);
-    vi.spyOn(t.manager, "fetchRefundToken").mockResolvedValue({
-      success: false, status: 404, error: "Refund not found",
-    });
+    const legacyRefund = vi.spyOn(t.manager, "fetchRefundToken");
     // Prevent a background interval; explicitly exercise both sweeps here.
     vi.spyOn(spender as any, "_startRefundRetryInterval").mockImplementation(() => {});
     expect(t.storage.getXcashuTokensForBaseUrl(PROVIDER)).toHaveLength(1);
@@ -97,6 +93,7 @@ describe("top-up token recovery", () => {
     expect(t.storage.getCachedReceiveTokens()).toEqual([]);
     mintUp = true;
     await spender.refundXcashuTokens(MINT);
+    expect(legacyRefund).not.toHaveBeenCalled();
     await t.storage.flush!();
     expect(t.storage.getXcashuTokens()).toEqual({});
     expect(t.storage.getCachedReceiveTokens()).toEqual([]);

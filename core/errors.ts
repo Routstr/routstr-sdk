@@ -4,6 +4,7 @@
  */
 
 import type { ParsedCoreError } from "./errorTypes";
+import type { AttestationMetadata } from "./types";
 
 /**
  * Error thrown when balance is insufficient for an operation
@@ -84,6 +85,8 @@ export interface UpstreamEnvelope {
   statusText: string;
   /** Lower-cased header name -> value, restricted to forwardable headers. */
   headers: Record<string, string>;
+  /** Local SDK metadata, never sourced from the wire envelope. */
+  readonly attestation?: AttestationMetadata;
 }
 
 /**
