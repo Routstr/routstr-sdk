@@ -75,6 +75,8 @@ export interface ModelPricing {
   completion: number;
   request: number;
   image: number;
+  /** Output price ceiling for one generated image, when advertised. */
+  image_output?: number;
   web_search: number;
   internal_reasoning: number;
   /**
