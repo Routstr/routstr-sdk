@@ -553,7 +553,7 @@ export class ModelManager {
       group.sort(
         (a, b) =>
           b.created_at - a.created_at ||
-          (a.kind === 38427 ? a.id.localeCompare(b.id) :
+          (a.kind === 38421 || a.kind === 38427 ? a.id.localeCompare(b.id) :
             (a.id === b.id ? 0 : a.id < b.id ? 1 : -1))
       )
     );
@@ -577,10 +577,17 @@ export class ModelManager {
   }
 
   private storeDiscoveryEvent(store: EventStore, event: NostrEvent): NostrEvent | null {
-    // Applesauce otherwise keeps first arrival on timestamp ties. Retain
-    // policy history for deterministic lowest-ID reads and later pruning.
     const keepOldVersions = store.keepOldVersions;
-    if (event.kind === 38427) store.keepOldVersions = true;
+    if (event.kind === 38421 && !keepOldVersions) {
+      const stored = store.add(event);
+      // Applesauce normally returns the first arrival on timestamp ties. Keep
+      // competing signed listings for NIP-01 lowest-ID selection and pruning,
+      // without retaining every superseded listing in memory between refreshes.
+      if (!stored || stored.created_at !== event.created_at || stored.id === event.id) return stored;
+    } else if (event.kind !== 38427) {
+      return store.add(event);
+    }
+    store.keepOldVersions = true;
     try { return store.add(event); }
     finally { store.keepOldVersions = keepOldVersions; }
   }

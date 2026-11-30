@@ -28,8 +28,8 @@ const coordinate = `38421:${getPublicKey(author)}:test-node`;
 const origin = "https://enclave.invalid";
 const imageRepository = "ghcr.io/routstr/core";
 const digest = `sha256:${"e".repeat(64)}`;
-const release = (imageDigest = digest, signer = releaseSigner) => finalizeEvent({
-  kind: 8428, created_at: now, tags: [], content: JSON.stringify({
+const release = (imageDigest = digest, signer = releaseSigner, created_at = now) => finalizeEvent({
+  kind: 8428, created_at, tags: [], content: JSON.stringify({
     schema: "routstr.enclava-image-release.v1", scheme: "enclava-tee", image_digest: imageDigest,
     image: `${imageRepository}@${imageDigest}`,
   }),
@@ -143,6 +143,22 @@ describe("Enclava discovery/client identity", () => {
     expect(eventStore.getTimeline({ ids: [withdrawn.id] })).toHaveLength(1);
     await expect(client.ready(origin)).rejects.toMatchObject({ code: "ENCLAVA_IDENTITY_UNAVAILABLE" });
     expect(relay.queries).toEqual([]);
+  });
+
+  it.each(["listing first", "withdrawal first"])("honors a winning same-second withdrawal (%s)", async order => {
+    // Fixed timestamps produce stable event IDs; this withdrawal is the NIP-01 tie winner.
+    const timestamp = 1_700_000_000;
+    const signedRelease = release(digest, releaseSigner, timestamp);
+    const listed = announce(signedRelease, timestamp);
+    const withdrawn = finalizeEvent({ kind: 38421, created_at: timestamp, tags: [["d", "test-node"]], content: "" }, author);
+    expect(withdrawn.id < listed.id).toBe(true);
+    const { manager, eventStore, client } = await setup([signedRelease, review(author)]);
+    relay.events.push(...(order === "listing first" ? [listed, withdrawn] : [withdrawn, listed]));
+
+    await expect(manager.primeEnclavaIdentity(coordinate, origin, true)).rejects.toThrow(/announcement does not match/i);
+    await manager.pruneSupersededDiscoveryEvents();
+    expect(eventStore.getTimeline({ kinds: [38421] }).map(event => event.id)).toEqual([withdrawn.id]);
+    await expect(client.ready(origin)).rejects.toMatchObject({ code: "ENCLAVA_IDENTITY_UNAVAILABLE" });
   });
 
   it("rejects an exact-ID release from an unpinned signer even when it advertises the pinned digest", async () => {
