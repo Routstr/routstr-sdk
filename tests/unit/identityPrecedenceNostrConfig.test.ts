@@ -170,8 +170,8 @@ describe("identity-preferred Nostr config", () => {
 });
 
 describe("writing the local policy through the identity", () => {
-  beforeEach(() => { relay.events = []; relay.filters = []; });
-  afterEach(() => { relay.events = []; relay.filters = []; vi.restoreAllMocks(); });
+  beforeEach(() => { relay.events = []; relay.filters = []; relay.published = []; });
+  afterEach(() => { relay.events = []; relay.filters = []; relay.published = []; vi.restoreAllMocks(); });
 
   it("stores a signed local document that wins over the external author", async () => {
     const { manager } = await open({ identityPubkey, identitySigner: signer(identity) });
@@ -295,6 +295,40 @@ describe("writing the local policy through the identity", () => {
     await expect(manager.setModelPathWhitelistFromIdentity({
       "model-a": { routes: [] },
     } as any)).rejects.toThrow(/invalid routes/);
+  });
+
+  for (const [author, key] of [[identityPubkey, identity], [externalPubkey, external]] as const) {
+    it(`rejects a same-second local edit and accepts a later retry (${author === externalPubkey ? "same key" : "distinct keys"})`, async () => {
+      const timestamp = Date.now();
+      const clock = vi.spyOn(Date, "now").mockReturnValue(timestamp);
+      const sign = vi.fn(signer(key));
+      const { manager } = await open({ identityPubkey: author, identitySigner: sign });
+      relay.events = [whitelistEvent({ "model-b": policy("https://external.example/v1") })];
+      const replacement = { "model-a": policy("https://replacement.example/v1") };
+
+      await manager.setModelPathWhitelistFromIdentity(identityPolicy);
+      await expect(manager.setModelPathWhitelistFromIdentity(replacement))
+        .rejects.toThrow(`Retry at Unix second ${now() + 1} or later`);
+      expect(sign).toHaveBeenCalledTimes(1);
+      expect(manager.getLocalModelPathWhitelist()).toEqual(identityPolicy);
+      expect(manager.getModelPathWhitelist()["model-a"]).toEqual(identityPolicy["model-a"]);
+
+      clock.mockReturnValue(timestamp + 1000);
+      const effective = await manager.setModelPathWhitelistFromIdentity(replacement);
+      expect(effective["model-a"]).toEqual(replacement["model-a"]);
+      await manager.publishModelPathWhitelist();
+      expect(relay.published[0]?.created_at).toBe(now());
+      expect(JSON.parse(relay.published[0]!.content).models).toEqual(replacement);
+    });
+  }
+
+  it("checks the local event store before the first policy refresh", async () => {
+    const stamp = now();
+    vi.spyOn(Date, "now").mockReturnValue(stamp * 1000);
+    const { manager } = await open({ identityPubkey, identitySigner: signer(identity),
+      saved: [whitelistEvent(identityPolicy, identity, stamp)] });
+    await expect(manager.setModelPathWhitelistFromIdentity(externalPolicy))
+      .rejects.toThrow(`Retry at Unix second ${stamp + 1} or later`);
   });
 
   it("does not broadcast when only writing locally", async () => {

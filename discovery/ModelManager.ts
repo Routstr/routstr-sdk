@@ -1984,17 +1984,30 @@ export class ModelManager {
 
     const content = JSON.stringify({ version: 1, models });
     parseModelPathWhitelist(content, mappings);
-    const signed = signer({ kind: 38427, created_at: Math.floor(Date.now() / 1000),
+    const createdAt = Math.floor(Date.now() / 1000);
+    const storedLocal = pubkey === this.routstrModelsPubkey ? undefined
+      : this.readStoredEvents(store, filter,
+        event => this.readModelPathWhitelist(event, pubkey, mappings) !== null)[0];
+    const savedLocal = saved.local && this.readModelPathWhitelist(saved.local, pubkey, mappings, true)
+      ? saved.local : null;
+    const lastLocalWrite = Math.max(savedLocal?.created_at ?? -1, storedLocal?.created_at ?? -1);
+    // Relay readers keep the ID tie-break, but an explicit local edit must win outright.
+    if (createdAt <= lastLocalWrite) {
+      throw new Error(`Model-path policy not updated. Retry at Unix second ${lastLocalWrite + 1} or later.`);
+    }
+
+    const signed = signer({ kind: 38427, created_at: createdAt,
       tags: [["d", "model-path-whitelist"]], content });
-    if (signed.content !== content || !this.readModelPathWhitelist(signed, pubkey, mappings)) {
-      throw new Error("identitySigner must return a valid kind 38427 event signed by identityPubkey");
+    if (signed.content !== content || signed.created_at !== createdAt ||
+        !this.readModelPathWhitelist(signed, pubkey, mappings)) {
+      throw new Error("identitySigner must return a valid kind 38427 event signed by identityPubkey with the requested timestamp");
     }
 
     if (pubkey !== this.routstrModelsPubkey) {
       this.storeDiscoveryEvent(store, signed);
       this.applyModelPathWhitelistEvents(mappings, this.readStoredEvents(store, filter,
         event => this.readModelPathWhitelist(event, pubkey, mappings) !== null));
-    } else if (!saved.local || this.compareConfigVersions(signed, saved.local) < 0) {
+    } else {
       this.storeModelPathWhitelistEvents({ advertised: saved.advertised, local: signed });
       this.applyModelPathWhitelistEvents(mappings, []);
     }

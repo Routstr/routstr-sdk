@@ -15,6 +15,8 @@
   the local policy restores the advertiser's policy, or leaves no whitelist.
 - Both bundled discovery adapters persist the two signed documents separately
   so the same policy and its source survive an offline restart.
+- A local policy edit with a timestamp that cannot supersede the existing local
+  document now errors with a retry time instead of silently keeping the old policy.
 
 ### Unresolved refunds quarantine their API key
 
