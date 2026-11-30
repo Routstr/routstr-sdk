@@ -4,7 +4,8 @@
  */
 
 import type { Message, TransactionHistory } from "../core/types";
-import type { ProviderInfo } from "../core/types";
+import type { ProviderInfo, OfflineTokenRef } from "../core/types";
+export type { OfflineTokenRef };
 import type { DiscoveryAdapter } from "../discovery/interfaces";
 export { ProviderInfo };
 
@@ -52,7 +53,97 @@ export interface WalletAdapter {
     unit: "sat" | "msat";
     message?: string;
   }>;
+
+  /**
+   * True when `sendTokenOffline` can work right now (e.g. the wallet finished
+   * recovery). Optional: a wallet that exposes `sendTokenOffline` and nothing
+   * else is assumed ready.
+   */
+  supportsOfflineSend?(): boolean;
+
+  /**
+   * Create a token from proofs the wallet already holds, without asking the
+   * mint to swap. Returns `mode: "online"` when the requested `overpayCap`
+   * cannot be met and the adapter fell back to a normal swap instead.
+   *
+   * The wallet must keep the send recoverable — a pending operation with its
+   * proofs reserved — until the SDK calls `finalizeOfflineSend` or
+   * `reclaimOfflineSend`. That record is what makes a crash between the send
+   * and the SDK's own bookkeeping safe.
+   */
+  sendTokenOffline?(
+    mintUrl: string,
+    amount: number,
+    options?: OfflineSendOptions
+  ): Promise<OfflineSendOutcome>;
+
+  /**
+   * Assert locally that the token was accepted by its recipient. Never asks
+   * the mint. Called at most once per offline operation.
+   */
+  finalizeOfflineSend?(operationId: string): Promise<void>;
+
+  /**
+   * The token was not accepted: swap its proofs back into the wallet.
+   *
+   * Resolves `"already-spent"` when the mint reports the proofs left the
+   * wallet anyway (the recipient took the token after all); the SDK then
+   * finalizes the operation and treats the value as delivered.
+   */
+  reclaimOfflineSend?(
+    operationId: string
+  ): Promise<"reclaimed" | "already-spent">;
 }
+
+/**
+ * A no-swap send hands over whole proofs, so the token can be worth more than
+ * the amount requested. `overpayCap` bounds that: the token's face value must
+ * stay at or below `amount * overpayCap`. A cap of 1 means "exact matches
+ * only", which costs nothing when the wallet happens to hold the right proofs.
+ */
+export interface OfflineSendOptions {
+  /** Maximum face value as a multiple of `amount` (>= 1). Defaults to 1. */
+  overpayCap?: number;
+  /**
+   * P2PK locking needs mint-issued proofs, so it cannot be honoured without a
+   * swap. Adapters must reject rather than ignore it; the SDK never asks for
+   * an offline send with a `p2pkPubkey` set.
+   */
+  p2pkPubkey?: string;
+  /** Checked before any financial work starts. */
+  signal?: AbortSignal;
+}
+
+export interface OfflineSendOutcome {
+  token: string;
+  /** Mint the proofs live on; the SDK verifies it against the token. */
+  mintUrl: string;
+  /** Face value of `token`, in the mint's unit (sats for offline sends). */
+  amount: number;
+  /** `offline` = no swap happened; `online` = the cap forced a swap. */
+  mode: "offline" | "online";
+  /**
+   * Handle for `finalizeOfflineSend`/`reclaimOfflineSend`. Required when
+   * `mode` is `offline`; absent for a swap, which settles itself.
+   */
+  operationId?: string;
+  /**
+   * Diagnostics: the adapter returned an offline token above the cap the SDK
+   * asked for. The token is still real money, so the SDK keeps and reports it
+   * rather than discarding it.
+   */
+  capViolated?: true;
+}
+
+/** What the SDK asks for on a given spend. */
+export interface OfflineSendPolicy {
+  /** Try the no-swap path first. */
+  enabled: boolean;
+  /** Cap handed to the adapter; 1 = exact matches only. */
+  overpayCap: number;
+}
+
+
 
 /**
  * StorageAdapter - Abstracts local storage operations
@@ -106,6 +197,12 @@ export interface XCashuTokenEntry {
   topUpState?: TopUpRecoveryState;
   /** @deprecated Compatibility for old persisted rows and storage adapters. */
   topUpPending?: true;
+  /**
+   * Set when the token came from a no-swap send. Its proofs are only reserved
+   * locally, so recovery must reclaim this operation instead of receiving the
+   * token again — receiving it is the same swap, and doing both pays twice.
+   */
+  offline?: OfflineTokenRef;
 }
 
 export interface RecoveryCredential {
@@ -224,8 +321,9 @@ export interface StorageAdapter {
   /** Get xcashu tokens for a specific baseUrl */
   getXcashuTokensForBaseUrl(baseUrl: string): XCashuTokenEntry[];
 
-  /** Add an xcashu token for a baseUrl */
-  addXcashuToken(baseUrl: string, token: string): void;
+  /** Add an xcashu token for a baseUrl. `offline` marks a token whose proofs
+   *  are still reserved by an unsettled no-swap send. */
+  addXcashuToken(baseUrl: string, token: string, offline?: OfflineTokenRef): void;
 
   /** Persist the recovery state of an existing outgoing top-up token. */
   setXcashuTopUpState?(baseUrl: string, token: string, state: TopUpRecoveryState): void;

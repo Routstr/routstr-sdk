@@ -12,6 +12,20 @@
 - Debug logs report catalog reachability before each inference attempt,
   including failover attempts.
 
+### No-swap Cashu spends
+
+- `WalletAdapter` gains optional `supportsOfflineSend`, `sendTokenOffline`,
+  `finalizeOfflineSend` and `reclaimOfflineSend`, so a wallet can hand over
+  proofs it already holds instead of swapping at the mint.
+- `BalanceManager.createProviderToken` uses that path while `3 x amount` stays
+  strictly below half of the largest mint balance, and swaps for the exact
+  amount otherwise. `p2pkPubkey` and `msat` mints always swap.
+- `amountSpent`/`SpendResult.balance` report the token's real face value, and
+  results carry `mode` and the unsettled operation reference.
+- Outgoing-token recovery reclaims the operation instead of receiving the same
+  token again, which would swap twice. The handle is persisted with the
+  `xcashuTokens` record so a restart can still settle it.
+
 ### Model-path cache
 
 - Clearing the model-path cache now prevents older pending requests from

@@ -371,7 +371,7 @@ describe("BalanceManager.topUp — spent topup token", () => {
     });
     const recoverSpy = vi
       .spyOn(manager as any, "_recoverFailedTopUp")
-      .mockResolvedValue(true);
+      .mockResolvedValue("recovered");
 
     const result = await manager.topUp({
       mintUrl: MINT_URL,
@@ -381,7 +381,7 @@ describe("BalanceManager.topUp — spent topup token", () => {
     });
 
     expect(result.recoveredToken).toBe(true);
-    expect(recoverSpy).toHaveBeenCalledWith("cashu_topup_token");
+    expect(recoverSpy).toHaveBeenCalledWith("cashu_topup_token", undefined);
   });
 });
 

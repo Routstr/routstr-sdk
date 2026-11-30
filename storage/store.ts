@@ -650,6 +650,9 @@ const hydrateStoreFromDriver = async (
           ? { topUpState: entry.topUpState }
           : {}),
         ...(entry.topUpPending === true ? { topUpPending: true as const } : {}),
+        // A no-swap operation survives a restart: it is the only handle to
+        // proofs the wallet still reserves.
+        ...(entry.offline ? { offline: entry.offline } : {}),
       })),
     ])
   );
@@ -1127,7 +1130,7 @@ export const createStorageAdapterFromStore = (
     return store.getState().xcashuTokens[normalized] || [];
   },
 
-  addXcashuToken: (baseUrl, token) => {
+  addXcashuToken: (baseUrl, token, offline) => {
     const normalized = normalizeBaseUrl(baseUrl);
     const tokens = store.getState().xcashuTokens;
     const existing = tokens[normalized] || [];
@@ -1135,7 +1138,13 @@ export const createStorageAdapterFromStore = (
     const next = { ...tokens };
     next[normalized] = [
       ...existing,
-      { baseUrl: normalized, token, createdAt: Date.now(), tryCount: 0 },
+      {
+        baseUrl: normalized,
+        token,
+        createdAt: Date.now(),
+        tryCount: 0,
+        ...(offline ? { offline } : {}),
+      },
     ];
     store.getState().setXcashuTokens(next);
   },

@@ -269,6 +269,47 @@ window between wallet send and SDK persistence; invoking the callback only after
 irreversibly sending does not close that window. Custom storage adapters without
 `flush()` likewise do not provide the persistence barrier.
 
+### No-swap spends
+
+A wallet can hand over proofs it already holds instead of asking the mint for a
+swap. That saves a round trip, pays no swap fee, and works while the mint is
+unreachable or blocking the client's IP. It costs precision: whole proofs can be
+worth more than the amount requested.
+
+Adapters opt in by implementing four optional members:
+
+```ts
+supportsOfflineSend?(): boolean;
+sendTokenOffline?(mintUrl, amount, { overpayCap, signal }): Promise<{
+  token: string;
+  mintUrl: string;
+  amount: number;                 // the token's real face value
+  mode: "offline" | "online";     // "online" = the cap forced a swap
+  operationId?: string;           // required for "offline"
+}>;
+finalizeOfflineSend?(operationId): Promise<void>;                    // recipient took it
+reclaimOfflineSend?(operationId): Promise<"reclaimed" | "already-spent">;
+```
+
+The adapter owns the overpay decision because only the wallet knows its proofs.
+It must honour `overpayCap` (the token's face value at or below
+`amount * overpayCap`) or fall back to a swap and report `mode: "online"`. The
+wallet must also keep the operation recoverable — proofs reserved, token
+recorded — until the SDK settles it.
+
+The SDK only asks for a no-swap send while the worst case stays small against
+the wallet: `3 x amount` must be **strictly below half** of the largest
+single-mint balance. Above that line it swaps for the exact amount instead. A
+`p2pkPubkey` or an `msat` mint always uses the swap, since neither can be
+honoured without mint-issued proofs.
+
+Settlement follows one rule: an outgoing token is either reclaimed through its
+operation or received, never both — receiving it again performs the same swap
+and would credit it twice. The operation handle is stored with the `xcashuTokens`
+record, so a restart still knows how to reclaim it. A delivered token is
+finalized; a token the provider refuses is reclaimed; a token the mint reports
+spent is finalized and left to the refund sweep.
+
 Failed top-ups remain in `xcashuTokens`, not also in `cachedReceiveTokens`.
 Initialization removes legacy cached-receive duplicates in memory when their
 original tokens already have xcashu records, then schedules a tracked cleanup

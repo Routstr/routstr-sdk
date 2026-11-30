@@ -172,15 +172,33 @@ export interface Model {
 }
 
 /**
+ * Durable reference to a no-swap send whose proofs are still reserved by the
+ * wallet. Settling it means either finalizing it (the recipient took the
+ * token) or reclaiming it (swapping the proofs back).
+ */
+export interface OfflineTokenRef {
+  operationId: string;
+  mintUrl: string;
+}
+
+/**
  * Result from spending cashu tokens
  */
 export interface SpendResult {
   token: string | null;
   status: "success" | "failed";
+  /** Face value of `token`: the requested amount, or more after a whole-proof
+   *  no-swap send. */
   balance: number;
   unit?: "sat" | "msat";
   /** Actual mint used to create the token after candidate selection. */
   selectedMintUrl?: string;
+  /** Amount asked for, before any whole-proof overpay. */
+  requestedAmount?: number;
+  /** `offline` when the token was created without a swap. */
+  mode?: "offline" | "online";
+  /** Unsettled no-swap operation behind `token`; absent for a swap. */
+  offline?: OfflineTokenRef;
   error?: string;
   errorDetails?: {
     required: number;
@@ -235,6 +253,8 @@ export interface TopUpResult {
   toppedUpAmount?: number;
   message?: string;
   requestId?: string;
+  /** `offline` when the deposit token was created without a swap. */
+  mode?: "offline" | "online";
   /** True only when the failed top-up token was actually received back. */
   recoveredToken?: boolean;
   /**

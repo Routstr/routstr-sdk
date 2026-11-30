@@ -4046,7 +4046,7 @@ export class RoutstrClient {
 
       // Legacy wallet adapters may ignore persistToken. Establish a recovery
       // owner before attempting either key persistence or wallet recovery.
-      this.storageAdapter.addXcashuToken(baseUrl, spendResult.token);
+      this.storageAdapter.addXcashuToken(baseUrl, spendResult.token, spendResult.offline);
       try {
         this.storageAdapter.setApiKey(baseUrl, spendResult.token);
       } catch (error) {
@@ -4054,9 +4054,9 @@ export class RoutstrClient {
           error instanceof Error &&
           error.message.includes("ApiKey already exists")
         ) {
-          const receiveResult = await this.cashuSpender.receiveToken(
+          const receiveResult = await this.cashuSpender.recoverOutgoingToken(
             spendResult.token,
-            false
+            spendResult.offline
           );
           if (receiveResult.success) {
             this.storageAdapter.removeXcashuToken(baseUrl, spendResult.token);
@@ -4087,9 +4087,9 @@ export class RoutstrClient {
         try {
           await this.storageAdapter.flush?.();
         } catch (error) {
-          const receiveResult = await this.cashuSpender.receiveToken(
+          const receiveResult = await this.cashuSpender.recoverOutgoingToken(
             spendResult.token,
-            false
+            spendResult.offline
           );
           if (receiveResult.success) {
             this.storageAdapter.removeXcashuToken(baseUrl, spendResult.token);
@@ -4101,6 +4101,9 @@ export class RoutstrClient {
           }
           throw error;
         }
+        // The deposit is the credential now, so a no-swap operation behind it
+        // is delivered; the provider holds the proofs from here on.
+        await this.cashuSpender.settleOfflineSend(spendResult.offline);
         // The key record now holds the token; drop the wallet handover copy.
         this.storageAdapter.removeXcashuToken(baseUrl, spendResult.token);
       }

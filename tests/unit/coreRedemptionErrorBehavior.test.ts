@@ -558,7 +558,7 @@ describe("BalanceManager structured top-up recovery", () => {
       error: "consumed",
       parsedError,
     });
-    vi.spyOn(manager as any, "_recoverFailedTopUp").mockResolvedValue(false);
+    vi.spyOn(manager as any, "_recoverFailedTopUp").mockResolvedValue("unresolved");
 
     const result = manager.topUp({
       mintUrl: MINT_URL, baseUrl: BASE_URL, amount: 100, token: "api-key",

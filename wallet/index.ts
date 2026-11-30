@@ -2,3 +2,4 @@
 export * from "./interfaces";
 export * from "./CashuSpender";
 export * from "./BalanceManager";
+export * from "./offlineSend";

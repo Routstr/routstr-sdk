@@ -94,7 +94,7 @@ describe("BalanceManager request-scoped mint selection", () => {
         token: "token-a",
         selectedMintUrl: MINT_A,
       });
-    vi.spyOn(manager as any, "_recoverFailedTopUp").mockResolvedValue(true);
+    vi.spyOn(manager as any, "_recoverFailedTopUp").mockResolvedValue("recovered");
     vi.spyOn(manager as any, "_postTopUp").mockResolvedValue({
       success: false,
       error: "network unavailable",
@@ -128,7 +128,7 @@ describe("BalanceManager request-scoped mint selection", () => {
         token: "token-b",
         selectedMintUrl: MINT_B,
       });
-    vi.spyOn(manager as any, "_recoverFailedTopUp").mockResolvedValue(true);
+    vi.spyOn(manager as any, "_recoverFailedTopUp").mockResolvedValue("recovered");
     vi.spyOn(manager as any, "_postTopUp")
       .mockResolvedValueOnce({
         success: false,
@@ -179,7 +179,7 @@ describe("BalanceManager request-scoped mint selection", () => {
         token: "token-b",
         selectedMintUrl: MINT_B,
       });
-    vi.spyOn(manager as any, "_recoverFailedTopUp").mockResolvedValue(true);
+    vi.spyOn(manager as any, "_recoverFailedTopUp").mockResolvedValue("recovered");
     const postSpy = vi
       .spyOn(manager as any, "_postTopUp")
       .mockResolvedValueOnce({
@@ -225,7 +225,7 @@ describe("BalanceManager request-scoped mint selection", () => {
         token: "token-b",
         selectedMintUrl: MINT_B,
       });
-    vi.spyOn(manager as any, "_recoverFailedTopUp").mockResolvedValue(true);
+    vi.spyOn(manager as any, "_recoverFailedTopUp").mockResolvedValue("recovered");
     const postSpy = vi
       .spyOn(manager as any, "_postTopUp")
       .mockResolvedValueOnce({

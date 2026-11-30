@@ -13,7 +13,12 @@ import { throwIfFundingAborted } from "./fundingCancellation";
  * Extracted from hooks/useCashuWithXYZ.ts
  */
 
-import type { RecoveryCredential, WalletAdapter, StorageAdapter } from "./interfaces";
+import type {
+  RecoveryCredential,
+  WalletAdapter,
+  StorageAdapter,
+  OfflineTokenRef,
+} from "./interfaces";
 import type { SpendResult, SdkLogger } from "../core/types";
 import { consoleLogger } from "../core/types";
 import { InsufficientBalanceError, ProviderMintBalanceError } from "../core/errors";
@@ -100,6 +105,71 @@ export class CashuSpender {
 
       const { amount, unit } = this._decodeTokenAmount(token);
       return { success: false, amount, unit, message: errorMessage };
+    }
+  }
+
+  /**
+   * Bring an outgoing token back into the wallet.
+   *
+   * A token from a no-swap send is reclaimed through its wallet operation:
+   * receiving it again would perform the same swap and pay twice. Everything
+   * else goes through the normal receive.
+   */
+  async recoverOutgoingToken(
+    token: string,
+    offline?: OfflineTokenRef
+  ): Promise<ReceiveResult> {
+    const reclaim = this.walletAdapter.reclaimOfflineSend;
+    if (!offline || typeof reclaim !== "function") {
+      return this.receiveToken(token, false);
+    }
+
+    const { amount, unit } = this._decodeTokenAmount(token);
+    try {
+      const result = await reclaim.call(this.walletAdapter, offline.operationId);
+      if (result === "already-spent") {
+        // The recipient took it after all: the operation is delivered, and the
+        // caller keeps its record so the provider credit can be claimed.
+        await this.settleOfflineSend(offline);
+        return {
+          success: false,
+          amount,
+          unit,
+          message: "Token already spent: the recipient took it",
+        };
+      }
+      return { success: true, amount, unit };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this._log(
+        "WARN",
+        `[CashuSpender] recoverOutgoingToken: reclaim failed for ${offline.operationId}: ${message}`
+      );
+      return {
+        success: false,
+        amount,
+        unit,
+        message: `Offline reclaim failed: ${message}`,
+      };
+    }
+  }
+
+  /**
+   * Assert locally that a no-swap token was delivered. Never asks the mint, and
+   * never fails the caller: a wallet that cannot settle keeps the operation for
+   * its own sweep.
+   */
+  async settleOfflineSend(offline?: OfflineTokenRef): Promise<void> {
+    if (!offline || !this.walletAdapter.finalizeOfflineSend) return;
+    try {
+      await this.walletAdapter.finalizeOfflineSend(offline.operationId);
+    } catch (error) {
+      this._log(
+        "WARN",
+        `[CashuSpender] settleOfflineSend: could not finalize ${offline.operationId}; leaving it for the wallet's sweep: ${
+          error instanceof Error ? error.message : String(error)
+        }`
+      );
     }
   }
 
@@ -456,6 +526,8 @@ export class CashuSpender {
     let token: string | null = null;
     let selectedMintUrl: string | undefined;
     let spentAmount = adjustedAmount;
+    let mode: "offline" | "online" | undefined;
+    let offline: OfflineTokenRef | undefined;
 
     if (this.balanceManager) {
       const tokenResult = await this.balanceManager.createProviderToken({
@@ -510,7 +582,11 @@ export class CashuSpender {
 
       token = tokenResult.token;
       selectedMintUrl = tokenResult.selectedMintUrl;
+      // A no-swap token is worth whole proofs, so report what it is worth, not
+      // what was asked for.
       spentAmount = tokenResult.amountSpent || adjustedAmount;
+      mode = tokenResult.mode;
+      offline = tokenResult.offline;
     } else {
       try {
         token = await this.walletAdapter.sendToken(
@@ -554,6 +630,9 @@ export class CashuSpender {
       unit:
         (selectedMintUrl ? units[selectedMintUrl] : units[mintUrl]) || "sat",
       selectedMintUrl: selectedMintUrl || mintUrl,
+      requestedAmount: adjustedAmount,
+      ...(mode ? { mode } : {}),
+      ...(offline ? { offline } : {}),
     };
   }
 
@@ -634,6 +713,9 @@ export class CashuSpender {
             !fetchResult.success &&
             fetchResult.parsedError?.type === CoreErrorType.TOKEN_ALREADY_SPENT
           ) {
+            // The proofs left the wallet, so a no-swap operation behind them is
+            // delivered even though nothing came back.
+            await this.settleOfflineSend(xcashuToken.offline);
             this.storageAdapter.removeXcashuToken(baseUrl, xcashuToken.token);
             results.push({
               baseUrl,
@@ -660,7 +742,10 @@ export class CashuSpender {
               (fetchResult.status === 404 &&
                 (fetchResult.error || "").includes("Refund not found")))
           ) {
-            const directReceive = await this.receiveToken(xcashuToken.token, false);
+            const directReceive = await this.recoverOutgoingToken(
+              xcashuToken.token,
+              xcashuToken.offline
+            );
             if (directReceive.success) {
               this.storageAdapter.removeXcashuToken(
                 baseUrl,
@@ -697,6 +782,43 @@ export class CashuSpender {
             const newTryCount = currentTryCount + 1;
 
             if (newTryCount >= CashuSpender.MAX_REFUND_RETRIES) {
+              if (xcashuToken.offline) {
+                // A no-swap token is not parked for a plain receive: the wallet
+                // still owns its operation, so ask it to swap the proofs back.
+                const reclaimed = await this.recoverOutgoingToken(
+                  xcashuToken.token,
+                  xcashuToken.offline
+                );
+                if (reclaimed.success) {
+                  this.storageAdapter.removeXcashuToken(
+                    baseUrl,
+                    xcashuToken.token
+                  );
+                  results.push({
+                    baseUrl,
+                    token: xcashuToken.token,
+                    success: true,
+                  });
+                  this._log(
+                    "WARN",
+                    `[CashuSpender] refundXcashuTokens: 404 "Refund not found" for ${baseUrl} after ${newTryCount} retries; reclaimed the no-swap operation instead`
+                  );
+                  continue;
+                }
+                // Keep the record: the wallet still holds the operation, and
+                // dropping it would lose the only handle to those proofs.
+                results.push({
+                  baseUrl,
+                  token: xcashuToken.token,
+                  success: false,
+                  error: reclaimed.message,
+                });
+                this._log(
+                  "WARN",
+                  `[CashuSpender] refundXcashuTokens: 404 "Refund not found" for ${baseUrl} after ${newTryCount} retries; reclaiming the no-swap operation failed: ${reclaimed.message ?? "unknown error"}`
+                );
+                continue;
+              }
               // Stop polling the provider, but preserve the original proofs
               // for cached-token recovery before removing the IOU reference.
               this.cacheReceiveToken(xcashuToken.token);
@@ -740,6 +862,9 @@ export class CashuSpender {
           const receiveResult = await this.receiveToken(fetchResult.token);
 
           if (receiveResult.success) {
+            // The provider refunded the deposit, so it holds the original
+            // proofs: a no-swap operation behind them is delivered.
+            await this.settleOfflineSend(xcashuToken.offline);
             // Remove successfully refunded token from storage
             this.storageAdapter.removeXcashuToken(baseUrl, xcashuToken.token);
             results.push({

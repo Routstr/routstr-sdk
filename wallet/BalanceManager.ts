@@ -17,6 +17,9 @@ import type {
   WalletAdapter,
   StorageAdapter,
   TopUpRecoveryState,
+  OfflineSendPolicy,
+  OfflineSendOutcome,
+  OfflineTokenRef,
 } from "./interfaces";
 import { storageIdentity } from "./storageIdentity";
 import type { DiscoveryAdapter } from "../discovery/interfaces";
@@ -41,6 +44,12 @@ import {
   type ParsedCoreError,
 } from "../core/errorTypes";
 import { CashuSpender } from "./CashuSpender";
+import {
+  offlineRefOf,
+  offlineSendPolicyFor,
+  tryOfflineSend,
+  type OfflineSendAttempt,
+} from "./offlineSend";
 import { stampBalanceRead } from "./apiKeyBalance";
 import {
   getBalanceInSats,
@@ -119,6 +128,12 @@ export interface CreateProviderTokenOptions {
   retryCount?: number;
   /** Optional maximum rounded amount passed to the mint adapter. */
   maxDepositSats?: number;
+  /**
+   * Override the no-swap policy for this spend. The default is the wallet
+   * rule: hand over whole proofs only while 3x the request stays under half of
+   * the largest mint balance, and swap for the exact amount otherwise.
+   */
+  offline?: OfflineSendPolicy;
 }
 
 /** An earlier top-up may already have been credited; retries/failover must not fund again. */
@@ -205,6 +220,12 @@ export interface ProviderTokenResult {
   error?: string;
   selectedMintUrl?: string;
   amountSpent?: number;
+  /** Amount asked for, before any whole-proof overpay. */
+  requestedAmount?: number;
+  /** `offline` = the token was created without a swap. */
+  mode?: "offline" | "online";
+  /** Unsettled no-swap operation behind `token`; absent for a swap. */
+  offline?: OfflineTokenRef;
   /** True when the wallet is funded, but not on a mint this provider accepts. */
   providerMintsShort?: boolean;
   /** Provider the token was requested for (when providerMintsShort). */
@@ -1041,7 +1062,13 @@ export class BalanceManager {
         await this._clearSettledTopUp(baseUrl, token);
         return { success: true };
       }
-      const received = await this.cashuSpender.receiveToken(token, false);
+      const entry = this.storageAdapter
+        .getXcashuTokensForBaseUrl(baseUrl)
+        .find((row) => row.token === token);
+      const received = await this.cashuSpender.recoverOutgoingToken(
+        token,
+        entry?.offline
+      );
       if (received.success) await this._clearSettledTopUp(baseUrl, token);
       return received;
     });
@@ -1263,6 +1290,7 @@ export class BalanceManager {
     this.assertNoUnresolvedTopUp(baseUrl);
 
     let cashuToken: string | null = null;
+    let offlineRef: OfflineTokenRef | undefined;
     let dispatchPossible = false;
     let requestId: string | undefined;
 
@@ -1296,10 +1324,11 @@ export class BalanceManager {
       }
 
       cashuToken = tokenResult.token;
+      offlineRef = tokenResult.offline;
       // The wallet no longer holds these proofs. Store the token until the
       // outcome is known, so a refund sweep can still recover it when both the
       // top-up and the direct recovery below fail.
-      this.storageAdapter.addXcashuToken(baseUrl, cashuToken);
+      this.storageAdapter.addXcashuToken(baseUrl, cashuToken, offlineRef);
       this._setTopUpState(baseUrl, cashuToken, "pending");
       await this.storageAdapter.flush?.();
       this._forgetDurableTopUpState(baseUrl, cashuToken, "pending");
@@ -1314,20 +1343,29 @@ export class BalanceManager {
         // point trying to receive it back — it's permanently gone.
         const canRecover =
           topUpResult.parsedError?.type !== CoreErrorType.TOKEN_ALREADY_SPENT;
-        let recoveredToken = false;
-        if (canRecover) {
-          recoveredToken = await this._recoverFailedTopUp(cashuToken);
-        } else {
+        const recovery = canRecover
+          ? await this._recoverFailedTopUp(cashuToken, offlineRef)
+          : "delivered";
+        const recoveredToken = recovery === "recovered";
+        if (recovery === "unresolved") {
+          throw new ProviderTopUpUnresolvedError(baseUrl, requestId, topUpResult.parsedError);
+        }
+        if (!canRecover) {
+          // The provider says the proofs are gone: settle a no-swap operation
+          // behind them and stop tracking the token.
+          await this.cashuSpender.settleOfflineSend(offlineRef);
           this.logger.warn(
             `topUp: cashu token already spent for ${baseUrl}; skipping recovery`
           );
-        }
-        if (recoveredToken || !canRecover) {
           await this._clearSettledTopUp(baseUrl, cashuToken, requestId);
-          cashuToken = null;
+        } else if (recovery === "delivered" && offlineRef) {
+          // The proofs are gone but the provider may still owe the credit.
+          // Keep the record claimable without blocking the next deposit.
+          await this._keepDeliveredOfflineToken(baseUrl, cashuToken);
         } else {
-          throw new ProviderTopUpUnresolvedError(baseUrl, requestId, topUpResult.parsedError);
+          await this._clearSettledTopUp(baseUrl, cashuToken, requestId);
         }
+        cashuToken = null;
 
         if (
           tokenResult.selectedMintUrl &&
@@ -1372,18 +1410,25 @@ export class BalanceManager {
         };
       }
 
+      // The provider accepted the token, so a no-swap operation is delivered.
+      await this.cashuSpender.settleOfflineSend(offlineRef);
       await this._clearSettledTopUp(baseUrl, cashuToken, requestId);
       return {
         success: true,
         toppedUpAmount: tokenResult.amountSpent ?? Math.ceil(amount),
         requestId,
+        ...(tokenResult.mode ? { mode: tokenResult.mode } : {}),
       };
     } catch (error) {
       if (error instanceof ProviderTopUpUnresolvedError) throw error;
       if (!cashuToken && (error as Error)?.name === "AbortError") throw error;
       this.logger.log(`topup error for ${baseUrl}: ${error}`);
       if (cashuToken) {
-        if (await this._recoverFailedTopUp(cashuToken)) {
+        const recovery = await this._recoverFailedTopUp(cashuToken, offlineRef);
+        if (recovery === "delivered" && offlineRef) {
+          await this._keepDeliveredOfflineToken(baseUrl, cashuToken);
+          cashuToken = null;
+        } else if (recovery === "recovered") {
           await this._clearSettledTopUp(baseUrl, cashuToken, requestId, dispatchPossible && !(error instanceof ProviderPrewriteError));
         } else if (dispatchPossible && !(error instanceof ProviderPrewriteError)) {
           throw new ProviderTopUpUnresolvedError(baseUrl, requestId);
@@ -1515,6 +1560,20 @@ export class BalanceManager {
 
     const requiredAmount = adjustedAmount;
 
+    // A no-swap token is worth whole proofs, so its face value can exceed the
+    // request. The SDK only risks that while the worst case (3x) stays under
+    // half of the largest mint balance; above that the spend swaps for the
+    // exact amount and the overpay never happens.
+    const offlinePolicy =
+      options.offline ??
+      offlineSendPolicyFor(
+        requiredAmount,
+        Object.values(balanceState.mintBalances).reduce(
+          (max, balance) => (balance > max ? balance : max),
+          0
+        )
+      );
+
     let candidates = this._selectCandidateMints({
       balances,
       units,
@@ -1598,6 +1657,31 @@ export class BalanceManager {
       throwIfFundingAborted(options.signal);
       try {
         this.logger.log(`createProviderToken: attempting mint=${candidateMint} amount=${requiredAmount}`);
+        const offline = await this._sendOfflineToken({
+          walletAdapter: this.walletAdapter,
+          mintUrl: candidateMint,
+          amount: requiredAmount,
+          policy: offlinePolicy,
+          ...(p2pkPubkey ? { p2pkPubkey } : {}),
+          ...(units[candidateMint] ? { unit: units[candidateMint] } : {}),
+          ...(options.signal ? { signal: options.signal } : {}),
+          logger: this.logger,
+        }, { baseUrl, forTopUp });
+        if (offline) {
+          this.logger.log(
+            `createProviderToken: ${offline.mode} success from mint=${candidateMint} requested=${requiredAmount} actual=${offline.amount}`
+          );
+          const ref = offlineRefOf(offline);
+          return {
+            success: true,
+            token: offline.token,
+            selectedMintUrl: candidateMint,
+            amountSpent: offline.amount,
+            requestedAmount: requiredAmount,
+            mode: offline.mode,
+            ...(ref ? { offline: ref } : {}),
+          };
+        }
         const token = await this.walletAdapter.sendToken(
           candidateMint,
           requiredAmount,
@@ -1623,6 +1707,8 @@ export class BalanceManager {
           token,
           selectedMintUrl: candidateMint,
           amountSpent: requiredAmount,
+          requestedAmount: requiredAmount,
+          mode: "online",
         };
       } catch (error) {
         // Only the adapter's explicit pre-send cancellation is retryable for
@@ -1652,6 +1738,57 @@ export class BalanceManager {
       error:
         lastError || "All candidate mints failed while creating top up token",
     };
+  }
+
+  /**
+   * Create a spend's token without a swap when the wallet supports it and the
+   * policy allows the overpay. Registers the recovery owner before the token
+   * is handed back, the same way the swap path's `persistToken` does.
+   */
+  /**
+   * Keep a delivered no-swap token claimable by a refund sweep without marking
+   * it as an unresolved deposit (the proofs are provably gone, so the next
+   * deposit cannot double-spend them).
+   */
+  private async _keepDeliveredOfflineToken(
+    baseUrl: string,
+    token: string
+  ): Promise<void> {
+    try {
+      this._setTopUpState(baseUrl, token, "unsent");
+      await this.storageAdapter.flush?.();
+      this._forgetDurableTopUpState(baseUrl, token, "unsent");
+    } catch (error) {
+      this.logger.error(
+        "topUp: could not record a delivered no-swap token for refund",
+        error
+      );
+    }
+  }
+
+  private async _sendOfflineToken(
+    attempt: OfflineSendAttempt,
+    options: { baseUrl: string; forTopUp: boolean }
+  ): Promise<OfflineSendOutcome | null> {
+    const outcome = await tryOfflineSend(attempt);
+    if (!outcome) return null;
+
+    const ref = offlineRefOf(outcome);
+    this.storageAdapter.addXcashuToken(options.baseUrl, outcome.token, ref);
+    try {
+      if (options.forTopUp) this._setTopUpState(options.baseUrl, outcome.token, "unsent");
+      await this.storageAdapter.flush?.();
+      if (options.forTopUp) this._forgetDurableTopUpState(options.baseUrl, outcome.token, "unsent");
+    } catch (error) {
+      // The token is real and the wallet still owns whatever backs it, so keep
+      // it and its in-memory record instead of failing the spend and losing it.
+      this.logger.error(
+        "createProviderToken: could not persist the no-swap token; keeping it in memory",
+        error
+      );
+      if (options.forTopUp) this._rememberTopUpState(options.baseUrl, outcome.token);
+    }
+    return outcome;
   }
 
   private _selectCandidateMints(options: {
@@ -1918,20 +2055,35 @@ export class BalanceManager {
   /**
    * Attempt to receive token back after failed top up
    */
-  private async _recoverFailedTopUp(cashuToken: string): Promise<boolean> {
+  /**
+   * Bring a failed top-up token back into the wallet.
+   *
+   * `recovered` — the value is back; the caller may clear its record.
+   * `delivered` — a no-swap token's proofs provably left the wallet, so the
+   *   value is with the provider. The record stays (a refund sweep can still
+   *   claim it) but nothing is uncertain, so funding is not blocked.
+   * `unresolved` — the token's fate is unknown; the caller must not spend
+   *   another one.
+   */
+  private async _recoverFailedTopUp(
+    cashuToken: string,
+    offline?: OfflineTokenRef
+  ): Promise<"recovered" | "delivered" | "unresolved"> {
     try {
-      const result = await this.cashuSpender.receiveToken(cashuToken, false);
-      if (!result.success) {
-        this.logger.warn(
-          `_recoverFailedTopUp: receive failed: ${result.message ?? "unknown error"}`
-        );
-        // The pre-POST xcashu record owns recovery for this token.
+      const result = await this.cashuSpender.recoverOutgoingToken(cashuToken, offline);
+      if (result.success) return "recovered";
+      if (offline && /already spent/i.test(result.message ?? "")) {
+        return "delivered";
       }
-      return result.success;
+      this.logger.warn(
+        `_recoverFailedTopUp: receive failed: ${result.message ?? "unknown error"}`
+      );
+      // The pre-POST xcashu record owns recovery for this token.
+      return "unresolved";
     } catch (error) {
       this.logger.error("_recoverFailedTopUp: failed to recover token", error);
       // Keep the existing xcashu record; do not create a second recovery owner.
-      return false;
+      return "unresolved";
     }
   }
 
