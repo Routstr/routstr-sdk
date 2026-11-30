@@ -35,3 +35,32 @@ test("Bun SQLite migrates old rows without inventing attestation data and persis
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("Bun holds a write lock while inspecting columns and rolls back on setup failure", () => {
+  const dir = mkdtempSync(join(tmpdir(), "usage-upgrade-bun-"));
+  const dbPath = join(dir, "usage.sqlite");
+  const other = new Database(dbPath);
+  let inspections = 0;
+  class ProbeDatabase extends Database {
+    override query(sql: string) {
+      if (/PRAGMA table_info/i.test(sql)) {
+        inspections++;
+        expect(() => other.run("BEGIN IMMEDIATE")).toThrow(/locked/);
+      }
+      return super.query(sql);
+    }
+  }
+  const open = () => createBunSqliteUsageTrackingDriver({ dbPath, sqlite: { Database: ProbeDatabase } });
+  try {
+    other.run("PRAGMA busy_timeout = 0");
+    other.run("CREATE TABLE idx_usage_tracking_provider (id INTEGER)");
+    expect(open).toThrow(/already a table/);
+    expect(other.query("PRAGMA table_info(usage_tracking)").all()).toEqual([]);
+    other.run("DROP TABLE idx_usage_tracking_provider");
+    open();
+    expect(inspections).toBe(2);
+  } finally {
+    other.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

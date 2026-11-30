@@ -17,6 +17,7 @@ type BetterSqlite3Database = {
     all: (...params: any[]) => any[];
   };
   exec: (sql: string) => void;
+  close: () => void;
 };
 
 export interface SqliteUsageTrackingDriverOptions {
@@ -134,12 +135,16 @@ export const createSqliteUsageTrackingDriver = (
 
   let migrationComplete = false;
 
+  let initializing: Promise<void> | undefined;
   const initDb = async () => {
-    if (!db) {
-      db = await loadDatabase(dbPath);
-      db.exec("PRAGMA journal_mode = WAL");
-      db.exec("PRAGMA busy_timeout = 5000");
-      db.exec(`
+    const connection = await loadDatabase(dbPath);
+    try {
+      connection.exec("PRAGMA busy_timeout = 5000");
+      connection.exec("PRAGMA journal_mode = WAL");
+      // Acquire the write lock before reading table_info: another process may
+      // be adding the same columns, and must re-read the schema after we commit.
+      connection.exec("BEGIN IMMEDIATE");
+      connection.exec(`
         CREATE TABLE IF NOT EXISTS ${tableName} (
           id TEXT PRIMARY KEY,
           timestamp INTEGER NOT NULL,
@@ -165,23 +170,23 @@ export const createSqliteUsageTrackingDriver = (
       // Add columns introduced after the initial schema. `PRAGMA table_info`
       // tells us which already exist so repeated/partial migrations are safe.
       const existingColumns = new Set<string>(
-        db
+        connection
           .prepare(`PRAGMA table_info(${tableName})`)
           .all()
           .map((row: any) => String(row.name))
       );
       for (const column of ADDED_COLUMNS) {
         if (!existingColumns.has(column.name)) {
-          db.exec(
+          connection.exec(
             `ALTER TABLE ${tableName} ADD COLUMN ${column.name} ${column.type}`
           );
         }
       }
-      db.exec(
+      connection.exec(
         `CREATE INDEX IF NOT EXISTS idx_${tableName}_provider ON ${tableName}(provider)`
       );
 
-      insertStmt = db.prepare(`
+      const insert = connection.prepare(`
         INSERT OR REPLACE INTO ${tableName} (
           id, timestamp, model_id, base_url, request_id,
           cost, sats_cost, prompt_tokens, completion_tokens, total_tokens,
@@ -195,13 +200,19 @@ export const createSqliteUsageTrackingDriver = (
           ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
         )
       `);
+      connection.exec("COMMIT");
+      insertStmt = insert;
+      db = connection;
+    } catch (error) {
+      connection.close(); // Rolls back any open transaction.
+      throw error;
     }
   };
 
   const ensureInit = async () => {
-    if (!db) {
-      await initDb();
-    }
+    if (db) return;
+    initializing ??= initDb().finally(() => { initializing = undefined; });
+    await initializing;
   };
 
   const appendOne = (entry: UsageTrackingEntry): void => {

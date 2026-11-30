@@ -109,46 +109,51 @@ export const createBunSqliteUsageTrackingDriver = (
 
   const db = new SQLiteDatabase(dbPath);
 
-  // Enable WAL mode and set a busy timeout so concurrent reads don't fail
-  // instantly with "database is locked" when another connection is writing.
-  db.run("PRAGMA journal_mode = WAL");
-  db.run("PRAGMA busy_timeout = 5000");
+  try {
+    db.run("PRAGMA busy_timeout = 5000");
+    db.run("PRAGMA journal_mode = WAL");
+    // Serialize schema inspection and changes across connections.
+    db.run("BEGIN IMMEDIATE");
+    db.run(`
+      CREATE TABLE IF NOT EXISTS ${tableName} (
+        id TEXT PRIMARY KEY,
+        timestamp INTEGER NOT NULL,
+        model_id TEXT NOT NULL,
+        base_url TEXT NOT NULL,
+        request_id TEXT NOT NULL,
+        cost REAL NOT NULL,
+        sats_cost REAL NOT NULL,
+        prompt_tokens INTEGER NOT NULL,
+        completion_tokens INTEGER NOT NULL,
+        total_tokens INTEGER NOT NULL,
+        client TEXT,
+        session_id TEXT,
+        tags TEXT
+      )
+    `);
 
-  db.run(`
-    CREATE TABLE IF NOT EXISTS ${tableName} (
-      id TEXT PRIMARY KEY,
-      timestamp INTEGER NOT NULL,
-      model_id TEXT NOT NULL,
-      base_url TEXT NOT NULL,
-      request_id TEXT NOT NULL,
-      cost REAL NOT NULL,
-      sats_cost REAL NOT NULL,
-      prompt_tokens INTEGER NOT NULL,
-      completion_tokens INTEGER NOT NULL,
-      total_tokens INTEGER NOT NULL,
-      client TEXT,
-      session_id TEXT,
-      tags TEXT
-    )
-  `);
-
-  // Add columns introduced after the initial schema (idempotent).
-  const existingColumns = new Set<string>(
-    db
-      .query(`PRAGMA table_info(${tableName})`)
-      .all()
-      .map((row: any) => String(row.name))
-  );
-  for (const column of ADDED_COLUMNS) {
-    if (!existingColumns.has(column.name)) {
-      db.run(`ALTER TABLE ${tableName} ADD COLUMN ${column.name} ${column.type}`);
+    // Add columns introduced after the initial schema (idempotent).
+    const existingColumns = new Set<string>(
+      db
+        .query(`PRAGMA table_info(${tableName})`)
+        .all()
+        .map((row: any) => String(row.name))
+    );
+    for (const column of ADDED_COLUMNS) {
+      if (!existingColumns.has(column.name)) {
+        db.run(`ALTER TABLE ${tableName} ADD COLUMN ${column.name} ${column.type}`);
+      }
     }
-  }
 
-  db.run(`CREATE INDEX IF NOT EXISTS idx_${tableName}_timestamp ON ${tableName}(timestamp)`);
-  db.run(`CREATE INDEX IF NOT EXISTS idx_${tableName}_model_id ON ${tableName}(model_id)`);
-  db.run(`CREATE INDEX IF NOT EXISTS idx_${tableName}_base_url ON ${tableName}(base_url)`);
-  db.run(`CREATE INDEX IF NOT EXISTS idx_${tableName}_provider ON ${tableName}(provider)`);
+    db.run(`CREATE INDEX IF NOT EXISTS idx_${tableName}_timestamp ON ${tableName}(timestamp)`);
+    db.run(`CREATE INDEX IF NOT EXISTS idx_${tableName}_model_id ON ${tableName}(model_id)`);
+    db.run(`CREATE INDEX IF NOT EXISTS idx_${tableName}_base_url ON ${tableName}(base_url)`);
+    db.run(`CREATE INDEX IF NOT EXISTS idx_${tableName}_provider ON ${tableName}(provider)`);
+    db.run("COMMIT");
+  } catch (error) {
+    db.close(); // Rolls back any open transaction and releases the lock.
+    throw error;
+  }
 
   const appendOne = (entry: UsageTrackingEntry): void => {
     db.query(`

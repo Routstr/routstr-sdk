@@ -46,6 +46,49 @@ describe("usage attestation storage", () => {
     expect(await factory.databases()).toEqual([{ name: "attestation-roundtrip", version: 3 }]);
   });
 
+  it("locks out a second upgrader before inspecting columns", async () => {
+    const Database = (await import("better-sqlite3")).default;
+    const dir = mkdtempSync(join(tmpdir(), "usage-upgrade-lock-"));
+    const dbPath = join(dir, "usage.sqlite");
+    const other = new Database(dbPath, { timeout: 0 });
+    const original = Database.prototype.prepare;
+    const probe = vi.spyOn(Database.prototype, "prepare").mockImplementation(function (this: InstanceType<typeof Database>, sql: string) {
+      if (/PRAGMA table_info/i.test(sql)) {
+        // A different process would wait here instead of reading a stale schema.
+        expect(() => other.exec("BEGIN IMMEDIATE")).toThrow(/locked/);
+      }
+      return original.call(this, sql);
+    });
+    try {
+      await createSqliteUsageTrackingDriver({ dbPath }).migrate();
+      expect(probe).toHaveBeenCalledWith("PRAGMA table_info(usage_tracking)");
+    } finally {
+      probe.mockRestore();
+      other.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("rolls back a failed upgrade and retries initialization on the same driver", async () => {
+    const Database = (await import("better-sqlite3")).default;
+    const dir = mkdtempSync(join(tmpdir(), "usage-upgrade-retry-"));
+    const dbPath = join(dir, "usage.sqlite");
+    const db = new Database(dbPath);
+    try {
+      // Name collision fails the last index creation, after column additions.
+      db.exec("CREATE TABLE idx_usage_tracking_provider (id INTEGER)");
+      const driver = createSqliteUsageTrackingDriver({ dbPath });
+      await expect(driver.migrate()).rejects.toThrow(/already a table/);
+      expect(db.prepare("PRAGMA table_info(usage_tracking)").all()).toEqual([]);
+      db.exec("DROP TABLE idx_usage_tracking_provider");
+      await Promise.all([driver.append(entry), driver.append({ ...entry, id: "second" })]);
+      expect(await driver.count()).toBe(2);
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("adds a nullable attestation column to old SQLite databases and persists the full appraisal", async () => {
     const Database = (await import("better-sqlite3")).default;
     const dir = mkdtempSync(join(tmpdir(), "usage-attestation-"));
