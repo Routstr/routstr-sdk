@@ -16,7 +16,9 @@ import { FundingCallers, throwIfFundingAborted } from "./fundingCancellation";
 import type {
   WalletAdapter,
   StorageAdapter,
+  TopUpRecoveryState,
 } from "./interfaces";
+import { storageIdentity } from "./storageIdentity";
 import type { DiscoveryAdapter } from "../discovery/interfaces";
 import {
   ambientProviderFetch,
@@ -265,9 +267,11 @@ const queuedTopUps = new WeakMap<WalletAdapter, WeakMap<ProviderFetchResolver, M
 
 // Transport-policy batches still share a settlement barrier at the provider:
 // a second batch must not mint before the first dispatch has been resolved.
-const topUpSettlements = new WeakMap<WalletAdapter, Map<string, Promise<unknown>>>();
-// Legacy custom adapters without the optional durable tag get in-process protection.
-const pendingTopUps = new WeakMap<StorageAdapter, Map<string, Set<string>>>();
+const topUpSettlementsByWallet = new WeakMap<WalletAdapter, Map<string, Promise<unknown>>>();
+const topUpSettlementsByStore = new WeakMap<object, Map<string, Promise<unknown>>>();
+// Full in-process state for legacy adapters, and a cleanup barrier while a
+// durable adapter's ledger row is temporarily absent during deletion.
+const topUpStates = new WeakMap<object, Map<string, Map<string, TopUpRecoveryState>>>();
 
 // Match the HTTP wallet endpoints: add a missing slash, but preserve
 // repeated slashes because the server may route those paths differently.
@@ -296,13 +300,13 @@ const providerWalletOperations = new WeakMap<
   Map<string, ProviderWalletOperation>
 >();
 
-// Managers sharing a storage adapter see the same quarantine, including when
+// Managers sharing an SDK store see the same quarantine, including when
 // the adapter cannot persist a marker or the caller supplied an unstored key.
 interface RefundMarkers {
   pending: Set<string>;
   settlements: Map<string, Promise<unknown>>;
 }
-const refundMarkersByStorage = new WeakMap<StorageAdapter, RefundMarkers>();
+const refundMarkersByStorage = new WeakMap<object, RefundMarkers>();
 
 /**
  * BalanceManager handles token refunds and topups from providers
@@ -321,6 +325,7 @@ export class BalanceManager {
   private static readonly PROVIDER_WALLET_COOLDOWN_MS = 10_000;
   /** Providers that have timed out during the current refund cascade. */
   private _refundTimedOutProviders: Set<string> = new Set();
+  private readonly storageScope: object;
   private readonly refundMarkers: RefundMarkers;
   private readonly logger: SdkLogger;
 
@@ -332,10 +337,11 @@ export class BalanceManager {
     logger?: SdkLogger,
     private readonly providerFetch: ProviderFetchResolver = ambientProviderFetch,
   ) {
-    this.refundMarkers = refundMarkersByStorage.get(storageAdapter) ?? {
+    this.storageScope = storageIdentity(storageAdapter);
+    this.refundMarkers = refundMarkersByStorage.get(this.storageScope) ?? {
       pending: new Set(), settlements: new Map(),
     };
-    refundMarkersByStorage.set(storageAdapter, this.refundMarkers);
+    refundMarkersByStorage.set(this.storageScope, this.refundMarkers);
     this.logger = (logger ?? consoleLogger).child("BalanceManager");
     if (cashuSpender) {
       this.cashuSpender = cashuSpender;
@@ -952,79 +958,123 @@ export class BalanceManager {
     }
   }
 
-  private _setTopUpPending(baseUrl: string, token: string, pending: boolean): void {
-    if (this.storageAdapter.setXcashuTopUpPending) {
-      this.storageAdapter.setXcashuTopUpPending(baseUrl, token, pending);
-      return;
-    }
-    let providers = pendingTopUps.get(this.storageAdapter);
-    if (!providers) pendingTopUps.set(this.storageAdapter, providers = new Map());
+  /** Read durable and fallback state consistently for funding and recovery. */
+  getTopUpRecoveryState(baseUrl: string, token: string): TopUpRecoveryState | undefined {
+    const local = topUpStates.get(this.storageScope)?.get(walletEndpointBaseUrl(baseUrl))?.get(token);
+    if (local) return local;
+    const entry = this.storageAdapter.getXcashuTokensForBaseUrl?.(baseUrl)?.find(row => row.token === token);
+    return entry?.topUpState ?? (entry?.topUpPending ? "pending" : undefined);
+  }
+
+  private _rememberTopUpState(baseUrl: string, token: string, state?: TopUpRecoveryState): void {
+    let providers = topUpStates.get(this.storageScope);
     const key = walletEndpointBaseUrl(baseUrl);
-    let tokens = providers.get(key);
-    if (pending) {
-      if (!tokens) providers.set(key, tokens = new Set());
-      tokens.add(token);
+    let tokens = providers?.get(key);
+    if (state) {
+      if (!providers) topUpStates.set(this.storageScope, providers = new Map());
+      if (!tokens) providers.set(key, tokens = new Map());
+      tokens.set(token, state);
     } else {
       tokens?.delete(token);
-      if (!tokens?.size) providers.delete(key);
+      if (!tokens?.size) providers?.delete(key);
+    }
+  }
+
+  private _setTopUpState(baseUrl: string, token: string, state: TopUpRecoveryState): void {
+    this._rememberTopUpState(baseUrl, token, state);
+    if (this.storageAdapter.setXcashuTopUpState) {
+      this.storageAdapter.setXcashuTopUpState(baseUrl, token, state);
+    } else {
+      // A boolean-only adapter can preserve uncertainty across restart, but
+      // cannot distinguish settled cleanup or unsent recovery after restart.
+      this.storageAdapter.setXcashuTopUpPending?.(baseUrl, token, true);
+    }
+  }
+
+  private _forgetDurableTopUpState(baseUrl: string, token: string, state: TopUpRecoveryState): void {
+    if (this.storageAdapter.setXcashuTopUpState &&
+        this.storageAdapter.getXcashuTokensForBaseUrl(baseUrl).some(row => row.token === token && row.topUpState === state)) {
+      this._rememberTopUpState(baseUrl, token);
     }
   }
 
   private async _clearSettledTopUp(baseUrl: string, token: string, requestId?: string, wasDispatched = true): Promise<void> {
     try {
-      this.storageAdapter.removeXcashuToken(baseUrl, token);
-      this._setTopUpPending(baseUrl, token, false);
+      this._setTopUpState(baseUrl, token, "settled_cleanup_pending");
+      // Write the known outcome before deleting it. A restart after a failed
+      // deletion must retry cleanup, not redeem the same proofs again.
       await this.storageAdapter.flush?.();
+      this.storageAdapter.removeXcashuToken(baseUrl, token);
+      await this.storageAdapter.flush?.();
+      this._rememberTopUpState(baseUrl, token);
     } catch (error) {
-      if (!wasDispatched) {
-        // No provider mutation and the wallet has the proofs again. Do not
-        // recreate a payment quarantine for an unsent local storage failure.
-        this.logger.error("Could not durably clear unsent top-up token", error);
-        return;
-      }
-      // The payment/recovery already settled. Keep funding closed until the
-      // ledger can be reconciled; do not re-submit or try to receive again.
+      // Keep the in-process barrier even if restoring or persisting the ledger
+      // fails too. The next sweep must retry cleanup without another receive.
       try {
         this.storageAdapter.addXcashuToken(baseUrl, token);
-        this._setTopUpPending(baseUrl, token, true);
+        this._setTopUpState(baseUrl, token, "settled_cleanup_pending");
         await this.storageAdapter.flush?.();
+        this._forgetDurableTopUpState(baseUrl, token, "settled_cleanup_pending");
       } catch (restoreError) {
-        this.logger.error("Could not restore pending top-up ledger entry", restoreError);
+        this.logger.error("Could not restore settled top-up ledger entry", restoreError);
       }
       this.logger.error("Could not durably clear settled top-up", error);
-      throw new ProviderTopUpUnresolvedError(baseUrl, requestId);
+      if (wasDispatched) throw new ProviderTopUpUnresolvedError(baseUrl, requestId);
     }
   }
 
-  /** Recover a pending deposit without racing its in-flight POST. */
+  /** Operator-only: call after independently confirming this exact deposit settled. */
+  reconcileSettledTopUp(baseUrl: string, token: string): Promise<void> {
+    return this._settleTopUp(baseUrl, async () => {
+      if (this.getTopUpRecoveryState(baseUrl, token)) {
+        await this._clearSettledTopUp(baseUrl, token);
+      }
+    });
+  }
+
+  /** Recover a top-up, or finish its ledger cleanup, without racing dispatch. */
   recoverPendingTopUp(baseUrl: string, token: string): Promise<{ success: boolean; message?: string }> {
     return this._settleTopUp(baseUrl, async () => {
-      const entry = this.storageAdapter.getXcashuTokensForBaseUrl(baseUrl).find(row => row.token === token);
-      if (!entry?.topUpPending) return { success: false, message: "Top-up recovery is no longer pending" };
+      const state = this.getTopUpRecoveryState(baseUrl, token);
+      if (!state) return { success: false, message: "Top-up recovery is no longer pending" };
+      if (state === "settled_cleanup_pending") {
+        await this._clearSettledTopUp(baseUrl, token);
+        return { success: true };
+      }
       const received = await this.cashuSpender.receiveToken(token, false);
       if (received.success) await this._clearSettledTopUp(baseUrl, token);
       return received;
     });
   }
 
-  /** Abort funding while the durable ledger still owns a potentially settled top-up. */
+  /** Abort funding while the ledger still owns a possibly submitted or unflushed top-up. */
   assertNoUnresolvedTopUp(baseUrl: string): void {
     const ledger = this.storageAdapter.getXcashuTokensForBaseUrl?.(baseUrl) ?? [];
-    const local = pendingTopUps.get(this.storageAdapter)?.get(walletEndpointBaseUrl(baseUrl));
-    if (ledger.some(entry => entry.topUpPending || local?.has(entry.token))) {
+    const local = topUpStates.get(this.storageScope)?.get(walletEndpointBaseUrl(baseUrl));
+    const blocksFunding = (state?: TopUpRecoveryState) => state === "pending" || state === "settled_cleanup_pending";
+    if ([...(local?.values() ?? [])].some(blocksFunding) ||
+        ledger.some(entry => blocksFunding(this.getTopUpRecoveryState(baseUrl, entry.token)))) {
       throw new ProviderTopUpUnresolvedError(baseUrl);
     }
   }
 
   private _settleTopUp<T>(baseUrl: string, run: () => Promise<T>): Promise<T> {
-    let queues = topUpSettlements.get(this.walletAdapter);
-    if (!queues) topUpSettlements.set(this.walletAdapter, queues = new Map());
     const key = walletEndpointBaseUrl(baseUrl);
-    const operation = (queues.get(key) ?? Promise.resolve()).then(run);
-    const tail = operation.catch(() => {});
-    queues.set(key, tail);
-    void tail.then(() => { if (queues.get(key) === tail) queues.delete(key); });
-    return operation;
+    const queue = <S extends object>(
+      registry: WeakMap<S, Map<string, Promise<unknown>>>, scope: S, settle: () => Promise<T>
+    ): Promise<T> => {
+      let queues = registry.get(scope);
+      if (!queues) registry.set(scope, queues = new Map());
+      const operation = (queues.get(key) ?? Promise.resolve()).then(settle);
+      const tail = operation.catch(() => {});
+      queues.set(key, tail);
+      void tail.then(() => { if (queues.get(key) === tail) queues.delete(key); });
+      return operation;
+    };
+    // Retain wallet-wide batching/ordering and also coordinate wrappers over
+    // the same credential store when their wallet adapters differ.
+    return queue(topUpSettlementsByWallet, this.walletAdapter,
+      () => queue(topUpSettlementsByStore, this.storageScope, run));
   }
 
   /** Ensure available balance for automatic inference funding. Manual topUp stays additive. */
@@ -1229,7 +1279,7 @@ export class BalanceManager {
         excludeMints: [...excludeMints, ...rateLimited],
         signal: options.signal,
         maxDepositSats: options.maxDepositSats,
-      });
+      }, true);
 
       if (!tokenResult.success || !tokenResult.token) {
         return {
@@ -1250,8 +1300,9 @@ export class BalanceManager {
       // outcome is known, so a refund sweep can still recover it when both the
       // top-up and the direct recovery below fail.
       this.storageAdapter.addXcashuToken(baseUrl, cashuToken);
-      this._setTopUpPending(baseUrl, cashuToken, true);
+      this._setTopUpState(baseUrl, cashuToken, "pending");
       await this.storageAdapter.flush?.();
+      this._forgetDurableTopUpState(baseUrl, cashuToken, "pending");
 
       dispatchPossible = true;
       const topUpResult = await this._postTopUp(baseUrl, apiKey, cashuToken);
@@ -1339,8 +1390,9 @@ export class BalanceManager {
         } else {
           // Keep a recovery owner, but this token cannot have reached the node.
           try {
-            this._setTopUpPending(baseUrl, cashuToken, false);
+            this._setTopUpState(baseUrl, cashuToken, "unsent");
             await this.storageAdapter.flush?.();
+            this._forgetDurableTopUpState(baseUrl, cashuToken, "unsent");
           } catch (storageError) {
             this.logger.error("Could not persist the unsent top-up state", storageError);
           }
@@ -1353,16 +1405,18 @@ export class BalanceManager {
   }
 
   async createProviderToken(
-    options: CreateProviderTokenOptions
+    options: CreateProviderTokenOptions,
+    forTopUp = false
   ): Promise<ProviderTokenResult> {
     return runWalletSend(this.walletAdapter, () => {
       throwIfFundingAborted(options.signal);
-      return this._createProviderToken(options);
+      return this._createProviderToken(options, forTopUp);
     });
   }
 
   private async _createProviderToken(
-    options: CreateProviderTokenOptions
+    options: CreateProviderTokenOptions,
+    forTopUp: boolean
   ): Promise<ProviderTokenResult> {
     const {
       mintUrl,
@@ -1441,7 +1495,7 @@ export class BalanceManager {
       return this._createProviderToken({
         ...options,
         retryCount: retryCount + 1,
-      });
+      }, forTopUp);
     }
 
     if (totalMintBalance < adjustedAmount) {
@@ -1551,9 +1605,12 @@ export class BalanceManager {
           async (sentToken) => {
             this.storageAdapter.addXcashuToken(baseUrl, sentToken);
             try {
+              if (forTopUp) this._setTopUpState(baseUrl, sentToken, "unsent");
               await this.storageAdapter.flush?.();
+              if (forTopUp) this._forgetDurableTopUpState(baseUrl, sentToken, "unsent");
             } catch (error) {
               // The wallet keeps its own copy when this rejects.
+              if (forTopUp) this._rememberTopUpState(baseUrl, sentToken);
               this.storageAdapter.removeXcashuToken(baseUrl, sentToken);
               throw error;
             }

@@ -157,15 +157,20 @@ do not replay a chargeable action solely because no response was received,
 and retain unresolved refund/recovery state. A gated refund is not guaranteed
 recovery. An unrecovered, possibly submitted top-up raises
 `ProviderTopUpUnresolvedError` and blocks another automatic deposit to the
-same provider. The built-in store persists this marker across restarts;
-custom `StorageAdapter`s must implement `setXcashuTopUpPending` and persist
-`XCashuTokenEntry.topUpPending` for equivalent restart protection. Do not
-clear the marker merely because the client timed out. If the provider did
-credit a deposit but its reply was lost, the mint cannot return those spent
-proofs. The SDK cannot infer the settlement of a specific deposit from an
-aggregate key balance: reconcile the exact deposit with the operator before
-removing its outgoing record and flushing storage. Until then the quarantine
-can persist indefinitely.
+same provider. The built-in store distinguishes unsent top-ups (recover
+from the mint without blocking new deposits), possibly submitted top-ups
+(recover from the mint while funding stays blocked), and settled top-ups
+whose ledger deletion needs to be retried (cleanup only, no new mint receive).
+Custom `StorageAdapter`s need `setXcashuTopUpState`, persisted
+`XCashuTokenEntry.topUpState`, and `flush()` for equivalent restart protection.
+Do not clear a pending marker merely because the client timed out. If the
+provider did credit a deposit but its reply was lost, the mint cannot return
+those spent proofs. The SDK cannot infer settlement of a specific deposit from
+an aggregate key balance. Once you have independently confirmed the exact
+deposit settled, use
+`await client.getBalanceManager().reconcileSettledTopUp(baseUrl, token)` to
+remove its record, flush storage, and release the funding block on that client.
+Until then the quarantine can persist indefinitely.
 
 On an SDK response, `response.attestation` optionally carries the locally
 recorded `bundle_sha256`, `policy_sha256`, and `channel_spki_sha256`. The SDK
@@ -272,12 +277,12 @@ the hydrated value, and payments remain blocked until persistence succeeds.
 
 The `xcashuTokens` list is the outgoing-token ledger. It holds temporary wallet
 handover copies and top-up tokens, plus provider IOUs left by older clients that
-used the removed per-request `X-Cashu` mode. Refund sweeps treat these entries
-through the same recovery path; there is no token-purpose field yet. **The
-client does not automatically sweep this list.** Use
-`client.getCashuSpender().refundXcashuTokens(mintUrl)` for the ledger or
-`client.getCashuSpender().refundProviders(mintUrl)` for API keys. Take the
-spender from the already-configured client so it keeps that client's transport.
+used the removed per-request `X-Cashu` mode. **The client does not automatically
+sweep this list.** Use `client.getCashuSpender().refundXcashuTokens(mintUrl)`
+for the ledger, `client.getCashuSpender().recoverCachedReceiveTokens()` for
+already-cached payouts, and `client.getCashuSpender().refundProviders(mintUrl)`
+for API keys. Take the spender from the already-configured client so it keeps
+that client's transport.
 **Pins are per client, not a policy persisted in the credential store.**
 Do not run recovery sweeps concurrently with active payments. Alternate-mint
 top-up retries require successful recovery of the first token.

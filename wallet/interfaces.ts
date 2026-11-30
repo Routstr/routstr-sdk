@@ -95,12 +95,16 @@ export interface ChildKeyEntry {
   createdAt: number;
 }
 
+export type TopUpRecoveryState = "unsent" | "pending" | "settled_cleanup_pending";
+
 export interface XCashuTokenEntry {
   baseUrl: string;
   token: string;
   createdAt: number;
   tryCount: number;
-  /** This token may already have been credited by a top-up. */
+  /** Top-up recovery state; absent on legacy X-Cashu claims and bootstrap handovers. */
+  topUpState?: TopUpRecoveryState;
+  /** @deprecated Compatibility for old persisted rows and storage adapters. */
   topUpPending?: true;
 }
 
@@ -223,7 +227,10 @@ export interface StorageAdapter {
   /** Add an xcashu token for a baseUrl */
   addXcashuToken(baseUrl: string, token: string): void;
 
-  /** Tag the persisted token before dispatch. Clear only when no dispatch was possible. */
+  /** Persist the recovery state of an existing outgoing top-up token. */
+  setXcashuTopUpState?(baseUrl: string, token: string, state: TopUpRecoveryState): void;
+
+  /** @deprecated Implement setXcashuTopUpState for durable recovery classification. */
   setXcashuTopUpPending?(baseUrl: string, token: string, pending: boolean): void;
 
   /** Remove an xcashu token */

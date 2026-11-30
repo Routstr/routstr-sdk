@@ -10,6 +10,7 @@ import {
   createMemoryDriver,
   createSdkStore,
   createStorageAdapterFromStore,
+  SDK_STORAGE_KEYS,
 } from "../../storage";
 import { BalanceManager, ProviderTopUpUnresolvedError } from "../../wallet/BalanceManager";
 import { CashuSpender } from "../../wallet/CashuSpender";
@@ -41,7 +42,7 @@ async function fixture(fetchImpl: ProviderFetch, recovered = true) {
   };
   storage.setApiKey(BASE, KEY);
   const manager = new BalanceManager(wallet, storage, undefined, undefined, undefined, () => fetchImpl);
-  return { manager, storage, wallet, viewOnDisk };
+  return { manager, storage, wallet, viewOnDisk, store: sdk.store, driver };
 }
 
 afterEach(() => {
@@ -131,6 +132,18 @@ describe("wallet provider transport", () => {
     expect(wallet.receiveToken).toHaveBeenCalledWith(TOPUP);
     await storage.flush!();
     expect((await viewOnDisk()).getXcashuTokensForBaseUrl(BASE).map(row => row.token)).toEqual(recovered ? [] : [TOPUP]);
+    if (!recovered) {
+      const restarted = await viewOnDisk();
+      expect(restarted.getXcashuTokensForBaseUrl(BASE)).toMatchObject([{ token: TOPUP, topUpState: "unsent" }]);
+      const provider = vi.fn(async () => { throw error; });
+      const next = new BalanceManager(wallet, restarted, undefined, undefined, undefined, () => provider);
+      expect(() => next.assertNoUnresolvedTopUp(BASE)).not.toThrow();
+      vi.mocked(wallet.receiveToken).mockResolvedValueOnce({ success: true, amount: 10, unit: "sat" });
+      await expect(new CashuSpender(wallet, restarted, undefined, next).refundXcashuTokens(MINT)).resolves.toMatchObject([{ success: true }]);
+      expect(provider).not.toHaveBeenCalled();
+      expect((await viewOnDisk()).getXcashuTokensForBaseUrl(BASE)).toEqual([]);
+    }
+
   });
 
   it.each([false, true])("rolls back only a new refund marker after pre-write failure (preexisting=%s)", async (preexisting) => {
@@ -239,7 +252,8 @@ describe("wallet provider transport", () => {
       await secondWait;
       throw new Error("lost claim response");
     });
-    const peer = new BalanceManager(t.wallet, t.storage, undefined, undefined, undefined, () => nextFetch);
+    const peerStorage = createStorageAdapterFromStore(t.store);
+    const peer = new BalanceManager({ ...t.wallet }, peerStorage, undefined, undefined, undefined, () => nextFetch);
     const first = t.manager.refundApiKey(REFUND_OPTIONS);
     await firstStarted;
     const second = peer.refundApiKey(REFUND_OPTIONS);
@@ -298,7 +312,96 @@ describe("wallet provider transport", () => {
     expect(post).toHaveBeenCalledOnce();
     expect(t.wallet.sendToken).toHaveBeenCalledOnce();
     expect(t.wallet.receiveToken).not.toHaveBeenCalled();
-    expect((await t.viewOnDisk()).getXcashuTokensForBaseUrl(BASE)).toMatchObject([{ topUpPending: true }]);
+    const restarted = await t.viewOnDisk();
+    expect(restarted.getXcashuTokensForBaseUrl(BASE)).toMatchObject([{ topUpState: "settled_cleanup_pending" }]);
+    const other = new BalanceManager(t.wallet, restarted, undefined, undefined, undefined, () => post);
+    expect(() => other.assertNoUnresolvedTopUp(BASE)).toThrow(ProviderTopUpUnresolvedError);
+    const spender = new CashuSpender(t.wallet, restarted, undefined, other);
+    await expect(spender.refundXcashuTokens(MINT)).resolves.toMatchObject([{ success: true }]);
+    expect(post).toHaveBeenCalledOnce();
+    expect(t.wallet.receiveToken).not.toHaveBeenCalled();
+    expect((await t.viewOnDisk()).getXcashuTokensForBaseUrl(BASE)).toEqual([]);
+  });
+
+  it("holds the settled cleanup barrier until deletion reaches storage", async () => {
+    const provider = vi.fn(async () => Response.json({}));
+    const t = await fixture(provider);
+    let entered!: () => void;
+    let release!: () => void;
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    const wait = new Promise<void>(resolve => { release = resolve; });
+    const flush = t.storage.flush!.bind(t.storage);
+    vi.spyOn(t.storage, "flush").mockImplementation(async () => {
+      if (!t.storage.getXcashuTokensForBaseUrl(BASE).length) {
+        entered();
+        await wait;
+      }
+      await flush();
+    });
+    const settling = t.manager.topUp(TOPUP_OPTIONS);
+    await started;
+    const peer = new BalanceManager({ ...t.wallet }, createStorageAdapterFromStore(t.store));
+    try {
+      expect(t.storage.getXcashuTokensForBaseUrl(BASE)).toEqual([]);
+      expect(() => peer.assertNoUnresolvedTopUp(BASE)).toThrow(ProviderTopUpUnresolvedError);
+    } finally {
+      release();
+    }
+    await expect(settling).resolves.toMatchObject({ success: true });
+    expect(() => peer.assertNoUnresolvedTopUp(BASE)).not.toThrow();
+  });
+
+  it.each([false, true])("sweeps pending top-ups with legacy adapter fallback (boolean setter=%s)", async oldSetter => {
+    const provider = vi.fn(async () => { throw new Error("lost deposit response"); });
+    const t = await fixture(provider, false);
+    const { setXcashuTopUpState: _state, setXcashuTopUpPending, ...legacy } = t.storage;
+    const storage = oldSetter ? { ...legacy, setXcashuTopUpPending } : legacy;
+    const manager = new BalanceManager(t.wallet, storage, undefined, undefined, undefined, () => provider);
+    await expect(manager.topUp(TOPUP_OPTIONS)).rejects.toBeInstanceOf(ProviderTopUpUnresolvedError);
+    const spender = new CashuSpender(t.wallet, storage, undefined, manager);
+    await expect(spender.refundXcashuTokens(MINT)).resolves.toMatchObject([{ success: false }]);
+    expect(provider).toHaveBeenCalledOnce();
+    expect(() => manager.assertNoUnresolvedTopUp(BASE)).toThrow(ProviderTopUpUnresolvedError);
+    vi.mocked(t.wallet.receiveToken).mockResolvedValueOnce({ success: true, amount: 10, unit: "sat" });
+    await expect(spender.refundXcashuTokens(MINT)).resolves.toMatchObject([{ success: true }]);
+    expect(() => manager.assertNoUnresolvedTopUp(BASE)).not.toThrow();
+    expect(provider).toHaveBeenCalledOnce();
+  });
+
+  it.each([false, true])("releases the live funding block after operator reconciliation (legacy adapter=%s)", async legacyAdapter => {
+    const provider = vi.fn(async () => { throw new Error("lost deposit response"); });
+    const t = await fixture(provider, false);
+    const { setXcashuTopUpState: _state, setXcashuTopUpPending: _pending, ...legacy } = t.storage;
+    const storage = legacyAdapter ? legacy : t.storage;
+    const manager = new BalanceManager(t.wallet, storage, undefined, undefined, undefined, () => provider);
+    await expect(manager.topUp(TOPUP_OPTIONS)).rejects.toBeInstanceOf(ProviderTopUpUnresolvedError);
+    expect(() => manager.assertNoUnresolvedTopUp(BASE)).toThrow(ProviderTopUpUnresolvedError);
+    if (legacyAdapter) {
+      await manager.reconcileSettledTopUp(BASE, TOPUP);
+    } else {
+      const operator = createStorageAdapterFromStore(t.store);
+      operator.removeXcashuToken(BASE, TOPUP);
+      await operator.flush!();
+    }
+    expect(() => manager.assertNoUnresolvedTopUp(BASE)).not.toThrow();
+    expect((await t.viewOnDisk()).getXcashuTokensForBaseUrl(BASE)).toEqual([]);
+    expect(t.wallet.receiveToken).toHaveBeenCalledOnce(); // only the first attempt
+    expect(provider).toHaveBeenCalledOnce();
+  });
+
+  it("reads the old persisted boolean marker as pending", async () => {
+    const provider = vi.fn(async () => new Response());
+    const t = await fixture(provider, false);
+    await t.driver.setItem(SDK_STORAGE_KEYS.XCASHU_TOKENS, { [`${BASE}/`]: [
+      { baseUrl: `${BASE}/`, token: TOPUP, createdAt: Date.now(), tryCount: 0, topUpPending: true },
+    ] });
+    const storage = await t.viewOnDisk();
+    const manager = new BalanceManager(t.wallet, storage, undefined, undefined, undefined, () => provider);
+    expect(() => manager.assertNoUnresolvedTopUp(BASE)).toThrow(ProviderTopUpUnresolvedError);
+    const spender = new CashuSpender(t.wallet, storage, undefined, manager);
+    await expect(spender.refundXcashuTokens(MINT)).resolves.toMatchObject([{ success: false }]);
+    expect(t.wallet.receiveToken).toHaveBeenCalledWith(TOPUP);
+    expect(provider).not.toHaveBeenCalled();
   });
 
   it("does not consume a legacy refund retry when attestation prevented dispatch", async () => {

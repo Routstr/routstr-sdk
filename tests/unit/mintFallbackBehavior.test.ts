@@ -155,14 +155,14 @@ describe("BalanceManager request-scoped mint selection", () => {
       baseUrl: PROVIDER,
       amount: 10,
       excludeMints: [],
-    });
+    }, true);
     expect(createTokenSpy).toHaveBeenNthCalledWith(2, {
       signal: expect.any(AbortSignal),
       mintUrl: MINT_A,
       baseUrl: PROVIDER,
       amount: 10,
       excludeMints: [MINT_A],
-    });
+    }, true);
   });
 
   it("retries a topup rejected as untrusted_mint with that mint excluded", async () => {
@@ -208,7 +208,7 @@ describe("BalanceManager request-scoped mint selection", () => {
       baseUrl: PROVIDER,
       amount: 10,
       excludeMints: [MINT_A],
-    });
+    }, true);
   });
 
   it("retries a rate-limited topup with the throttled mint excluded", async () => {
@@ -256,7 +256,7 @@ describe("BalanceManager request-scoped mint selection", () => {
       baseUrl: PROVIDER,
       amount: 10,
       excludeMints: [MINT_A],
-    });
+    }, true);
 
     createTokenSpy.mockResolvedValueOnce({ success: true, token: "token-b2", selectedMintUrl: MINT_B });
     postSpy.mockResolvedValueOnce({ success: true });
@@ -267,7 +267,7 @@ describe("BalanceManager request-scoped mint selection", () => {
       baseUrl: PROVIDER,
       amount: 10,
       excludeMints: [MINT_A],
-    });
+    }, true);
   });
 });
 

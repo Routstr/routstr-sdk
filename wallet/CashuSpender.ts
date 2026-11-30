@@ -584,15 +584,13 @@ export class CashuSpender {
       if (excludedUrls.has(baseUrl)) continue;
 
       for (const xcashuToken of tokens) {
+        const isTopUp = this.balanceManager?.getTopUpRecoveryState?.(baseUrl, xcashuToken.token) ??
+          xcashuToken.topUpState ?? xcashuToken.topUpPending;
         try {
-          if (xcashuToken.topUpPending) {
-            // These proofs were submitted to wallet/topup, not to the legacy
-            // X-Cashu payment flow. A missing legacy refund (or a mint saying
-            // the proofs were spent) cannot tell us whether the key was credited.
-            // Keep the funding quarantine unless we actually receive the proofs.
+          if (isTopUp) {
             const received = this.balanceManager
               ? await this.balanceManager.recoverPendingTopUp(baseUrl, xcashuToken.token)
-              : { success: false, message: "BalanceManager required for pending top-up recovery" };
+              : { success: false, message: "BalanceManager required for top-up recovery" };
             results.push({ baseUrl, token: xcashuToken.token, success: received.success, error: received.message });
             continue;
           }
@@ -788,7 +786,7 @@ export class CashuSpender {
             );
           }
         } catch (error) {
-          if (xcashuToken.topUpPending || error instanceof ProviderPrewriteError) {
+          if (isTopUp || error instanceof ProviderPrewriteError) {
             // No legacy claim was dispatched. Keep the existing recovery owner.
             results.push({ baseUrl, token: xcashuToken.token, success: false,
               error: error instanceof Error ? error.message : String(error) });

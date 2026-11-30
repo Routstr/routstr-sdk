@@ -40,12 +40,7 @@ export interface SdkStorageState {
     validityDate?: number;
     createdAt: number;
   }>;
-  xcashuTokens: Record<string, Array<{
-    baseUrl: string;
-    token: string;
-    createdAt: number;
-    tryCount: number;
-  }>>;
+  xcashuTokens: Record<string, import("../wallet/interfaces").XCashuTokenEntry[]>;
   modelIdMappingsEvent: import("applesauce-core/helpers").NostrEvent | null;
   modelPathWhitelistEvent: import("applesauce-core/helpers").NostrEvent | null;
   modelIdMappings: import("../core/modelMappings").ModelIdMappings | null;
