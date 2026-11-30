@@ -249,8 +249,8 @@ export interface ModelProviderPrice {
    *  where `pictureSats` is set. */
   cost: number;
   /** For a model that only makes pictures: sats for one picture at its
-   *  default size and quality, which is then `cost`. The basket fields still
-   *  describe tokens. */
+   *  default size and quality, which is then `cost`. This is not a quote for
+   *  a request that chooses different options. The basket fields describe tokens. */
   pictureSats?: number;
   /** The rates the cost was computed from, with provenance. */
   rates: CostRates;
@@ -829,14 +829,27 @@ function pictureTierUsd(book: any, body: Record<string, unknown>): number {
   return book.max_usd;
 }
 
+function isPictureOnly(model: Model): boolean {
+  const outputs = model.architecture?.output_modalities;
+  return outputs?.length === 1 && outputs[0] === "image";
+}
+
+function positiveImageRate(rate: unknown): rate is number {
+  return typeof rate === "number" && Number.isFinite(rate) && rate > 0;
+}
+
+function advertisedPictureSats(pricing: ModelPathSatsPricing | undefined): number | undefined {
+  if (positiveImageRate(pricing?.image_output)) return pricing.image_output;
+  if (positiveImageRate(pricing?.image)) return pricing.image;
+  return undefined;
+}
+
 function pictureHoldSats(
   model: Model,
   body: Record<string, unknown>
 ): number | undefined {
-  const outputs = model.architecture?.output_modalities;
-  const ceiling = (model.sats_pricing as any)?.image_output;
-  if (outputs?.length !== 1 || outputs[0] !== "image" || !(ceiling > 0))
-    return undefined;
+  const ceiling = model.sats_pricing?.image_output;
+  if (!isPictureOnly(model) || !positiveImageRate(ceiling)) return undefined;
   if (PICTURE_REFERENCE_FIELDS.some((field) => body[field])) return undefined;
 
   let perPicture = ceiling;
@@ -876,18 +889,41 @@ function pictureHoldSats(
   );
 }
 
-/**
- * What one picture from a model that only makes pictures costs on a route,
- * for ranking: its default step, else, on a route with no `image_output`, the
- * per-picture price nodes listed as `sats_pricing.image` before image books.
- * An unpriced route ranks last, not as free. Undefined for any other model.
- */
+/** Core only checks the `n` descriptor for a default, single-picture request. */
+interface PictureEndpointBook {
+  max_usd?: number;
+  parameters?: { n?: { type?: string; min?: number; max?: number } };
+}
+
+/** Quote one default picture for ranking, not the hold for a specific request. */
 function pictureQuoteSats(model: Model): number | undefined {
-  const outputs = model.architecture?.output_modalities;
-  if (outputs?.length !== 1 || outputs[0] !== "image") return undefined;
-  const pricing = model.sats_pricing as any;
-  const listed = pricing?.image_output > 0 ? undefined : pricing?.image;
-  return pictureHoldSats(model, {}) ?? (listed > 0 ? listed : Infinity);
+  if (!isPictureOnly(model)) return undefined;
+  const ceiling = advertisedPictureSats(model.sats_pricing);
+  if (ceiling === undefined) return Infinity;
+  const book = (model as any).image_pricing;
+  if (!positiveImageRate(book?.max_usd)) return ceiling;
+
+  // OpenRouter's model-level book mirrors the dearest endpoint. Core picks
+  // the cheapest eligible endpoint and uses the model ceiling's sats/USD rate.
+  const endpoints = Object.values<PictureEndpointBook>(book.endpoints ?? {});
+  if (endpoints.length > 0) {
+    let cheapestUsd = Infinity;
+    for (const endpoint of endpoints) {
+      if (!positiveImageRate(endpoint?.max_usd)) continue;
+      const n = endpoint.parameters?.n;
+      if (n !== undefined && !(n?.type === "range" &&
+        typeof n.min === "number" && typeof n.max === "number" &&
+        n.min <= 1 && n.max >= 1)) continue;
+      cheapestUsd = Math.min(cheapestUsd, endpoint.max_usd);
+    }
+    return ceiling * (cheapestUsd / book.max_usd);
+  }
+
+  if (positiveImageRate(model.sats_pricing?.image_output)) {
+    return pictureHoldSats(model, {}) ?? Infinity;
+  }
+  // Older nodes used `image` as the ceiling even when publishing tiers.
+  return ceiling * (pictureTierUsd(book, {}) / book.max_usd);
 }
 
 /**
@@ -1780,10 +1816,14 @@ export class ProviderManager {
           if (pathId && this.isOnCooldown(baseUrl, modelId, pathId)) continue;
           const satsPricing = resolved.satsPricing[i];
           // Automatic pins require the route's own usable rates, never model
-          // or sibling-route pricing. Zero rates are valid advertised prices.
-          if (!satsPricing || !hasUsableTokenRates(satsPricing)) continue;
-          const cost = estimateCost(satsPricing, WARM_COST_BASKET).total;
-          if (!Number.isFinite(cost) || cost < 0) continue;
+          // or sibling-route pricing (including the aggregate image book).
+          if (!satsPricing) continue;
+          const cost = isPictureOnly(model)
+            ? advertisedPictureSats(satsPricing)
+            : hasUsableTokenRates(satsPricing)
+              ? estimateCost(satsPricing, WARM_COST_BASKET).total
+              : undefined;
+          if (cost === undefined || !Number.isFinite(cost) || cost < 0) continue;
           routes.push({
             candidate: { baseUrl, selector, satsPricing, model, cost },
             routeIndex: i,
@@ -1963,13 +2003,10 @@ export class ProviderManager {
       const match = findModelForId(models, modelId, this.getModelIdMappings());
       if (!match?.sats_pricing) continue;
 
-      // A route whose only published rates are not prices (NaN, ±inf,
-      // negative) cannot be ranked on: a negative one wins every comparison
-      // and a NaN poisons the sort.
-      if (!hasUsableTokenRates(match.sats_pricing)) continue;
+      const pictureSats = pictureQuoteSats(match);
+      if (pictureSats === undefined && !hasUsableTokenRates(match.sats_pricing)) continue;
 
       const breakdown = estimateCost(match.sats_pricing, basket);
-      const pictureSats = pictureQuoteSats(match);
 
       results.push({
         baseUrl,

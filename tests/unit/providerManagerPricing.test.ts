@@ -775,6 +775,62 @@ describe("ProviderManager", () => {
       expect(ranking.map((r) => r.cost)).toEqual(ranking.map((r) => r.pictureSats));
     });
 
+    it("ranks a legacy image ceiling by its book's default tier", () => {
+      const manager = new ProviderManager(createRegistry({
+        getCachedModels: () => ({
+          "https://flat.example.com/": [makeModel({
+            architecture: { output_modalities: ["image"] } as Model["architecture"],
+            sats_pricing: { image: 50 } as Model["sats_pricing"],
+          })],
+          "https://venice.example.com/": [makeModel({
+            architecture: { output_modalities: ["image"] },
+            sats_pricing: { prompt: 0, completion: 0, image: 100 },
+            image_pricing: {
+              max_usd: 1,
+              default_resolution: "1K",
+              tiers: [{ resolution: "1K", usd: 0.2 }],
+            },
+          } as unknown as Partial<Model>)],
+        }),
+      }));
+
+      const ranking = manager.getProviderPriceRankingForModel("gpt-4o-mini");
+      expect(ranking.map(({ baseUrl, pictureSats }) => [baseUrl, pictureSats])).toEqual([
+        ["https://venice.example.com/", 20],
+        ["https://flat.example.com/", 50],
+      ]);
+    });
+
+    it("quotes the cheapest OpenRouter endpoint that accepts a default picture", () => {
+      const manager = new ProviderManager(createRegistry({
+        getCachedModels: () => ({
+          "https://flat.example.com/": [makeModel({
+            architecture: { output_modalities: ["image"] } as Model["architecture"],
+            sats_pricing: { prompt: 0, completion: 0, image_output: 50 } as Model["sats_pricing"],
+          })],
+          "https://openrouter.example.com/": [makeModel({
+            architecture: { output_modalities: ["image"] },
+            sats_pricing: { prompt: 0, completion: 0, image_output: 100 },
+            image_pricing: {
+              max_usd: 1,
+              unit: "image",
+              endpoints: {
+                batchOnly: { max_usd: 0.1, parameters: { n: { type: "range", min: 2, max: 4 } } },
+                cheap: { max_usd: 0.2, parameters: { n: { type: "range", min: 1, max: 4 } } },
+                expensive: { max_usd: 1 },
+              },
+            },
+          } as unknown as Partial<Model>)],
+        }),
+      }));
+
+      const ranking = manager.getProviderPriceRankingForModel("gpt-4o-mini");
+      expect(ranking.map(({ baseUrl, pictureSats }) => [baseUrl, pictureSats])).toEqual([
+        ["https://openrouter.example.com/", 20],
+        ["https://flat.example.com/", 50],
+      ]);
+    });
+
     it("picks the same provider the price ranking puts first", () => {
       const registry = createRegistry({
         getCachedModels: () => ({
@@ -1749,6 +1805,33 @@ describe("ProviderManager", () => {
       });
       expect(excluded).toEqual([]);
       expect(fetch.mock.calls.length).toBe(callsAfterFirst);
+    });
+
+    it("ranks auto-pinned pictures by their own image prices, not token prices", async () => {
+      const registry = pathRegistry();
+      const catalogs = registry.getCachedModels();
+      for (const models of Object.values(catalogs)) {
+        models[0]!.architecture = { output_modalities: ["image"] } as Model["architecture"];
+        models[0]!.sats_pricing = { prompt: 0, completion: 0, image: 1 } as Model["sats_pricing"];
+      }
+      registry.getCachedModels = () => catalogs;
+      stubPathsFetch({
+        [NODE_A]: pricedPathsPayload([
+          [DEEPSEEK_SELECTOR, { prompt: 0, completion: 0, image_output: 100 }],
+          [FIREWORKS_SELECTOR, { image_output: 20 }],
+        ]),
+        [NODE_B]: pricedPathsPayload([
+          [FIREWORKS_SELECTOR, { prompt: 0, completion: 0 }],
+          [DEEPSEEK_SELECTOR, { image: 50 }],
+        ]),
+      });
+
+      const ranking = await new ProviderManager(registry).getModelPathProviderRanking(MODEL_ID);
+      expect(ranking.map(({ selector, cost }) => [selector, cost])).toEqual([
+        [FIREWORKS_SELECTOR, 20],
+        [DEEPSEEK_SELECTOR, 50],
+        [DEEPSEEK_SELECTOR, 100],
+      ]);
     });
 
     it("ranks whitelisted routes by their own warm-basket cost", async () => {
