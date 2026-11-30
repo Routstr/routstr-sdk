@@ -51,7 +51,13 @@ export interface EnclavaProviderConfig {
   timeoutMs?: number;
   /** Independent budget for proof retrieval and for each appraiser invocation. */
   proofTimeoutMs?: number;
-  /** Negative cache TTL; completed PASS results are never cached by this transport. */
+  /**
+   * Reuse a PASS for this many ms, only after a local re-appraisal at the end
+   * of the window also passes and the new socket presents the same SPKI.
+   * Default 30 s; `0` disables reuse; capped at 300 s.
+   */
+  ttlMs?: number;
+  /** Backoff for a rejected/inconclusive appraisal. Proof/HTTP 429 failures are never cached. */
   failureTtlMs?: number;
 }
 
@@ -287,6 +293,8 @@ export function createEnclavaProviderFetch(config: EnclavaProviderConfig): Provi
   const timeoutMs = duration(config.timeoutMs ?? 60_000, "request timeout", 1);
   const proofTimeoutMs = duration(config.proofTimeoutMs ?? DEFAULT_ENCLAVA_FETCH_TIMEOUT_MS, "proof timeout", 1);
   const failureTtlMs = duration(config.failureTtlMs ?? 5_000, "failure TTL", 0);
+  const ttlMs = Math.min(duration(config.ttlMs ?? 30_000, "attestation TTL", 0), 300_000);
+  let proofBackoff = false;
 
   const readVerifiedIdentity = () => {
     let identity: ReturnType<typeof resolveIdentity>;
@@ -315,9 +323,25 @@ export function createEnclavaProviderFetch(config: EnclavaProviderConfig): Provi
   const fetchProof: typeof fetch = async (input, init) => {
     const url = sameOriginUrl(input, origin);
     const signal = init?.signal ?? AbortSignal.timeout(proofTimeoutMs);
-    const socket = await openSocket(url, ca, signal);
-    return send(socket, url, { method: "GET", headers: { accept: new Headers(init?.headers).get("accept") ?? "" },
-      limit: MAX_ENCLAVA_PROOF_BUNDLE_BYTES, rejectRedirect: true }, signal);
+    const deadline = performance.now() + proofTimeoutMs;
+    for (let attempt = 1; ; attempt++) {
+      const socket = await openSocket(url, ca, signal);
+      const response = await send(socket, url, { method: "GET",
+        headers: { accept: new Headers(init?.headers).get("accept") ?? "" },
+        limit: MAX_ENCLAVA_PROOF_BUNDLE_BYTES, rejectRedirect: true }, signal);
+      if (response.status !== 429) return response;
+      void response.body?.cancel().catch(() => {});
+      if (attempt >= 3) return response;
+      const header = response.headers.get("retry-after");
+      const seconds = header === null ? NaN : Number(header);
+      const at = header !== null && Number.isFinite(seconds) ? Date.now() + seconds * 1000 : header === null ? NaN : Date.parse(header);
+      const retryAfter = Number.isFinite(at) ? Math.max(0, at - Date.now()) : undefined;
+      const delay = retryAfter ?? Math.min(5_000, 500 * 2 ** (attempt - 1)) + Math.floor(Math.random() * 250);
+      // Never sleep past the proof budget; surface the 429 instead of hanging.
+      if (performance.now() + delay >= deadline) return response;
+      proofBackoff = true;
+      await inTime(new Promise(resolve => setTimeout(resolve, delay)), signal);
+    }
   };
   const boundedAppraiser: EnclavaAppraiser = async input => {
     const deadline = performance.now() + proofTimeoutMs;
@@ -369,9 +393,9 @@ export function createEnclavaProviderFetch(config: EnclavaProviderConfig): Provi
       const spki = await inTime(spkiSha256FromPeerCertificate(cert), signal);
       const result = await inTime(attestEnclavaProvider({ origin, policy, channelSpkiSha256: spki,
         appraiser: boundedAppraiser, fetchImpl: fetchProof, timeoutMs: proofTimeoutMs,
-        // CE-v1 does not expose a verified earliest evidence expiry. Share
-        // concurrent work but require a fresh proof for subsequent requests.
-        ttlMs: 0, failureTtlMs, dedupeInFlight: true,
+        // Cache only after the local oracle probe at the end of the window
+        // also passes; the cache key includes this socket's SPKI.
+        ttlMs, failureTtlMs, probeExpiry: true, dedupeInFlight: true,
       }), signal);
       const appraisal = result.appraisal;
       if (appraisal.challenge_nonce !== result.challengeNonce || appraisal.target_origin !== origin ||
@@ -381,6 +405,19 @@ export function createEnclavaProviderFetch(config: EnclavaProviderConfig): Provi
             return found.length !== 1 || found[0].outcome !== "PASS" ||
               (id === "transport.tls_channel_spki" && (found[0].observed !== spki || found[0].expected !== spki));
           })) throw new Error("Enclava appraisal lacks the required bindings or passing checks");
+      // A 429 backoff can outlive the idle paid socket. Reopen and require the
+      // replacement to present the same attested peer key; never re-attest to a
+      // different channel silently.
+      if (proofBackoff && (socket.destroyed || !socket.writable || socket.readableEnded)) {
+        socket = await openSocket(url, ca, signal);
+        const replacement = socket.getPeerX509Certificate();
+        if (!replacement) throw new Error("TLS peer has no certificate");
+        const replacementSpki = await inTime(spkiSha256FromPeerCertificate(replacement), signal);
+        if (replacementSpki !== spki) {
+          throw new EnclavaProviderPrewriteError("ENCLAVA_CHANNEL_UNVERIFIED",
+            "TLS channel changed while the attestation was cached");
+        }
+      }
       const response = await send(socket, url, {
         method: outbound.method, headers: wireHeaders, body,
         rejectRedirect: (init?.redirect ?? (input instanceof Request ? input.redirect : undefined)) === "error",

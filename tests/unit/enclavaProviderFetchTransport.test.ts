@@ -285,14 +285,31 @@ describe("Enclava attested fetch over loopback TLS", () => {
       await new Promise(resolve => setImmediate(resolve));
       return pass(input);
     };
-    const providerFetch = createEnclavaProviderFetch(options());
+    const providerFetch = createEnclavaProviderFetch({ ...options(), ttlMs: 0 });
     await expect(providerFetch(`${origin}/v1/messages`, paid)).rejects.toBeInstanceOf(ProviderPrewriteError);
     expect(requests).toHaveLength(0);
     expect(proofs).toHaveLength(1);
     expect(connections).toHaveLength(2);
   });
 
-  it("shares concurrent appraisal despite one caller aborting, never caches completed PASS", async () => {
+  it("retries a rate-limited proof fetch before writing the paid request", async () => {
+    let attempt = 0;
+    replyProof = res => {
+      if (attempt++ === 0) {
+        res.writeHead(429, { "retry-after": "0" }).end();
+        return;
+      }
+      res.writeHead(200, { "content-type": ENCLAVA_PROOF_BUNDLE_MEDIA_TYPE });
+      res.end("proof fixture");
+    };
+    const providerFetch = createEnclavaProviderFetch({ ...options(), ttlMs: 0 });
+    const response = await providerFetch(`${origin}/v1/chat/completions`, paid);
+    expect(await response.text()).toBe("provider response");
+    expect(proofs).toHaveLength(2);
+    expect(requests).toHaveLength(1);
+  });
+
+  it("shares concurrent appraisal and reuses a probed PASS for the same peer key", async () => {
     const started = deferred();
     const finish = deferred();
     const first = new AbortController();
@@ -313,10 +330,12 @@ describe("Enclava attested fetch over loopback TLS", () => {
     finish.resolve();
     expect(await (await continued).text()).toBe("provider response");
     expect(requests).toHaveLength(1);
-    expect(appraiser).toHaveBeenCalledTimes(1);
+    // One appraisal for the request, one oracle probe at the end of the window.
+    expect(appraiser).toHaveBeenCalledTimes(2);
     expect(proofs).toHaveLength(1);
     expect(await (await providerFetch(`${origin}/v1/chat/completions`, paid)).text()).toBe("provider response");
-    expect(proofs).toHaveLength(2);
+    expect(proofs).toHaveLength(1);
+    expect(appraiser).toHaveBeenCalledTimes(2);
   });
 
   it("backoffs failed appraisal through per-request signals", async () => {

@@ -272,6 +272,45 @@ describe("attestEnclavaProvider", () => {
     expect(fetchImpl).toHaveBeenCalledTimes(2);
   });
 
+  it("caches a PASS only when the expiry probe at the end of the window also passes", async () => {
+    let nowMs = 1_000_000;
+    const now = () => nowMs;
+    const seen: number[] = [];
+    const appraiser: EnclavaAppraiser = async input => {
+      const at = input.context.now_unix_seconds as number;
+      seen.push(at);
+      return passingAppraisal({ verdict: at > 1_000 ? "FAIL" : "PASS" });
+    };
+    const fetchImpl = bundleFetch();
+    const options = { origin: ORIGIN, policy: POLICY, appraiser, fetchImpl, now, ttlMs: 2_000, probeExpiry: true };
+    await attestEnclavaProvider(options);
+    expect(seen).toEqual([1_000, 1_002]);
+    // Probe failed, so nothing was cached: the next call fetches and probes again.
+    await attestEnclavaProvider(options);
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(seen).toHaveLength(4);
+  });
+
+  it("reuses a PASS when both the appraisal and the expiry probe pass", async () => {
+    const now = () => 1_000_000;
+    const { appraiser, calls } = countingAppraiser();
+    const fetchImpl = bundleFetch();
+    const options = { origin: ORIGIN, policy: POLICY, appraiser, fetchImpl, now, ttlMs: 2_000, probeExpiry: true };
+    await attestEnclavaProvider(options);
+    expect(calls).toHaveLength(2);
+    await attestEnclavaProvider(options);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(calls).toHaveLength(2);
+  });
+
+  it("does not back off a rate-limited proof endpoint", async () => {
+    const fetchImpl = bundleFetch({ status: 429 });
+    const options = { origin: ORIGIN, policy: POLICY, appraiser: countingAppraiser().appraiser, fetchImpl, failureTtlMs: 5_000 };
+    await expect(attestEnclavaProvider(options)).rejects.toMatchObject({ code: "ENCLAVA_BUNDLE_UNAVAILABLE" });
+    await expect(attestEnclavaProvider(options)).rejects.toMatchObject({ code: "ENCLAVA_BUNDLE_UNAVAILABLE" });
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
   it("reports the current caller's shorter expiration on a cache hit", async () => {
     const { appraiser } = countingAppraiser();
     const fetchImpl = bundleFetch();

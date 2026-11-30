@@ -204,6 +204,12 @@ export interface EnclavaAttestOptions extends EnclavaFetchOptions {
   forceRefresh?: boolean;
   /** Join equivalent ongoing work even when both completed-result TTLs are zero. */
   dedupeInFlight?: boolean;
+  /**
+   * Before caching a PASS, ask the same appraiser again with
+   * `now_unix_seconds` at the end of the reuse window. Cache only if that
+   * second verdict is also PASS. Costs one extra local appraisal per miss.
+   */
+  probeExpiry?: boolean;
 }
 
 export interface EnclavaAttestation {
@@ -230,6 +236,9 @@ export interface EnclavaAttestation {
 type CacheEntry = {
   storedAt: number;
   expiresAt: number;
+  /** Monotonic expiry, immune to wall-clock steps; epoch fields stay for audit. */
+  storedMono: number;
+  expiresMono: number;
 } & ({ attestation: EnclavaAttestation } | { error: EnclavaAttestationError });
 
 const attestationCache = new Map<string, CacheEntry>();
@@ -662,10 +671,12 @@ export async function attestEnclavaProvider(
   const policySha256 = await enclavaSha256Hex(policyBytes);
   const appraiser = options.appraiser ?? defaultAppraiser();
   const clock = options.now ?? Date.now;
+  const monoClock = options.now ?? (typeof performance !== "undefined" ? () => performance.now() : Date.now);
   const ttlMs = options.ttlMs ?? DEFAULT_ENCLAVA_ATTESTATION_TTL_MS;
   const failureTtlMs = options.failureTtlMs ?? (ttlMs > 0 ? DEFAULT_FAILURE_TTL_MS : 0);
   const fetcher = options.fetchImpl ?? globalThis.fetch;
-  const input = { origin, policyBytes, policyJson, policySha256, observedSpki, options, appraiser, ttlMs };
+  const input = { origin, policyBytes, policyJson, policySha256, observedSpki, options, appraiser, ttlMs,
+    probeExpiry: options.probeExpiry === true };
   if (generation !== cacheGeneration || options.nonce !== undefined || options.signal ||
       (!options.dedupeInFlight && ttlMs <= 0 && failureTtlMs <= 0)) {
     return runAttestation(input);
@@ -675,13 +686,14 @@ export async function attestEnclavaProvider(
   const nowMs = clock();
   const cached = attestationCache.get(key);
   if (cached) {
-    if (options.forceRefresh || cached.expiresAt <= nowMs) {
+    const remaining = cached.expiresMono - monoClock();
+    if (options.forceRefresh || remaining <= 0) {
       attestationCache.delete(key);
     } else if (!("error" in cached) && cached.storedAt + ttlMs > nowMs && ttlMs > 0) {
       return structuredClone({ ...cached.attestation,
-        expiresAt: Math.min(cached.expiresAt, cached.storedAt + ttlMs),
+        expiresAt: Math.min(cached.expiresAt, clock() + ttlMs, clock() + Math.max(0, remaining)),
       });
-    } else if ("error" in cached && cached.storedAt + failureTtlMs > nowMs && failureTtlMs > 0) {
+    } else if ("error" in cached && cached.storedMono + failureTtlMs > monoClock() && failureTtlMs > 0) {
       throw copyAttestationError(cached.error);
     }
   }
@@ -692,16 +704,23 @@ export async function attestEnclavaProvider(
   let pending = inflightAttestations.get(inflightKey);
   if (!pending) {
     pending = runAttestation(input).then((attestation) => {
-      if (ttlMs > 0 && generation === cacheGeneration) {
-        storeAttestation(key, { attestation, storedAt: attestation.fetchedAt, expiresAt: attestation.expiresAt });
+      const effectiveTtlMs = attestation.expiresAt - attestation.fetchedAt;
+      if (effectiveTtlMs > 0 && generation === cacheGeneration) {
+        const mono = monoClock();
+        storeAttestation(key, { attestation, storedAt: attestation.fetchedAt, expiresAt: attestation.expiresAt,
+          storedMono: mono, expiresMono: mono + effectiveTtlMs });
       }
       return attestation;
     }, (error: unknown) => {
+      // Never back off a proof-endpoint failure (notably HTTP 429): retrying
+      // must reach the network again, and the caller applies bounded backoff.
       if (generation === cacheGeneration && failureTtlMs > 0 &&
           error instanceof EnclavaAttestationError &&
-          ["ENCLAVA_ATTESTATION_REJECTED", "ENCLAVA_ATTESTATION_INCONCLUSIVE", "ENCLAVA_BUNDLE_UNAVAILABLE"].includes(error.code)) {
+          ["ENCLAVA_ATTESTATION_REJECTED", "ENCLAVA_ATTESTATION_INCONCLUSIVE"].includes(error.code)) {
         const storedAt = clock();
-        storeAttestation(key, { error: copyAttestationError(error), storedAt, expiresAt: storedAt + failureTtlMs });
+        const mono = monoClock();
+        storeAttestation(key, { error: copyAttestationError(error), storedAt, expiresAt: storedAt + failureTtlMs,
+          storedMono: mono, expiresMono: mono + failureTtlMs });
       }
       throw error;
     }).finally(() => {
@@ -741,8 +760,9 @@ async function runAttestation(input: {
   options: EnclavaAttestOptions;
   appraiser: EnclavaAppraiser;
   ttlMs: number;
+  probeExpiry: boolean;
 }): Promise<EnclavaAttestation> {
-  const { origin, policyBytes, policyJson, policySha256, observedSpki, options, appraiser, ttlMs } = input;
+  const { origin, policyBytes, policyJson, policySha256, observedSpki, options, appraiser, ttlMs, probeExpiry } = input;
 
   const { bundle, nonce, challengeNonce } = await fetchEnclavaProofBundle(origin, {
     fetchImpl: options.fetchImpl,
@@ -842,6 +862,29 @@ async function runAttestation(input: {
     );
   }
 
+  let effectiveTtlMs = ttlMs;
+  if (ttlMs > 0 && probeExpiry) {
+    // The verifier is an oracle over now_unix_seconds: a second local PASS at
+    // the end of the window proves the certificate/CRL/revocation bounds still
+    // accept this bundle then, without another network fetch.
+    try {
+      const probe = await appraiser({
+        bundle: bundle.slice(),
+        policy: policyBytes.slice(),
+        policyJson,
+        context: { ...context, now_unix_seconds: Math.floor((fetchedAt + ttlMs) / 1000) },
+      });
+      const sameBinding = (probe?.challenge_nonce === undefined || probe.challenge_nonce === challengeNonce) &&
+        (probe?.target_origin === undefined || probe.target_origin === origin) &&
+        (probe?.bundle_sha256 === undefined || probe.bundle_sha256.toLowerCase() === bundleSha256) &&
+        (probe?.policy_sha256 === undefined || probe.policy_sha256.toLowerCase() === policySha256);
+      if (probe?.verdict !== "PASS" || !sameBinding) effectiveTtlMs = 0;
+    } catch {
+      // An appraiser that cannot answer for a future instant simply gets no cache.
+      effectiveTtlMs = 0;
+    }
+  }
+
   return {
     provider: "enclava",
     origin,
@@ -854,7 +897,7 @@ async function runAttestation(input: {
     challengeNonce,
     channelSpkiSha256: observedSpki,
     fetchedAt,
-    expiresAt: fetchedAt + ttlMs,
+    expiresAt: fetchedAt + effectiveTtlMs,
   };
 }
 

@@ -46,7 +46,7 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0)) await cleanup();
 });
 
-async function setup(failProof?: number, refreshOnProof?: number) {
+async function setup(failProof?: number, refreshOnProof?: number, ttlMs = 30_000) {
   const connections: TLSSocket[] = [];
   const httpBytes = new Map<TLSSocket, number>();
   const certBySocket = new Map<TLSSocket, Buffer>();
@@ -154,7 +154,7 @@ async function setup(failProof?: number, refreshOnProof?: number) {
   const usage = createMemoryUsageTrackingDriver();
   const client = new NodeRoutstrClient(wallet, storage, discovery, "min", "apikeys", {
     modelManager, logger: noopLogger, sdkStore: store, usageTrackingDriver: usage, enclavaMaxDepositSats: 30,
-    enclava: [{ coordinate, origin, releasePubkey: getPublicKey(releaseKey), imageRepository, policy, appraiser, ca: cert }],
+    enclava: [{ coordinate, origin, releasePubkey: getPublicKey(releaseKey), imageRepository, policy, appraiser, ca: cert, ttlMs }],
   });
   const ambient = vi.fn(async () => { throw new Error("Unexpected ambient HTTP in loopback flow"); });
   vi.stubGlobal("fetch", ambient);
@@ -170,13 +170,15 @@ it("exchanges a bootstrap token, routes inference, and tops up on appraised HTTP
   expect(await response.finalize?.()).toBe(0.25);
   expect(t.paid[0]).toMatchObject({ path: "/v1/wallet/info", auth: `Bearer ${bootstrapToken}` });
   const inference = t.paid.find(request => request.path === inferencePath)!;
-  const appraisalIndex = t.appraised.findIndex(entry => entry.socket === inference.socket);
-  expect(appraisalIndex).toBeGreaterThan(0);
+  // Wallet/info paid the appraisal; inference and top-up reuse it on the same
+  // peer key, so the inference socket is never separately appraised.
+  expect(t.appraised.find(entry => entry.socket === inference.socket)).toBeUndefined();
+  expect(t.proofs).toHaveLength(1);
   expect(JSON.parse(inference.body)).toMatchObject({ messages: [{ content: prompt }] });
   const spki = new X509Certificate(t.certBySocket.get(inference.socket)!).publicKey.export({ type: "spki", format: "der" });
-  const expectedAudit = { bundle_sha256: sha256(t.proofs[appraisalIndex].bundle), policy_sha256: sha256(policy),
+  const expectedAudit = { bundle_sha256: sha256(t.proofs[0].bundle), policy_sha256: sha256(policy),
     channel_spki_sha256: sha256(spki) };
-  expect(t.appraised[appraisalIndex].observedSpki).toBe(expectedAudit.channel_spki_sha256);
+  expect(t.appraised[0].observedSpki).toBe(expectedAudit.channel_spki_sha256);
   expect(response.headers.get("x-routstr-bundle-sha256")).toBe(fakeDigest);
   expect(response.attestation).toEqual(expectedAudit);
   expect(await t.usage.list()).toMatchObject([{ attestation: expectedAudit, promptTokens: 7 }]);
@@ -188,12 +190,12 @@ it("exchanges a bootstrap token, routes inference, and tops up on appraised HTTP
   expect(t.paid.find(request => request.path === "/v1/wallet/topup")).toMatchObject({
     auth: `Bearer ${canonicalKey}`, body: JSON.stringify({ cashu_token: "cashu-local-fixture-2" }),
   });
-  expect(t.paid.map(entry => entry.socket)).toEqual(t.appraised.map(entry => entry.socket));
+  expect(t.proofs).toHaveLength(1);
   expect(t.ambient).not.toHaveBeenCalled();
 });
 
 it("receives a refund through the appraised wallet transport and removes the refunded key", async () => {
-  const t = await setup();
+  const t = await setup(undefined, undefined, 0);
   const response = await t.route();
   await response.json();
   await response.finalize?.();
@@ -211,12 +213,12 @@ it.each([
   { stage: "wallet/info", failProof: 1, paidPaths: [] },
   { stage: "inference", failProof: 2, paidPaths: ["/v1/wallet/info"] },
 ])("writes no HTTP bytes on the paid socket when $stage appraisal fails", async ({ failProof, paidPaths }) => {
-  const t = await setup(failProof);
+  const t = await setup(failProof, undefined, 0);
   await expect(t.route()).rejects.toMatchObject({ code: "ENCLAVA_CHANNEL_UNVERIFIED" });
   expect(t.paid.map(({ path }) => path)).toEqual(paidPaths);
   if (paidPaths.length) expect(t.paid[0].auth).toBe(`Bearer ${bootstrapToken}`);
   expect(t.proofs).toHaveLength(failProof);
-  expect(t.httpBytes.get(t.appraised[failProof - 1].socket)).toBeUndefined();
+  expect(t.httpBytes.get(t.appraised.at(-1)!.socket)).toBeUndefined();
   expect(t.storage.getApiKey(t.baseUrl)?.key).toBe(bootstrapToken);
   expect(t.sendToken).toHaveBeenCalledOnce();
   expect(t.receiveToken).not.toHaveBeenCalled();
@@ -238,7 +240,7 @@ it("stores a tracked URL-less withdrawal through ordinary refresh without advert
 });
 
 it("vetoes the paid write when discovery receives a signed withdrawal during an otherwise passing appraisal", async () => {
-  const t = await setup(undefined, 2);
+  const t = await setup(undefined, 2, 0);
   await expect(t.route()).rejects.toMatchObject({ code: expect.stringMatching(/^ENCLAVA_IDENTITY_/) });
   expect(t.eventStore.getTimeline({ ids: [t.withdrawal.id] })).toHaveLength(1);
   expect(relay.filters.some(filter => filter.kinds?.includes(38421))).toBe(true);
