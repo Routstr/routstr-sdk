@@ -2181,6 +2181,24 @@ export class RoutstrClient {
       status === 402 &&
       parsedError.type === CoreErrorType.INSUFFICIENT_QUOTA &&
       parsedError.code === CoreErrorCode.INSUFFICIENT_BALANCE;
+    // The node's price may be above a cached estimate, never above what its
+    // own listing (the one the request was routed on) allows for this
+    // request. A node asking more gets no top-up.
+    const askedMsats = localWalletShortfall && parsedError.details &&
+      parsedError.unit === "msat" ? parsedError.requiredMsats : undefined;
+    const routePriceUnknown = !!this._findModelPathHeader(params.baseHeaders) &&
+      !params.autoModelPath?.satsPricing;
+    const listedModel = askedMsats !== undefined && selectedModel && !routePriceUnknown
+      ? await this.providerManager.getModelForProvider(baseUrl, selectedModel.id)
+      : null;
+    const ceilingSats = listedModel
+      ? this.providerManager.getNodeCeilingSats(
+          listedModel,
+          (body && typeof body === "object" ? body : {}) as Record<string, unknown>,
+          params.autoModelPath?.satsPricing
+        )
+      : undefined;
+    const overAsk = ceilingSats !== undefined && askedMsats! / 1000 > ceilingSats;
 
     this._log(
       "DEBUG",
@@ -2390,12 +2408,16 @@ export class RoutstrClient {
           `[RoutstrClient] _handleErrorResponse: Skipping topup for unrecognized/provider 402 from ${baseUrl} (type=${parsedError.type ?? "unknown"}, code=${parsedError.code ?? "unknown"})`
         );
         tryNextProvider = true;
+      } else if (overAsk) {
+        this._log(
+          "WARN",
+          `[RoutstrClient] _handleErrorResponse: ${baseUrl} asked ${askedMsats! / 1000} sats, more than the ${ceilingSats!.toFixed(3)} sats its own listing allows for this request; skipping it`
+        );
+        tryNextProvider = true;
       } else {
         // The node's current admission price supersedes a cached model estimate.
         // Only structured msat amounts authorize this override (not legacy prose).
-        const requiredSats = parsedError.details && parsedError.unit === "msat" &&
-          parsedError.requiredMsats !== undefined
-          ? parsedError.requiredMsats / 1000 : params.requiredSats;
+        const requiredSats = askedMsats !== undefined ? askedMsats / 1000 : params.requiredSats;
         params = { ...params, requiredSats };
         let balanceValidated = false;
         let balanceSufficient = false;
@@ -2829,7 +2851,7 @@ export class RoutstrClient {
       !upstreamRequestError &&
       !requestPayloadTooLarge &&
       !unknownPathError &&
-      !localWalletShortfall
+      (!localWalletShortfall || overAsk)
     ) {
       this.providerManager.markFailed(
         baseUrl,

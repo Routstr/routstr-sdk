@@ -1,5 +1,6 @@
 import { createMemoryRequestLifecycleDriver } from "../../storage/requestLifecycle";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ProviderManager } from "../../client/ProviderManager";
 import { RoutstrClient } from "../../client/RoutstrClient";
 import { ProviderTopUpUnresolvedError } from "../../wallet/BalanceManager";
 import { FailoverError, InsufficientBalanceError } from "../../core/errors";
@@ -109,6 +110,7 @@ function createClient(nextProvider: string | null = null) {
     findNextBestProvider: vi.fn(() => nextProvider),
     getModelForProvider: vi.fn(async () => model),
     getRequiredSatsForModel: vi.fn(() => 5),
+    getNodeCeilingSats: ProviderManager.prototype.getNodeCeilingSats,
   } as any;
   const client = new RoutstrClient(
     createWallet(),
@@ -251,6 +253,39 @@ describe("RoutstrClient 402 top-up validation", () => {
       name: "InsufficientBalanceError", required: 28.989, available: 21,
       parsedError: { pricing: structuredDetails.pricing, requestId: "node-id" },
     });
+  });
+
+  it("gives no top-up to a node asking more than its own listing allows", async () => {
+    const { client, providerManager } = createClient();
+    vi.spyOn(client.getBalanceManager(), "getTokenBalance").mockResolvedValue({
+      amount: 140_000, reserved: 0, unit: "msat", apiKey: API_KEY,
+    });
+    const topUp = vi.spyOn(client.getBalanceManager() as any, "_topUpImpl");
+    const overAsk = { ...structuredError, details: { ...structuredDetails, required_msats: 5_000_000 } };
+    await expect(handle402(client, JSON.stringify({ error: overAsk }))).rejects.toThrow();
+    expect(topUp).not.toHaveBeenCalled();
+    expect(providerManager.markFailed).toHaveBeenCalledWith(
+      BASE_URL, expect.any(String), model.id, undefined
+    );
+  });
+
+  it("still tops up for the web searches a node reserves above max_cost", async () => {
+    const { client, providerManager } = createClient();
+    vi.spyOn(client.getBalanceManager(), "getTokenBalance").mockResolvedValue({
+      amount: 0, reserved: 0, unit: "msat", apiKey: API_KEY,
+    });
+    const topUp = vi.spyOn(client.getBalanceManager() as any, "_topUpImpl").mockResolvedValue({
+      success: true, message: "ok",
+    });
+    vi.spyOn(client as any, "_makeRequest").mockResolvedValue(Response.json({}));
+    const searchModel = { ...model, sats_pricing: { ...model.sats_pricing, web_search: 10 } } as Model;
+    providerManager.getModelForProvider.mockResolvedValue(searchModel);
+    const ask = { ...structuredError, details: { ...structuredDetails, required_msats: 180_000 } };
+    await (client as any)._handleErrorResponse(
+      { ...params, selectedModel: searchModel, body: { ...params.body, tools: [{ type: "web_search" }] } },
+      API_KEY, 402, "req-402", JSON.stringify({ error: ask }), 0
+    );
+    expect(topUp).toHaveBeenCalledWith(expect.objectContaining({ amount: 180 * 1.4 }));
   });
 
   it("never tops up less than the minimum deposit", async () => {
