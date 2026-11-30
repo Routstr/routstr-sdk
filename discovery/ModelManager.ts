@@ -9,11 +9,10 @@ import { consoleLogger } from "../core/types";
 import { canonicalIdForModel, MODEL_ID_MAPPINGS, type ModelIdMappings } from "../core/modelMappings";
 import {
   canonicalizeModelPathKey,
-  documentEntryFor,
   isUnpinnedEntry,
   parseModelPathDocument,
-  projectModelPathDocument,
   type ModelPathDocument,
+  type ModelPathDocumentEntry,
   type ModelPathPolicySource,
   type ModelPathWhitelist,
 } from "../core/modelPathWhitelist";
@@ -1860,6 +1859,31 @@ export class ModelManager {
     this.adapter.setModelPathWhitelistEvents?.(events);
   }
 
+  /**
+   * The newest valid local document, from the saved tier or the event store.
+   *
+   * A cold start has the signed event only in the store, because the adapter
+   * tier is filled by the first refresh. Reading it here keeps a merge and the
+   * timestamp it supersedes on the same document.
+   */
+  private newestLocalModelPathEvent(
+    saved: ModelPathWhitelistEvents, store: EventStore, pubkey: string, mappings: ModelIdMappings,
+  ): NostrEvent | null {
+    const valid = (event: NostrEvent | null | undefined): NostrEvent | null =>
+      event && this.readModelPathDocument(event, pubkey, mappings, true) ? event : null;
+    const candidates: (NostrEvent | null)[] = [valid(saved.local)];
+    // A same-key configuration has one tier: relay data for that author is the
+    // advertised document, never a local write.
+    if (pubkey !== this.routstrModelsPubkey) {
+      candidates.push(...this.readStoredEvents(store,
+        { kinds: [38427], authors: [pubkey], "#d": ["model-path-whitelist"] },
+        event => this.readModelPathDocument(event, pubkey, mappings) !== null).map(valid));
+    }
+    return candidates
+      .filter((event): event is NostrEvent => event !== null)
+      .sort((a, b) => this.compareConfigVersions(a, b))[0] ?? null;
+  }
+
   private applyModelPathWhitelistEvents(mappings: ModelIdMappings, candidates: NostrEvent[]): ModelPathWhitelist {
     const saved = this.savedModelPathWhitelistEvents();
     const choose = (tier: keyof ModelPathWhitelistEvents, author: string | undefined) => {
@@ -1888,15 +1912,18 @@ export class ModelManager {
 
     // Per canonical key the local document decides: a policy overrides, an
     // opt-out removes the advertised entry, and an absent key keeps it.
+    // Resolution is canonical, not by stored spelling: a mapping change can
+    // make two spellings name one model, and then a pin next to an opt-out
+    // would otherwise keep the model routed while attribution reports the
+    // opt-out. Within one canonical model an opt-out wins, so a stale
+    // spelling's pin cannot resurrect a model the operator turned off.
+    const localEntries = this.modelPathEntriesByCanonical(local.document ?? {}, mappings);
     const merged: ModelPathWhitelist = Object.create(null);
-    const localKeys = new Set(Object.keys(local.document ?? {}).map(key => canonicalizeModelPathKey(key, mappings)));
     for (const [key, entry] of Object.entries(advertised.document ?? {})) {
-      if (localKeys.has(canonicalizeModelPathKey(key, mappings))) continue;
+      if (localEntries.has(canonicalizeModelPathKey(key, mappings))) continue;
       if (!isUnpinnedEntry(entry)) merged[key] = entry;
     }
-    for (const [key, entry] of Object.entries(local.document ?? {})) {
-      if (!isUnpinnedEntry(entry)) merged[key] = entry;
-    }
+    Object.assign(merged, this.projectLocalModelPathDocument(local.document ?? {}, mappings));
     const hasEvidence = advertised.document !== null || local.document !== null;
     this.adapter.setModelPathWhitelist(hasEvidence ? merged : null);
     return merged;
@@ -1966,7 +1993,60 @@ export class ModelManager {
    * a caller can say which tier supplied a model's policy.
    */
   getLocalModelPathWhitelist(): ModelPathWhitelist {
-    return projectModelPathDocument(this.getLocalModelPathDocument());
+    return this.projectLocalModelPathDocument(
+      this.getLocalModelPathDocument(), this.getModelIdMappings());
+  }
+
+  /**
+   * The local tier's policies, resolved canonically: an opt-out anywhere in a
+   * canonical group drops every spelling of that model, so a stale pin cannot
+   * route a model the operator turned off. This is the local half of
+   * {@link applyModelPathWhitelistEvents}, kept here so both agree.
+   */
+  private projectLocalModelPathDocument(
+    document: ModelPathDocument, mappings: ModelIdMappings,
+  ): ModelPathWhitelist {
+    const groups = this.modelPathEntriesByCanonical(document, mappings);
+    const unpinned = new Set([...groups]
+      .filter(([, group]) => group.some(isUnpinnedEntry))
+      .map(([canonical]) => canonical));
+    const result: ModelPathWhitelist = Object.create(null);
+    for (const [key, entry] of Object.entries(document)) {
+      if (isUnpinnedEntry(entry)) continue;
+      if (unpinned.has(canonicalizeModelPathKey(key, mappings))) continue;
+      result[key] = entry;
+    }
+    return result;
+  }
+
+  /**
+   * A document's entries grouped by canonical model key.
+   *
+   * Routing and tier attribution both resolve through this, so they cannot
+   * disagree after a mapping change merges two spellings into one model.
+   */
+  private modelPathEntriesByCanonical(
+    document: ModelPathDocument, mappings: ModelIdMappings,
+  ): Map<string, ModelPathDocumentEntry[]> {
+    const groups = new Map<string, ModelPathDocumentEntry[]>();
+    for (const [key, entry] of Object.entries(document)) {
+      const canonical = canonicalizeModelPathKey(key, mappings);
+      const group = groups.get(canonical);
+      if (group) group.push(entry);
+      else groups.set(canonical, [entry]);
+    }
+    return groups;
+  }
+
+  /**
+   * The entry that decides one canonical model: an opt-out anywhere in the
+   * group wins, otherwise the first entry.
+   */
+  private modelPathGroupEntry(
+    groups: Map<string, ModelPathDocumentEntry[]>, key: string, mappings: ModelIdMappings,
+  ): ModelPathDocumentEntry | undefined {
+    const group = groups.get(canonicalizeModelPathKey(key, mappings));
+    return group?.find(isUnpinnedEntry) ?? group?.[0];
   }
 
   /**
@@ -1979,11 +2059,14 @@ export class ModelManager {
    */
   getModelPathPolicySource(modelId: string): ModelPathPolicySource {
     const mappings = this.getModelIdMappings();
-    const localEntry = documentEntryFor(modelId, this.getLocalModelPathDocument(), mappings);
+    const localEntry = this.modelPathGroupEntry(
+      this.modelPathEntriesByCanonical(this.getLocalModelPathDocument(), mappings), modelId, mappings);
     if (localEntry) return isUnpinnedEntry(localEntry) ? "unpinned" : "local";
     const advertised = this.readModelPathDocument(
       this.savedModelPathWhitelistEvents().advertised, this.routstrModelsPubkey, mappings, true);
-    const advertisedEntry = advertised ? documentEntryFor(modelId, advertised, mappings) : undefined;
+    const advertisedEntry = advertised
+      ? this.modelPathGroupEntry(this.modelPathEntriesByCanonical(advertised, mappings), modelId, mappings)
+      : undefined;
     return advertisedEntry && !isUnpinnedEntry(advertisedEntry) ? "nostr" : "none";
   }
 
@@ -2024,6 +2107,13 @@ export class ModelManager {
     const mappings = this.getModelIdMappings();
     const saved = this.savedModelPathWhitelistEvents();
     const filter = { kinds: [38427], authors: [pubkey], "#d": ["model-path-whitelist"] };
+    // One base for the merge and the timestamp. A cold start has the signed
+    // document only in the event store, so reading the adapter tier alone
+    // would drop every entry the merge exists to preserve.
+    const currentLocal = this.newestLocalModelPathEvent(saved, store, pubkey, mappings);
+    if (currentLocal && currentLocal.id !== saved.local?.id) {
+      this.storeModelPathWhitelistEvents({ advertised: saved.advertised, local: currentLocal });
+    }
 
     // Validate the edits on their own first: a caller that sends one bad model
     // must not lose the entries the merge would have preserved.
@@ -2055,17 +2145,21 @@ export class ModelManager {
     }
 
     const content = JSON.stringify({ version: 1, models: document });
-    const storedLocal = pubkey === this.routstrModelsPubkey ? undefined
-      : this.readStoredEvents(store, filter,
-        event => this.readModelPathDocument(event, pubkey, mappings) !== null)[0];
-    const savedLocal = saved.local && this.readModelPathDocument(saved.local, pubkey, mappings, true)
-      ? saved.local : null;
-    const lastLocalWrite = Math.max(savedLocal?.created_at ?? -1, storedLocal?.created_at ?? -1);
+    const lastLocalWrite = currentLocal?.created_at ?? -1;
+    const nowSeconds = Math.floor(Date.now() / 1000);
     // `created_at` has one-second granularity and readers break ties by ID, so
     // two edits in the same second would let the older one win. Advance past
-    // the stored document instead of failing the operator's edit: the skew is
-    // one second per write, far inside the future-dated window readers allow.
-    const createdAt = Math.max(Math.floor(Date.now() / 1000), lastLocalWrite + 1);
+    // the stored document instead of failing the operator's edit, but never
+    // sign outside the future-dated window this manager accepts: that would
+    // produce an event it rejects on read.
+    const createdAt = Math.max(nowSeconds, lastLocalWrite + 1);
+    const latestAcceptable = nowSeconds + MAX_EVENT_FUTURE_DRIFT_SECONDS;
+    if (createdAt > latestAcceptable) {
+      throw new Error(
+        "Model-path policy not updated: the stored local document is too far in the future to supersede. " +
+        `Retry at Unix second ${createdAt - MAX_EVENT_FUTURE_DRIFT_SECONDS} or later.`,
+      );
+    }
 
     const signed = signer({ kind: 38427, created_at: createdAt,
       tags: [["d", "model-path-whitelist"]], content });

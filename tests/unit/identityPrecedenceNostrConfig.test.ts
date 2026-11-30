@@ -332,6 +332,34 @@ describe("writing the local policy through the identity", () => {
     expect(sign.mock.calls[0]![0].created_at).toBe(stamp + 1);
   });
 
+  it("merges onto a stored document the adapter has not seen yet", async () => {
+    // A cold start has the signed document only in the event store. Basing the
+    // merge on the empty adapter tier would sign away the other model's entry.
+    const { manager } = await open({ identityPubkey, identitySigner: signer(identity),
+      saved: [whitelistEvent(identityPolicy, identity)] });
+    await manager.setModelPathWhitelistFromIdentity({ "model-b": { unpinned: true } },
+      { merge: true });
+    expect(manager.getLocalModelPathDocument()).toEqual({
+      "model-a": identityPolicy["model-a"],
+      "model-b": { unpinned: true },
+    });
+    expect(manager.getModelPathPolicySource("model-a")).toBe("local");
+  });
+
+  it("refuses to sign outside the future-dated window instead of writing an unreadable event", async () => {
+    // One stored write at the edge of the accepted window is enough: advancing
+    // past it would produce an event this manager itself drops on read.
+    const stamp = now();
+    vi.spyOn(Date, "now").mockReturnValue(stamp * 1000);
+    const sign = vi.fn(signer(identity));
+    const { manager } = await open({ identityPubkey, identitySigner: sign,
+      saved: [whitelistEvent(identityPolicy, identity, stamp + 900)] });
+    await expect(manager.setModelPathWhitelistFromIdentity(externalPolicy))
+      .rejects.toThrow(`Retry at Unix second ${stamp + 1} or later`);
+    expect(sign).not.toHaveBeenCalled();
+    expect(manager.getLocalModelPathWhitelist()).toEqual(identityPolicy);
+  });
+
   it("does not broadcast when only writing locally", async () => {
     const { manager } = await open({ identityPubkey, identitySigner: signer(identity) });
     await manager.setModelPathWhitelistFromIdentity(identityPolicy);
@@ -504,8 +532,9 @@ describe("per-model opt-out", () => {
     "model-c": policy("https://external-c.example/v1"),
   };
 
-  // Local writes must land in a later second than the previous one, so each
-  // test that writes twice advances the mocked clock by one second.
+  // The SDK advances `created_at` past the stored document on its own, so a
+  // second write in the same wall-clock second still supersedes. Tests that
+  // need the wall clock to move call `tick()`.
   let clockStart = 0;
   let clockOffset = 0;
   beforeEach(() => {
@@ -622,5 +651,21 @@ describe("per-model opt-out", () => {
     expect(manager.getLocalModelPathDocument()).toEqual({});
     expect(manager.getModelPathPolicySource("model-b")).toBe("nostr");
     expect(modelPathPolicyFor("model-b", effective)?.routes[0]?.url).toBe("https://external-b.example/v1");
+  });
+
+  it("keeps attribution and routing in agreement when a mapping merges two spellings", async () => {
+    // A mapping change can make a pin and an opt-out name one model. Reporting
+    // the opt-out while still routing the pin would be a lie the operator
+    // cannot see; the opt-out wins for both.
+    const { manager, adapter } = await withAdvertiser();
+    await manager.setModelPathWhitelistFromIdentity({
+      "model-a": policy("https://mine.example/v1"),
+      "model-b": unpinned,
+    });
+    adapter.setModelIdMappings({ "model-a": "model-b" });
+    adapter.setModelIdMappingsLastUpdate?.(Date.now());
+    const effective = await manager.fetchModelPathWhitelist();
+    expect(manager.getModelPathPolicySource("model-b")).toBe("unpinned");
+    expect(modelPathPolicyFor("model-b", effective, manager.getModelIdMappings())).toBeUndefined();
   });
 });

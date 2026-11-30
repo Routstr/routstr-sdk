@@ -15,14 +15,20 @@
   the local policy restores the advertiser's policy, or leaves no whitelist.
 - A local entry may be `{"unpinned": true}` to turn the advertiser's curation
   off for one model and route it on price order instead. Omitting a model keeps
-  the advertiser's policy, so the opt-out needs its own spelling.
+  the advertiser's policy, so the opt-out needs its own spelling. A mapping
+  change that makes two stored spellings name one model keeps routing and
+  `getModelPathPolicySource` in agreement: the opt-out wins.
 - `setModelPathWhitelistFromIdentity` accepts `{ merge, remove }`, so editing
   one model cannot drop another model's policy or opt-out, and
   `getModelPathPolicySource` reports which tier supplied a model.
 - Both bundled discovery adapters persist the two signed documents separately
   so the same policy and its source survive an offline restart.
 - A local policy edit with a timestamp that cannot supersede the existing local
-  document now errors with a retry time instead of silently keeping the old policy.
+  document errors with a retry time instead of silently keeping the old policy.
+  A same-second edit is signed one second later instead of failing, because a
+  CLI that writes twice in a row has no actionable way to wait. The advance
+  never leaves the accepted future-dated window: at that edge the call fails
+  before signing, with the second to retry at.
 
 ### Unresolved refunds quarantine their API key
 
