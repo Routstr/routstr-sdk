@@ -26,7 +26,7 @@ const author = key(1), reviewer = key(2), releaseSigner = key(3), other = key(4)
 const now = Math.floor(Date.now() / 1000);
 const coordinate = `38421:${getPublicKey(author)}:test-node`;
 const origin = "https://enclave.invalid";
-const imageRepository = "ghcr.io/routstr/core-enclava";
+const imageRepository = "ghcr.io/routstr/core";
 const digest = `sha256:${"e".repeat(64)}`;
 const release = (imageDigest = digest, signer = releaseSigner) => finalizeEvent({
   kind: 8428, created_at: now, tags: [], content: JSON.stringify({

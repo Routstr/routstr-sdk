@@ -17,7 +17,7 @@ import { enclavaTestPolicy, passEnclavaTestAppraisal as pass } from "../fixtures
 const nodeKey = new Uint8Array(32).fill(1);
 const teamKey = new Uint8Array(32).fill(2);
 const coordinate = `38421:${getPublicKey(nodeKey)}:test`;
-const imageRepository = "ghcr.io/routstr/core-enclava";
+const imageRepository = "ghcr.io/routstr/core";
 const digest = `sha256:${"a".repeat(64)}`;
 const policy = enclavaTestPolicy(digest);
 

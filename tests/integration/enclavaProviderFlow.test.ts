@@ -34,7 +34,7 @@ const prompt = "secret loopback prompt";
 const fakeDigest = "f".repeat(64);
 const digest = `sha256:${"a".repeat(64)}`;
 const policy = enclavaTestPolicy(digest);
-const imageRepository = "ghcr.io/routstr/core-enclava";
+const imageRepository = "ghcr.io/routstr/core";
 const sha256 = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
 const keyFor = (n: number) => new Uint8Array(32).fill(n);
 const cleanups: Array<() => Promise<void>> = [];
