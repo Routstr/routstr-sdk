@@ -126,10 +126,13 @@ including when the initial provider is unpinned: a redirect must never
 forward the prompt or replay a payment outside the selected transport.
 Configure the final canonical endpoint rather than a redirecting alias. Concurrent requests
 with the same pins and peer key can share an in-flight appraisal, without
-one caller's cancellation aborting it for others. Recent failures can be
-cached briefly. **Completed successful appraisals are not reused**: the
-verifier contract does not expose a verified earliest evidence expiry. A
-synchronous WASM appraisal can block the Node event loop even when over budget.
+one caller's cancellation aborting it for others. A `PASS` is reused for at
+most `ttlMs` (default 30 s, `0` disables, capped at 300 s), and only after the
+same local verifier also returns `PASS` at the end of that window and the new
+socket presents the same SPKI. Proof-endpoint 429s are retried with bounded
+backoff and are never negatively cached. The first request after a miss pays
+for the extra oracle appraisal; a synchronous WASM appraisal can block the
+Node event loop even when over budget.
 
 This protects the outbound request to the pinned deployment, not its upstream
 model vendor, traffic metadata (e.g. TLS SNI), or a malicious pinned image.

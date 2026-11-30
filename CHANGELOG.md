@@ -9,8 +9,10 @@
   pinned origins. Each sensitive request is bound to the TLS connection used
   to send it; redirects are not followed.
 - Share a `ModelManager` with normal discovery and prime the signed provider
-  identity before routing. Completed successful appraisals are not cached;
-  concurrent same-peer work can be shared. Responses and usage rows can carry
+  identity before routing. A `PASS` is reused briefly (default 30 s) only when
+  the same verifier also passes at the end of the window; concurrent same-peer
+  work is shared. Proof-endpoint 429s get bounded retry/backoff and are never
+  negatively cached. Responses and usage rows can carry
   locally recorded appraisal hashes.
 - A manual provider enable is an explicit operator override: it can stand in
   for a missing review label on a pinned origin, but a negative review still
