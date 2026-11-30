@@ -62,38 +62,19 @@ function adaptAssistant(message: unknown): unknown {
   return { ...rest, reasoning_content: text };
 }
 
-/**
- * Whether a chat body asks the upstream for thinking mode. Native DeepSeek
- * enables thinking explicitly (`thinking: {type: "enabled"}`) or through an
- * effort level (`reasoning_effort`, `reasoning.effort`); a reasoning model
- * may also default to it. Only the explicit forms are read here: the adapter
- * cannot know a model's default without provider metadata, so a request
- * carrying no thinking signal stays untouched. An explicit opt-out
- * (`thinking: {type: "disabled"}`, `thinking: false`,
- * `reasoning_effort: "none"`) always wins, because DeepSeek's own API treats
- * those as non-thinking requests.
- */
-function thinkingRequested(body: Record<string, unknown>): boolean {
-  if (body.thinking === false || body.enable_thinking === false) return false;
+// Native chat defaults to thinking. Its explicit toggle takes precedence over
+// effort (https://api-docs.deepseek.com/api/create-chat-completion).
+function nativeThinkingEnabled(body: Record<string, unknown>): boolean {
   if (record(body.thinking)) {
     if (body.thinking.type === "disabled") return false;
     if (body.thinking.type === "enabled") return true;
   }
-  if (body.thinking === true || body.enable_thinking === true) return true;
+  // Also respect the compatibility opt-outs used by routed clients.
+  if (body.thinking === false || body.enable_thinking === false) return false;
   const template = record(body.chat_template_kwargs) ? body.chat_template_kwargs : undefined;
-  if (template?.thinking === true) return true;
-  const efforts = [
-    body.reasoning_effort,
-    record(body.reasoning) ? body.reasoning.effort : undefined,
-    template?.reasoning_effort,
-  ];
-  return efforts.some((effort) => {
-    if (typeof effort !== "string") return false;
-    const normalized = effort.trim().toLowerCase();
-    // `none` is the OpenAI literal for "no reasoning"; DeepSeek's own
-    // `thinking: {type: "disabled"}` is handled above.
-    return normalized !== "" && normalized !== "none" && normalized !== "disabled";
-  });
+  const effort = body.reasoning_effort ?? (record(body.reasoning) ? body.reasoning.effort : undefined)
+    ?? template?.reasoning_effort;
+  return typeof effort !== "string" || !["none", "disabled"].includes(effort.trim().toLowerCase());
 }
 
 /**
@@ -103,10 +84,10 @@ function thinkingRequested(body: Record<string, unknown>): boolean {
  * `reasoning_details`. A valid non-empty `reasoning_content` is always kept
  * verbatim. When it is absent or empty, an unsigned `reasoning.text` detail
  * set is converted and the now-redundant safe details are dropped. When no
- * replayable text exists, an assistant turn carrying tool calls gets
- * `reasoning_content: ""` — DeepSeek requires the key to exist there — while
- * signed, encrypted, opaque or otherwise unknown details stay in place,
- * never flattened or discarded.
+ * replayable text exists, backfill every assistant turn. DeepSeek requires
+ * replay even for ordinary answers when tools are supplied, and ignores it
+ * when tools are absent (https://api-docs.deepseek.com/guides/thinking_mode).
+ * Signed, encrypted, opaque or otherwise unknown details stay in place.
  */
 function adaptNativeAssistant(message: unknown): unknown {
   if (!record(message) || message.role !== "assistant") return message;
@@ -122,9 +103,7 @@ function adaptNativeAssistant(message: unknown): unknown {
     return { ...rest, reasoning_content: text };
   }
 
-  const hasToolCalls = Array.isArray(message.tool_calls) && message.tool_calls.length > 0;
-  if (hasToolCalls && content !== "") return { ...message, reasoning_content: "" };
-  return message;
+  return content === "" ? message : { ...message, reasoning_content: "" };
 }
 
 /** Build the wire body for this attempt without modifying the retry input. */
@@ -137,7 +116,7 @@ export function applyAttemptReasoningReplay(body: unknown, path: string, selecto
       whitelistedModelPathRoute(selector, OPENCODE_CHAT_ROUTES)) {
     adapt = adaptAssistant;
   } else if (whitelistedModelPathRoute(selector, DEEPSEEK_NATIVE_ROUTES) &&
-             thinkingRequested(body)) {
+             nativeThinkingEnabled(body)) {
     adapt = adaptNativeAssistant;
   } else {
     return body;

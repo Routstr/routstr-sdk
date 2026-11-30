@@ -936,13 +936,18 @@ describe("RoutstrClient pinned model-path failover", () => {
     const original = {
       model: modelId,
       stream: false,
-      reasoning_effort: "high",
+      tools: [{ type: "function", function: { name: "ping", parameters: { type: "object", properties: {} } } }],
       messages: [
-        { role: "user", content: "next" },
-        { role: "assistant", content: null, tool_calls: [{ id: "call" }] },
+        { role: "user", content: "Ping" },
+        { role: "assistant", content: null, tool_calls: [{ id: "call", type: "function",
+          function: { name: "ping", arguments: "{}" } }] },
+        { role: "tool", tool_call_id: "call", content: "ok" },
+        { role: "assistant", content: "Done" },
+        { role: "user", content: "What happened?" },
         { role: "assistant", content: "answer", reasoning_details: [{
           type: "reasoning.text", text: "previous reasoning", format: "unknown", index: 0,
         }] },
+        { role: "user", content: "Next?" },
       ],
     };
     const attempts: unknown[] = [];
@@ -965,7 +970,11 @@ describe("RoutstrClient pinned model-path failover", () => {
         messages: [
           original.messages[0],
           { ...original.messages[1], reasoning_content: "" },
+          original.messages[2],
+          { role: "assistant", content: "Done", reasoning_content: "" },
+          original.messages[4],
           { role: "assistant", content: "answer", reasoning_content: "previous reasoning" },
+          original.messages[6],
         ],
       } },
       { url: `${nextUrl}v1/chat/completions`, selector: openrouter, body: original },

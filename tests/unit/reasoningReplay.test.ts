@@ -61,7 +61,6 @@ describe("OpenCode DeepSeek reasoning replay", () => {
     const body = { messages: [{ role: "assistant", reasoning_details: details }] };
     for (const pin of [undefined, "malformed", deepSeekModelPath(model, { url: "http://localhost" }),
       deepSeekModelPath(model, { url: "https://openrouter.ai/api/v1", endpoint: "deepseek" }),
-      deepSeekModelPath(model, { url: "https://api.deepseek.com" }),
       deepSeekModelPath(model, { url: "https://opencode.ai.example/inference/openai/v1" }),
       deepSeekModelPath("some-other-model", { url })]) {
       expect(applyAttemptReasoningReplay(body, chat, pin)).toBe(body);
@@ -106,16 +105,16 @@ describe("native DeepSeek reasoning replay", () => {
     expect(fromDetails.reasoning_details).toEqual(details);
   });
 
-  it("treats thinking.enabled as thinking and an explicit opt-out as non-thinking", () => {
-    const body = (extra: Record<string, unknown>) => ({
-      ...extra,
-      messages: [{ role: "assistant", content: null, tool_calls: [{ id: "call" }] }],
-    });
-    expect(nativeAdapt(body({ thinking: { type: "enabled" } }).messages,
-      { thinking: { type: "enabled" } })).toEqual({
-      thinking: { type: "enabled" },
-      messages: [{ role: "assistant", content: null, tool_calls: [{ id: "call" }], reasoning_content: "" }],
-    });
+  it("defaults to thinking and backfills an ordinary assistant answer without tools", () => {
+    const answer = { role: "assistant", content: "Done" };
+    for (const extra of [{}, { thinking: { type: "enabled" }, reasoning_effort: "none" }]) {
+      expect(nativeAdapt([answer], extra)).toEqual({
+        ...extra, messages: [{ ...answer, reasoning_content: "" }],
+      });
+    }
+  });
+
+  it("leaves history untouched on explicit opt-out", () => {
     for (const extra of [
       { thinking: { type: "disabled" }, reasoning_effort: "high" },
       { thinking: false, reasoning_effort: "high" },
@@ -123,9 +122,8 @@ describe("native DeepSeek reasoning replay", () => {
       { reasoning_effort: "none" },
       { reasoning_effort: " NONE " },
       { reasoning: { effort: "none" } },
-      {},
     ]) {
-      const wire = body(extra);
+      const wire = { ...extra, messages: [{ role: "assistant", content: "Done", reasoning_details: details }] };
       expect(applyAttemptReasoningReplay(wire, chat, native("https://api.deepseek.com"))).toBe(wire);
     }
   });
@@ -141,7 +139,7 @@ describe("native DeepSeek reasoning replay", () => {
       { ...signed, reasoning_content: "" },
       { ...encrypted, reasoning_content: "" },
       { ...opaque, reasoning_content: "" },
-      ordinary,
+      { ...ordinary, reasoning_content: "" },
     ] });
   });
 
