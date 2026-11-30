@@ -298,26 +298,25 @@ describe("writing the local policy through the identity", () => {
   });
 
   for (const [author, key] of [[identityPubkey, identity], [externalPubkey, external]] as const) {
-    it(`rejects a same-second local edit and accepts a later retry (${author === externalPubkey ? "same key" : "distinct keys"})`, async () => {
+    it(`advances a same-second local edit past the stored document (${author === externalPubkey ? "same key" : "distinct keys"})`, async () => {
       const timestamp = Date.now();
-      const clock = vi.spyOn(Date, "now").mockReturnValue(timestamp);
+      const second = Math.floor(timestamp / 1000);
+      vi.spyOn(Date, "now").mockReturnValue(timestamp);
       const sign = vi.fn(signer(key));
       const { manager } = await open({ identityPubkey: author, identitySigner: sign });
       relay.events = [whitelistEvent({ "model-b": policy("https://external.example/v1") })];
       const replacement = { "model-a": policy("https://replacement.example/v1") };
 
       await manager.setModelPathWhitelistFromIdentity(identityPolicy);
-      await expect(manager.setModelPathWhitelistFromIdentity(replacement))
-        .rejects.toThrow(`Retry at Unix second ${now() + 1} or later`);
-      expect(sign).toHaveBeenCalledTimes(1);
-      expect(manager.getLocalModelPathWhitelist()).toEqual(identityPolicy);
-      expect(manager.getModelPathWhitelist()["model-a"]).toEqual(identityPolicy["model-a"]);
-
-      clock.mockReturnValue(timestamp + 1000);
+      // Same wall-clock second: the edit must still supersede, so the SDK
+      // signs one second later rather than failing the operator's write.
       const effective = await manager.setModelPathWhitelistFromIdentity(replacement);
       expect(effective["model-a"]).toEqual(replacement["model-a"]);
+      expect(manager.getLocalModelPathWhitelist()).toEqual(replacement);
+      expect(sign).toHaveBeenCalledTimes(2);
+      expect(sign.mock.calls[1]![0].created_at).toBe(second + 1);
       await manager.publishModelPathWhitelist();
-      expect(relay.published[0]?.created_at).toBe(now());
+      expect(relay.published[0]?.created_at).toBe(second + 1);
       expect(JSON.parse(relay.published[0]!.content).models).toEqual(replacement);
     });
   }
@@ -325,10 +324,12 @@ describe("writing the local policy through the identity", () => {
   it("checks the local event store before the first policy refresh", async () => {
     const stamp = now();
     vi.spyOn(Date, "now").mockReturnValue(stamp * 1000);
-    const { manager } = await open({ identityPubkey, identitySigner: signer(identity),
+    const sign = vi.fn(signer(identity));
+    const { manager } = await open({ identityPubkey, identitySigner: sign,
       saved: [whitelistEvent(identityPolicy, identity, stamp)] });
-    await expect(manager.setModelPathWhitelistFromIdentity(externalPolicy))
-      .rejects.toThrow(`Retry at Unix second ${stamp + 1} or later`);
+    await manager.setModelPathWhitelistFromIdentity(externalPolicy);
+    expect(manager.getLocalModelPathWhitelist()).toEqual(externalPolicy);
+    expect(sign.mock.calls[0]![0].created_at).toBe(stamp + 1);
   });
 
   it("does not broadcast when only writing locally", async () => {

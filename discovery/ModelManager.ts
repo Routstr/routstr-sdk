@@ -2055,17 +2055,17 @@ export class ModelManager {
     }
 
     const content = JSON.stringify({ version: 1, models: document });
-    const createdAt = Math.floor(Date.now() / 1000);
     const storedLocal = pubkey === this.routstrModelsPubkey ? undefined
       : this.readStoredEvents(store, filter,
         event => this.readModelPathDocument(event, pubkey, mappings) !== null)[0];
     const savedLocal = saved.local && this.readModelPathDocument(saved.local, pubkey, mappings, true)
       ? saved.local : null;
     const lastLocalWrite = Math.max(savedLocal?.created_at ?? -1, storedLocal?.created_at ?? -1);
-    // Relay readers keep the ID tie-break, but an explicit local edit must win outright.
-    if (createdAt <= lastLocalWrite) {
-      throw new Error(`Model-path policy not updated. Retry at Unix second ${lastLocalWrite + 1} or later.`);
-    }
+    // `created_at` has one-second granularity and readers break ties by ID, so
+    // two edits in the same second would let the older one win. Advance past
+    // the stored document instead of failing the operator's edit: the skew is
+    // one second per write, far inside the future-dated window readers allow.
+    const createdAt = Math.max(Math.floor(Date.now() / 1000), lastLocalWrite + 1);
 
     const signed = signer({ kind: 38427, created_at: createdAt,
       tags: [["d", "model-path-whitelist"]], content });
