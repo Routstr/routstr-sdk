@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
-  parseModelPathWhitelist, normalizeRoute, modelPathPolicyFor,
+  parseModelPathWhitelist, normalizeRoute, modelPathPolicyFor, parseModelPathDocument,
+  projectModelPathDocument, documentEntryFor, isUnpinnedEntry,
 } from "../../core/modelPathWhitelist";
 import { resolveModelPathSelectors } from "../../utils/modelPaths";
 
@@ -94,5 +95,48 @@ describe("model path policy contract", () => {
     expect(resolveModelPathSelectors(node, "canonical", [{ url: "https://example.com/" }], {}))
       .toEqual({ selectors: [selector], satsPricing: [{ completion: 2, max_cost: 50 }] });
     expect(resolveModelPathSelectors(node, "canonical", [{ url: "https://other.example/" }], {})?.selectors).toEqual([null]);
+  });
+});
+
+describe("per-model opt-out document", () => {
+  const document = (models: unknown, mappings = {}) =>
+    parseModelPathDocument(JSON.stringify({ models }), mappings);
+  const unpinned = { unpinned: true };
+
+  it("keeps opt-outs in the document and drops them from the effective view", () => {
+    const parsed = document({ "model-a": { routes: [route] }, "model-b": unpinned });
+    expect(isUnpinnedEntry(parsed["model-b"]!)).toBe(true);
+    expect(parsed["model-a"]).toEqual({ routes: [route] });
+    expect(projectModelPathDocument(parsed)).toEqual({ "model-a": { routes: [route] } });
+    // The whitelist parser is the projection, so an opt-out is never a policy.
+    expect(parse({ "model-b": unpinned })).toEqual({});
+  });
+
+  it("resolves an opt-out through variants and aliases", () => {
+    const parsed = document({ variant: unpinned }, { variant: "canonical" });
+    expect(isUnpinnedEntry(documentEntryFor("canonical", parsed, { variant: "canonical" })!)).toBe(true);
+    expect(isUnpinnedEntry(documentEntryFor(" Variant ", parsed, { variant: "canonical" })!)).toBe(true);
+    expect(documentEntryFor("other", parsed, { variant: "canonical" })).toBeUndefined();
+  });
+
+  it("requires exactly { unpinned: true }", () => {
+    for (const entry of [
+      { unpinned: true, routes: [route] },
+      { unpinned: true, nodes: ["https://node.example"] },
+      { unpinned: false },
+      { unpinned: "true" },
+      { unpinned: 1 },
+    ]) {
+      expect(() => document({ x: entry })).toThrow(/invalid unpinned entry/);
+    }
+  });
+
+  it("applies the key and collision rules to opt-outs", () => {
+    expect(() => document({ "": unpinned })).toThrow(/invalid model key/);
+    expect(() => document(JSON.parse('{"__proto__":{"unpinned":true}}'))).toThrow(/invalid model key/);
+    expect(() => document({ X: unpinned, x: { routes: [route] } })).toThrow(/colliding model keys/);
+    expect(() => document(Object.fromEntries(
+      Array.from({ length: 101 }, (_, i) => [`m${i}`, unpinned]),
+    ))).toThrow(/too many models/);
   });
 });

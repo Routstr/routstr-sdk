@@ -191,6 +191,10 @@ is a complete replacement, for example:
 {"version":1,"models":{"canonical-model-id":{"routes":[{"url":"https://upstream.example/v1"}],"nodes":["https://node.example"]}}}
 ```
 
+An entry may also be `{"unpinned": true}`: that model gets no whitelist entry at
+all and routes on the ordinary price ranking, as if it were never curated. It
+matters in the local tier, where omitting a model means "the advertiser decides".
+
 This is a **routing preference, not an egress control**: when no listed node or route
 is usable, the request degrades to the ordinary price ranking and the node picks its own
 upstream. The policy shapes which routes the SDK prefers; it does not fence traffic.
@@ -260,12 +264,18 @@ already has a first-class local override. Kinds `38423` (curated models) and
 `38426` (model-id mappings) are excluded because nothing can write a local
 version of them — see the note below.
 
-- **Precedence outranks newness.** Your local document wins even when the
-  advertiser publishes a newer one; within each tier the usual newest-wins rule
-  still applies, so a stale local document does not shadow a newer local one.
-  `setModelPathWhitelistFromIdentity({})` clears the local document and falls back
-  to the advertiser.
-- **The widening is store-read only.** Relay queries stay author-scoped, so a local
+- **Local wins per model.** Your whitelist overrides the advertiser only for
+  models it names (including mappings/aliases of those models). The other models
+  continue to use the advertiser's whitelist. An entry of `{"unpinned": true}`
+  turns the advertiser's curation off for that model instead, routing it on
+  plain price order; omitting the model cannot express that, because omission
+  means "the advertiser decides". Each tier tracks its own latest signed
+  document. `setModelPathWhitelistFromIdentity({})` clears the local document
+  and falls back to the advertiser, or to no whitelist if none exists.
+  Both bundled adapters retain both signed documents across restarts. Custom
+  adapters can opt in with `getModelPathWhitelistEvents` and
+  `setModelPathWhitelistEvents`.
+- **The local tier is store-read only.** Relay queries stay author-scoped, so a local
   preference never depends on relay availability and is not published by the act
   of setting it.
 - **Trust is explicit, not inferred.** An unknown author is still rejected. Naming
@@ -273,9 +283,15 @@ version of them — see the note below.
 
 ```ts
 await manager.setModelPathWhitelistFromIdentity({ /* models */ }); // local only
-await manager.publishModelPathWhitelist();                         // separate, explicit
-manager.getLocalModelPathWhitelist();  // only your tier
+await manager.setModelPathWhitelistFromIdentity(
+  { "model-a": { routes: [/* ... */] }, "model-b": { unpinned: true } },
+  { merge: true, remove: ["model-c"] },  // edit one model, keep the rest
+);
+await manager.publishModelPathWhitelist(); // separate, explicit
+manager.getLocalModelPathDocument();   // your tier, including opt-outs
+manager.getLocalModelPathWhitelist();  // your tier's policies only
 manager.getModelPathWhitelist();       // effective merged view
+manager.getModelPathPolicySource(id);  // "local" | "unpinned" | "nostr" | "none"
 ```
 
 `setModelPathWhitelistFromIdentity` signs with `identitySigner`, validates the

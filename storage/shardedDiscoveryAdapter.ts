@@ -17,7 +17,7 @@
  * fire-and-forget via void driver.setItem(...).
  */
 
-import type { DiscoveryAdapter } from "../discovery/interfaces";
+import type { DiscoveryAdapter, ModelPathWhitelistEvents } from "../discovery/interfaces";
 import type { Model, ProviderInfo } from "../core/types";
 import type { ModelIdMappings } from "../core/modelMappings";
 import type { ModelPathWhitelist } from "../core/modelPathWhitelist";
@@ -118,6 +118,7 @@ export const createShardedDiscoveryAdapter = async (
     lastBaseUrlsUpdate,
     rawModelIdMappingsEvent,
     rawModelPathWhitelistEvent,
+    rawModelPathWhitelistEvents,
     rawModelIdMappings,
     rawModelPathWhitelist,
     lastModelIdMappingsUpdate,
@@ -145,6 +146,7 @@ export const createShardedDiscoveryAdapter = async (
     driver.getItem<number | null>(SDK_STORAGE_KEYS.LAST_BASE_URLS_UPDATE, null),
     driver.getItem<import("applesauce-core/helpers").NostrEvent | null>(SDK_STORAGE_KEYS.MODEL_ID_MAPPINGS_EVENT, null),
     driver.getItem<import("applesauce-core/helpers").NostrEvent | null>(SDK_STORAGE_KEYS.MODEL_PATH_WHITELIST_EVENT, null),
+    driver.getItem<ModelPathWhitelistEvents | null>(SDK_STORAGE_KEYS.MODEL_PATH_WHITELIST_EVENTS, null),
     driver.getItem<ModelIdMappings | null>(SDK_STORAGE_KEYS.MODEL_ID_MAPPINGS, null),
     driver.getItem<ModelPathWhitelist | null>(SDK_STORAGE_KEYS.MODEL_PATH_WHITELIST, null),
     driver.getItem<number | null>(SDK_STORAGE_KEYS.LAST_MODEL_ID_MAPPINGS_UPDATE, null),
@@ -245,6 +247,7 @@ export const createShardedDiscoveryAdapter = async (
   let _baseUrlsList: string[] = rawBaseUrls.map(normalizeBaseUrl);
   let _lastBaseUrlsUpdate: number | null = lastBaseUrlsUpdate;
   let _modelIdMappingsEvent = rawModelIdMappingsEvent;
+  let _modelPathWhitelistEvents = rawModelPathWhitelistEvents;
   let _modelPathWhitelistEvent = rawModelPathWhitelistEvent;
   let _modelIdMappings: ModelIdMappings | null = rawModelIdMappings;
   let _modelPathWhitelist: ModelPathWhitelist | null = rawModelPathWhitelist;
@@ -425,6 +428,11 @@ export const createShardedDiscoveryAdapter = async (
     // -- Kind 38426 model ID mappings (kv) --
 
     getModelIdMappingsEvent: () => _modelIdMappingsEvent,
+    getModelPathWhitelistEvents: () => _modelPathWhitelistEvents,
+    setModelPathWhitelistEvents: (events) => {
+      _modelPathWhitelistEvents = events;
+      void driver.setItem(SDK_STORAGE_KEYS.MODEL_PATH_WHITELIST_EVENTS, events);
+    },
     getModelPathWhitelistEvent: () => _modelPathWhitelistEvent,
     setModelIdMappingsEvent: (event) => {
       _modelIdMappingsEvent = event;
