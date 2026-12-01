@@ -87,12 +87,16 @@ const client = new RoutstrClient(
 );
 ```
 
-## Require Enclava attestation (Node.js)
+## Require Enclava attestation (Node.js and Bun)
 
 Use `NodeRoutstrClient` from `@routstr/sdk/node` with independently selected
 trust pins and the **same** `ModelManager` and discovery adapter used for
 normal routing. The browser/base client cannot inspect a TLS peer key and
-cannot use these pins. The [typed Node example](examples/enclava-node.ts)
+cannot use these pins. The transport needs a Node-compatible `node:https` /
+`node:tls` surface (peer-certificate access, `disableRenegotiation`, and an
+`Agent` whose `createConnection` can be pinned to one socket); Node has it and
+so does Bun (verified on Bun 1.4). Deno, browsers and workers are refused when
+the transport is constructed. The [typed Node example](examples/enclava-node.ts)
 shows how to verify local verifier artifacts and prepare the client. Importing
 the example does not contact a provider or spend funds.
 

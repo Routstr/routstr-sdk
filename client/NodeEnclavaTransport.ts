@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import { Agent, request } from "node:https";
 import type { IncomingMessage } from "node:http";
 import { isIP } from "node:net";
-import { checkServerIdentity, connect, type TLSSocket } from "node:tls";
+import { checkServerIdentity, connect, TLSSocket } from "node:tls";
 import type { NostrEvent } from "applesauce-core/helpers";
 import {
   attestEnclavaProvider,
@@ -286,11 +286,30 @@ function duration(value: number, name: string, min: number): number {
   return value;
 }
 
+/**
+ * The transport needs a Node-compatible `node:https`/`node:tls` surface, not a
+ * particular runtime name: a TLS socket that exposes the peer certificate,
+ * renegotiation that can be disabled, and an Agent whose `createConnection`
+ * can be pinned to that one socket. Node provides it, and so does Bun (verified
+ * on Bun 1.4: `getPeerX509Certificate`, `disableRenegotiation`,
+ * `Agent.createConnection` and request socket identity all behave like Node).
+ * Runtimes that do not present `process.release.name` (Deno, browsers, workers)
+ * are refused before any request is built.
+ */
+function assertTlsBindingRuntime(): void {
+  const nodeCompatible = typeof process !== "undefined" && process.release?.name === "node";
+  const canBindPeerCertificate =
+    typeof TLSSocket.prototype.getPeerX509Certificate === "function" &&
+    typeof TLSSocket.prototype.disableRenegotiation === "function" &&
+    typeof Agent.prototype.createConnection === "function";
+  if (!nodeCompatible || !canBindPeerCertificate) {
+    throw new Error("Enclava TLS binding requires a Node-compatible runtime with peer-certificate access");
+  }
+}
+
 /** One TLS socket per sensitive request. Never hand bytes to HTTP before appraisal. */
 export function createEnclavaProviderFetch(config: EnclavaProviderConfig): ProviderFetch {
-  if (typeof process === "undefined" || process.release?.name !== "node" || process.versions.bun) {
-    throw new Error("Enclava TLS binding requires Node.js");
-  }
+  assertTlsBindingRuntime();
   const { origin, coordinate, releasePubkey, imageRepository, ca, appraiser } = config;
   const resolveIdentity = config.resolveIdentity.bind(config);
   if (new URL(origin).origin !== origin || new URL(origin).protocol !== "https:") {

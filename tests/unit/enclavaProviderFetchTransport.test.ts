@@ -1,7 +1,7 @@
 import { createServer } from "node:https";
 import { X509Certificate } from "node:crypto";
 import type { ServerResponse } from "node:http";
-import type { TLSSocket } from "node:tls";
+import { TLSSocket } from "node:tls";
 import { finalizeEvent, getPublicKey } from "applesauce-core/helpers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ENCLAVA_PROOF_BUNDLE_MEDIA_TYPE, enclavaSha256Hex, spkiSha256FromPeerCertificate,
@@ -149,6 +149,20 @@ describe("Enclava attested fetch over loopback TLS", () => {
 
   it("rejects a BOM-prefixed byte policy at configuration time", () => {
     expect(() => createEnclavaProviderFetch({ ...options(), policy: new TextEncoder().encode(`\uFEFF${policy}`) })).toThrow();
+  });
+
+  it("refuses a runtime that cannot expose the TLS peer certificate", () => {
+    // The runtime probe accepts Node and Bun by capability, not by name; a
+    // runtime whose TLSSocket cannot report the appraised peer must be refused
+    // before any request is built.
+    const original = TLSSocket.prototype.getPeerX509Certificate;
+    // @ts-expect-error simulating a runtime without the capability
+    TLSSocket.prototype.getPeerX509Certificate = undefined;
+    try {
+      expect(() => createEnclavaProviderFetch(options())).toThrow(/Node-compatible runtime/);
+    } finally {
+      TLSSocket.prototype.getPeerX509Certificate = original;
+    }
   });
 
   it("does not impose a 60s header deadline on a caller-budgeted request", async () => {

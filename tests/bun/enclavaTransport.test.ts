@@ -1,0 +1,268 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { X509Certificate } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { createServer } from "node:https";
+import type { ServerResponse } from "node:http";
+import type { TLSSocket } from "node:tls";
+import { finalizeEvent, getPublicKey } from "applesauce-core/helpers";
+import {
+  ENCLAVA_PROOF_BUNDLE_MEDIA_TYPE,
+  enclavaSha256Hex,
+  spkiSha256FromPeerCertificate,
+  type EnclavaAppraiseInput,
+} from "../../client/EnclavaAttest";
+import { getAttestationMetadata } from "../../client/attestationMetadata";
+import {
+  createEnclavaProviderFetch,
+  createNodeEnclavaAppraiser,
+  type EnclavaProviderConfig,
+} from "../../client/NodeEnclavaTransport";
+import { ProviderPrewriteError } from "../../client/ProviderFetch";
+import { enclavaTestPolicy, passEnclavaTestAppraisal as pass } from "../fixtures/enclavaAppraisal";
+import { ENCLAVA_TEST_TLS_CERT as cert, ENCLAVA_TEST_TLS_KEY as key } from "../fixtures/enclavaTls";
+
+/**
+ * Bun regression coverage for the Node-only Enclava transport.
+ *
+ * `createEnclavaProviderFetch` used to refuse every runtime whose name was not
+ * "node", which excluded Bun even though Bun implements the `node:https` and
+ * `node:tls` surface the transport relies on (peer certificate access,
+ * `disableRenegotiation`, and an Agent whose `createConnection` can be pinned
+ * to one socket). These tests exercise that surface on the runtime running the
+ * suite, so CI's Bun job fails if a Bun upgrade drops one of the capabilities
+ * the runtime probe accepts.
+ */
+
+const nodeKey = new Uint8Array(32).fill(1);
+const teamKey = new Uint8Array(32).fill(2);
+const coordinate = `38421:${getPublicKey(nodeKey)}:test`;
+const imageRepository = "ghcr.io/routstr/core";
+const digest = `sha256:${"a".repeat(64)}`;
+const policy = enclavaTestPolicy(digest);
+const paid = { method: "POST", headers: { authorization: "Bearer secret" }, body: "private prompt" };
+
+const VERIFIER_LOADER = `
+let ready = false;
+let wasmBytes = 0;
+export default async ({ module_or_path }) => {
+  wasmBytes = module_or_path.byteLength;
+  // Instantiate the exact pinned bytes the caller handed us.
+  new WebAssembly.Instance(new WebAssembly.Module(module_or_path));
+  ready = true;
+};
+export function verify_bundle(bundle, policy, contextJson) {
+  if (!ready) throw new Error("verify_bundle called before the WASM initializer ran");
+  const context = JSON.parse(contextJson);
+  const spki = context.observed_channel_spki_sha256;
+  return JSON.stringify({
+    verdict: "PASS",
+    target_origin: context.expected_target_origin,
+    challenge_nonce: context.challenge_nonce,
+    wasm_bytes: wasmBytes,
+    bundle_text: new TextDecoder().decode(bundle),
+    policy_bytes: policy.length,
+    checks: [
+      { id: "binding.challenge_nonce", outcome: "PASS" },
+      { id: "transport.tls_channel_spki", outcome: "PASS", observed: spki, expected: spki },
+    ],
+  });
+}
+`;
+
+// A valid, empty WebAssembly module: enough to prove the pinned bytes are the
+// bytes that get compiled and instantiated, without vendoring the 1.2 MB
+// `enclava-verifier-web` artifact into the repository.
+const EMPTY_WASM = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+
+describe("Enclava attested transport on Bun", () => {
+  let server: ReturnType<typeof createServer>;
+  let origin: string;
+  let connections: TLSSocket[];
+  let bytes: Map<TLSSocket, number>;
+  let requests: { path: string; headers: Record<string, unknown>; body: string; socket: TLSSocket }[];
+  let proofs: { socket: TLSSocket; nonce: string }[];
+  let reply: (res: ServerResponse) => void;
+  let replyProof: (res: ServerResponse) => void;
+  let appraiseHook: ((input: EnclavaAppraiseInput) => ReturnType<typeof pass>) | undefined;
+
+  beforeEach(async () => {
+    connections = [];
+    requests = [];
+    proofs = [];
+    bytes = new Map();
+    appraiseHook = undefined;
+    replyProof = res => {
+      res.writeHead(200, { "content-type": ENCLAVA_PROOF_BUNDLE_MEDIA_TYPE });
+      res.end("proof fixture");
+    };
+    reply = res => {
+      res.writeHead(200, "provider status", { "x-routstr-request-id": "wallet-id" });
+      res.end("provider response");
+    };
+    server = createServer({ key, cert }, (req, res) => {
+      const url = new URL(req.url!, origin);
+      const socket = req.socket as TLSSocket;
+      if (url.pathname === "/.well-known/confidential/proof-bundle") {
+        proofs.push({ socket, nonce: url.searchParams.get("nonce")! });
+        replyProof(res);
+        return;
+      }
+      const chunks: Buffer[] = [];
+      req.on("data", chunk => chunks.push(chunk));
+      req.on("end", () => {
+        requests.push({ path: req.url!, headers: req.headers, body: Buffer.concat(chunks).toString(), socket });
+        reply(res);
+      });
+    });
+    server.on("secureConnection", socket => {
+      connections.push(socket);
+      socket.on("data", data => { bytes.set(socket, (bytes.get(socket) ?? 0) + data.length); });
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Expected server address");
+    origin = `https://127.0.0.1:${address.port}`;
+  });
+
+  afterEach(async () => {
+    for (const socket of connections) socket.destroy();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  });
+
+  function options(imageDigest = digest, signer = teamKey): EnclavaProviderConfig {
+    const release = finalizeEvent({ kind: 8428, created_at: 1, tags: [], content: JSON.stringify({
+      schema: "routstr.enclava-image-release.v1", scheme: "enclava-tee", image: `${imageRepository}@${imageDigest}`, image_digest: imageDigest,
+    }) }, signer);
+    const announcement = finalizeEvent({ kind: 38421, created_at: 1, content: "", tags: [
+      ["d", "test"], ["u", origin], ["attestation", "enclava-tee", origin, release.id],
+    ] }, nodeKey);
+    return { coordinate, origin, imageRepository, policy, releasePubkey: getPublicKey(teamKey), ca: cert,
+      appraiser: input => (appraiseHook ?? pass)(input), resolveIdentity: () => ({ announcement, release }) };
+  }
+
+  test("accepts this runtime: the pinned bytes are appraised from a data: URL import", async () => {
+    const verifier = await import(`data:text/javascript;base64,${btoa(VERIFIER_LOADER)}`);
+    const appraiser = createNodeEnclavaAppraiser(verifier as never, EMPTY_WASM);
+
+    const appraisal = await appraiser({
+      bundle: new TextEncoder().encode("proof fixture"),
+      policy: new TextEncoder().encode(policy),
+      policyJson: policy,
+      context: {
+        challenge_nonce: "b".repeat(64),
+        expected_target_origin: origin,
+        now_unix_seconds: 1_700_000_000,
+        observed_channel_spki_sha256: "c".repeat(64),
+      },
+    });
+
+    expect(appraisal).toMatchObject({
+      verdict: "PASS",
+      target_origin: origin,
+      challenge_nonce: "b".repeat(64),
+      wasm_bytes: EMPTY_WASM.byteLength,
+      bundle_text: "proof fixture",
+      policy_bytes: new TextEncoder().encode(policy).byteLength,
+    });
+    expect(appraisal.checks?.find(check => check.id === "transport.tls_channel_spki"))
+      .toMatchObject({ outcome: "PASS", observed: "c".repeat(64) });
+  });
+
+  test("pins the appraised socket and records the SPKI of the connection it used", async () => {
+    const expectedSpki = await spkiSha256FromPeerCertificate(new X509Certificate(cert));
+    let paidBytesBeforeAppraisal: number | undefined;
+
+    appraiseHook = async input => {
+      paidBytesBeforeAppraisal = bytes.get(connections[0]);
+      expect(input.context.observed_channel_spki_sha256).toBe(expectedSpki);
+      expect(input.context.challenge_nonce).toBe(Buffer.from(proofs[0].nonce, "base64url").toString("hex"));
+      expect(new TextDecoder().decode(input.bundle)).toBe("proof fixture");
+      // The proof must not travel on the connection that will carry the prompt.
+      expect(proofs[0].socket).not.toBe(connections[0]);
+      return pass(input);
+    };
+
+    const response = await createEnclavaProviderFetch(options())(`${origin}/v1/chat/completions`, paid);
+
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe("provider response");
+    expect(paidBytesBeforeAppraisal).toBeUndefined();
+    expect(requests).toHaveLength(1);
+    expect(requests[0]).toMatchObject({ path: "/v1/chat/completions", body: paid.body });
+    expect(requests[0].headers).toMatchObject(paid.headers);
+    expect(requests[0].socket).toBe(connections[0]);
+    expect(connections).toHaveLength(2);
+    expect(getAttestationMetadata(response)).toEqual({
+      channel_spki_sha256: expectedSpki,
+      bundle_sha256: await enclavaSha256Hex(new TextEncoder().encode("proof fixture")),
+      policy_sha256: await enclavaSha256Hex(new TextEncoder().encode(policy)),
+    });
+  });
+
+  test("writes zero paid bytes when the appraisal rejects", async () => {
+    const providerFetch = createEnclavaProviderFetch({ ...options(), appraiser: async input => {
+      const appraisal = await pass(input);
+      appraisal.checks.at(-1)!.observed = "f".repeat(64);
+      return appraisal;
+    } });
+
+    await expect(providerFetch(`${origin}/v1/wallet/topup`, paid)).rejects.toBeInstanceOf(ProviderPrewriteError);
+    expect(bytes.get(connections[0])).toBeUndefined();
+    expect(requests).toHaveLength(0);
+  });
+});
+
+/**
+ * The real `enclava-verifier-web` artifact cannot live in this repository.
+ * Point these at a verified copy (see the SDK README, "Operate and re-pin") to
+ * replay a retained bundle through the pinned WASM verifier on Bun:
+ *
+ *   ENCLAVA_VERIFIER_JS=/path/pkg/enclava_verifier_wasm.js \
+ *   ENCLAVA_VERIFIER_WASM=/path/pkg/enclava_verifier_wasm_bg.wasm \
+ *   ENCLAVA_POLICY=/path/trust-policy.json \
+ *   ENCLAVA_BUNDLE=/path/evidence.bundle \
+ *   ENCLAVA_BUNDLE_NONCE=<hex of the 32-byte challenge the bundle answered> \
+ *   ENCLAVA_BUNDLE_SPKI=<hex SPKI of the channel that served it> \
+ *   bun test tests/bun/enclavaTransport.test.ts
+ */
+const liveArtifacts = {
+  js: process.env.ENCLAVA_VERIFIER_JS,
+  wasm: process.env.ENCLAVA_VERIFIER_WASM,
+  policy: process.env.ENCLAVA_POLICY,
+  bundle: process.env.ENCLAVA_BUNDLE,
+  nonce: process.env.ENCLAVA_BUNDLE_NONCE,
+  spki: process.env.ENCLAVA_BUNDLE_SPKI,
+};
+
+test.skipIf(Object.values(liveArtifacts).some(value => !value))(
+  "appraises a retained bundle with the pinned enclava-verifier-web WASM",
+  async () => {
+    const [js, wasm, policyBytes, bundle] = await Promise.all([
+      readFile(liveArtifacts.js!),
+      readFile(liveArtifacts.wasm!),
+      readFile(liveArtifacts.policy!),
+      readFile(liveArtifacts.bundle!),
+    ]);
+    const verifier = await import(`data:text/javascript;base64,${js.toString("base64")}`);
+    const appraiser = createNodeEnclavaAppraiser(verifier as never, wasm);
+
+    const appraisal = await appraiser({
+      bundle,
+      policy: policyBytes,
+      policyJson: policyBytes.toString("utf8"),
+      context: {
+        challenge_nonce: liveArtifacts.nonce!,
+        expected_target_origin: "https://enclava.redsh1ft.com",
+        now_unix_seconds: Math.floor(Date.now() / 1000),
+        observed_channel_spki_sha256: liveArtifacts.spki!,
+      },
+    });
+
+    expect(appraisal.verdict).toBe("PASS");
+    expect(appraisal.policy_sha256).toBe(await enclavaSha256Hex(policyBytes));
+    expect(appraisal.bundle_sha256).toBe(await enclavaSha256Hex(bundle));
+    const failed = (appraisal.checks ?? []).filter(check => check.outcome !== "PASS");
+    expect(failed).toEqual([]);
+  },
+  30_000,
+);
