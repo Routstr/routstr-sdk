@@ -1856,9 +1856,9 @@ export class BalanceManager {
         });
         requestId = response.headers.get("x-routstr-request-id") || undefined;
         if (response.ok) {
-          // HTTP success settled the deposit; its unused body must not keep
-          // the socket alive or turn a successful payment into a retry.
-          void response.body?.cancel().catch(() => {});
+          // HTTP success settled the deposit; its body must not delay it or
+          // turn it into a retry.
+          void this._receiveTopUpChange(response);
           signal.throwIfAborted();
           return { response, responseBody: undefined };
         }
@@ -1912,6 +1912,20 @@ export class BalanceManager {
         success: false,
         error: "Unknown error occurred during top up request",
       };
+    }
+  }
+
+  /** A deposit the node swapped in from a mint it does not trust returns the
+   *  unused Lightning fee reserve as change. */
+  private async _receiveTopUpChange(response: Response): Promise<void> {
+    try {
+      const body = await withWalletDeadline(10_000, (signal) => readWalletBody(response, signal));
+      const change = JSON.parse(body)?.change_token;
+      if (typeof change !== "string") return;
+      const received = await this.cashuSpender.receiveTokenForRecovery(change);
+      if (!received.success) this.logger.warn(`Top-up change kept for recovery: ${received.message}`);
+    } catch (error) {
+      this.logger.error("Could not take back top-up change", error);
     }
   }
 

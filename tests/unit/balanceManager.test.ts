@@ -1306,3 +1306,61 @@ describe("refundApiKey parks the refund token before receiving it", () => {
     expect(parked().sort()).toEqual(["refund-a", "refund-b"]);
   });
 });
+
+describe("topUp takes back the change of a swapped deposit", () => {
+  const MINT = "https://mint.example.com";
+  const NODE = "https://node.example.com/";
+  const originalFetch = globalThis.fetch;
+
+  const setup = (receiveToken: WalletAdapter["receiveToken"]) => {
+    let cached: ReturnType<StorageAdapter["getCachedReceiveTokens"]> = [];
+    const storage: StorageAdapter = {
+      ...createStatefulStorage({ apiKeys: { [NODE]: { key: "key", balance: 0, lastUsed: null } } }),
+      getCachedReceiveTokens: () => cached,
+      setCachedReceiveTokens: (tokens) => {
+        cached = tokens;
+      },
+    };
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ change_token: "change", change_amount: 9, msats: 990_000 }), {
+        status: 200,
+      })) as typeof fetch;
+    const receive = vi.fn(receiveToken);
+    const wallet = createWallet({
+      getBalances: async () => ({ [MINT]: 2000 }),
+      getMintUnits: () => ({ [MINT]: "sat" }),
+      receiveToken: receive,
+    });
+    const manager = new BalanceManager(wallet, storage);
+    return {
+      topUp: () => manager.topUp({ mintUrl: MINT, baseUrl: NODE, amount: 1000 }),
+      receive,
+      parked: () => cached.map((entry) => entry.token),
+    };
+  };
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  it("receives the change into the wallet", async () => {
+    const { topUp, receive, parked } = setup(async () => ({ success: true, amount: 9, unit: "sat" }));
+
+    expect((await topUp()).success).toBe(true);
+    await vi.waitFor(() => {
+      expect(receive).toHaveBeenCalledWith("change");
+      expect(parked()).toEqual([]);
+    });
+  });
+
+  it("keeps the change for recovery when the mint is down", async () => {
+    const { topUp, receive, parked } = setup(async () => {
+      throw new Error("Failed to fetch mint");
+    });
+
+    expect((await topUp()).success).toBe(true);
+    await vi.waitFor(() => expect(receive).toHaveBeenCalledWith("change"));
+    await new Promise((resolve) => setTimeout(resolve));
+    expect(parked()).toEqual(["change"]);
+  });
+});
