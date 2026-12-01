@@ -2795,7 +2795,7 @@ export class RoutstrClient {
               JSON.stringify([params.mode, baseUrl, params.token]),
               (signal) =>
                 this._ensureProviderBalance({
-                  mode: params.mode, signal, mintUrl, baseUrl, token: params.token,
+                  mode: params.mode, signal, mintUrl, baseUrl, token: params.token, storedKeyOnly: true,
                   requiredSats: params.requiredSats,
                   targetSats: params.requiredSats,
                   shortfallMultiplier: TOPUP_MARGIN,
@@ -4228,6 +4228,7 @@ export class RoutstrClient {
         mintUrl: snapshot.mintUrl,
         baseUrl: snapshot.baseUrl,
         token: snapshot.token,
+        storedKeyOnly: true,
         requiredSats: snapshot.requiredSats,
         targetSats: snapshot.requiredSats * TOPUP_MARGIN,
         minimumFraction: PROACTIVE_TOPUP_MIN_FRACTION,

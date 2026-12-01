@@ -77,6 +77,7 @@ describe("automatic ensure-balance funding", () => {
 
   it("routes automatic stale snapshots from separate clients through the shared coordinator", async () => {
     const ctx = await setup(); let available = 0;
+    ctx.storage.setApiKey(baseUrl, "key");
     const clients = Array.from({ length: 12 }, () => new RoutstrClient(ctx.wallet, ctx.storage,
       ctx.discovery, "min", "apikeys", { logger: noopLogger }));
     const entered = gate(), release = gate();
@@ -144,6 +145,48 @@ describe("automatic ensure-balance funding", () => {
     expect(other.sendToken).toHaveBeenCalledTimes(1);
     release.release(); await Promise.all([pending, sameProvider]);
     expect(ctx.sendToken).toHaveBeenCalledTimes(3);
+  });
+
+  it("does not fund a key a refund dropped while the top-up waited", async () => {
+    const ctx = await setup(); const manager = ctx.manager(); const blocker = await blockedWallet(ctx);
+    ctx.storage.setApiKey(baseUrl, "key");
+    vi.spyOn(manager, "getTokenBalance").mockResolvedValue(balance(0));
+    const post = vi.spyOn(manager as any, "_postTopUp").mockResolvedValue({ success: true });
+    const waiting = manager.ensureBalance(ensure());
+    ctx.storage.removeApiKey(baseUrl); blocker.release(); await blocker.pending;
+    expect(await waiting).toMatchObject({ success: false, message: expect.stringContaining("no longer stored") });
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it("funds no other key than the stored one on the client's behalf", async () => {
+    const ctx = await setup(); const manager = ctx.manager();
+    // a refund dropped "key" and a new key took its place before a late 402 for "key"
+    ctx.storage.setApiKey(baseUrl, "new-key");
+    vi.spyOn(manager, "getTokenBalance").mockResolvedValue(balance(0));
+    const post = vi.spyOn(manager as any, "_postTopUp").mockResolvedValue({ success: true });
+    expect(await manager.ensureBalance(ensure({ storedKeyOnly: true })))
+      .toMatchObject({ success: false, message: expect.stringContaining("no longer stored") });
+    expect(post).not.toHaveBeenCalled();
+    // a caller funding a key of its own still can
+    expect(await manager.ensureBalance(ensure())).toMatchObject({ success: true });
+  });
+
+  it("holds a refund from a manager with another wallet while a top-up of the same keys runs", async () => {
+    const ctx = await setup(); const manager = ctx.manager();
+    ctx.storage.setApiKey(baseUrl, "key");
+    vi.spyOn(manager, "getTokenBalance").mockResolvedValue(balance(0));
+    const blocker = gate(); const entered = gate();
+    vi.spyOn(manager as any, "_postTopUp").mockImplementation(async () => {
+      entered.release(); await blocker.promise; return { success: true };
+    });
+    const funding = manager.ensureBalance(ensure({ storedKeyOnly: true }));
+    await entered.promise;
+    const other = new BalanceManager({ ...ctx.wallet }, ctx.storage, ctx.discovery, undefined, noopLogger);
+    const refund = vi.spyOn(other as any, "_refundApiKeyImpl");
+    expect(await other.refundApiKey({ mintUrl, baseUrl, apiKey: "key" }))
+      .toMatchObject({ success: false, message: expect.stringContaining("topup in progress") });
+    expect(refund).not.toHaveBeenCalled();
+    blocker.release(); await funding;
   });
 
   it("keeps explicit manual deposits additive", async () => {
