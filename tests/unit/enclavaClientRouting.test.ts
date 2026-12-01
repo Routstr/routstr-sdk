@@ -125,7 +125,7 @@ describe("Enclava client routing on the API-key flow", () => {
     h.wire.mockRejectedValueOnce(failure);
     await expect(h.routedRequest()).rejects.toBe(failure);
     expect(h.names()).toEqual([`${A}v1/responses`]);
-    expect(markFailed).toHaveBeenCalledExactlyOnceWith(A, expect.any(String));
+    expect(markFailed).toHaveBeenCalledExactlyOnceWith(A, expect.any(String), undefined, undefined, true);
 
     if (deadlineScope === "SDK") {
       h.wire.mockImplementationOnce((_input, init) => new Promise((_, reject) => {

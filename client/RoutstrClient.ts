@@ -27,6 +27,8 @@ import type {
   StorageAdapter,
 } from "../wallet/interfaces";
 import type { DiscoveryAdapter } from "../discovery/interfaces";
+import { describeProviderReachability } from "../discovery/providerReachability";
+import { safeUrl } from "../storage/requestLifecycle/privacy";
 import type { UsageTrackingDriver } from "../storage/usageTracking";
 import type { SdkStore } from "../storage/store";
 import { CashuSpender } from "../wallet/CashuSpender";
@@ -1601,6 +1603,21 @@ export class RoutstrClient {
     const releaseHold = trackInFlight(providerKey(baseUrl, token), signal);
     try {
       const url = providerRequestUrl(baseUrl, path);
+      if (this.getDebugLevel() === "DEBUG") {
+        let lastModelFetchAt: number | null | undefined;
+        try {
+          lastModelFetchAt = this.discoveryAdapter?.getProviderLastUpdate?.(baseUrl);
+        } catch {
+          // A diagnostic lookup must not prevent the attempt.
+        }
+        const modelId = params.requestedModelId ?? params.selectedModel?.id;
+        const label = modelId ? ` for ${modelId}` : "";
+        // safeUrl drops userinfo, query and fragment; never log auth headers.
+        this._log("DEBUG", redactCredentials(
+          `Attempting provider${label}: ${safeUrl(url)} (${describeProviderReachability(lastModelFetchAt)})`,
+          [token, params.userCacheSecret],
+        ));
+      }
       let requestLogId: string | undefined;
       try { requestLogId = await this.requestResponseLogSink?.logRequest?.({
         requestId: params.lifecycle?.requestId,
@@ -1861,7 +1878,13 @@ export class RoutstrClient {
         // nested failover attempt, which records its own failure.
         const providerTimeout = localTimeout || error instanceof ProviderDeadlineError;
         if (!headersReceived && !signal?.aborted && error?.name !== "AbortError" && (providerTimeout || networkFailure)) {
-          this.providerManager.markFailed(baseUrl, providerTimeout ? "Inference deadline expired" : "Inference transport failed");
+          this.providerManager.markFailed(
+            baseUrl,
+            providerTimeout ? "Inference deadline expired" : "Inference transport failed",
+            undefined,
+            undefined,
+            true
+          );
         }
         deadline.dispose();
         throw error;
@@ -2831,12 +2854,13 @@ export class RoutstrClient {
       !unknownPathError &&
       !localWalletShortfall
     ) {
-      this.providerManager.markFailed(
-        baseUrl,
-        failReason,
-        cooldownScope.modelId,
-        cooldownScope.modelPath
-      );
+      if (status === -1 && !prewriteError) {
+        this.providerManager.markFailed(baseUrl, failReason, undefined, undefined, true);
+      } else {
+        // A mint outage or a pre-write policy failure does not establish that
+        // the provider's HTTP transport is down. Keep the existing cooldown.
+        this.providerManager.markFailed(baseUrl, failReason, cooldownScope.modelId, cooldownScope.modelPath);
+      }
       this._log(
         "DEBUG",
         `[RoutstrClient] _handleErrorResponse: Marked ${

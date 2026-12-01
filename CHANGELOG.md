@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Provider reachability
+
+- Automatic routing and failover prefer recent model catalogs, then price.
+  A transport failure immediately puts a provider on a persisted 25-minute
+  hold. Routing still tries a held node if nothing else is usable for the
+  model. A newer successful model discovery or inference lifts the hold
+  without clearing unrelated model or path cooldowns.
+- Debug logs report catalog reachability before each inference attempt,
+  including failover attempts.
+
 ### Model-path cache
 
 - Clearing the model-path cache now prevents older pending requests from
