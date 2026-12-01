@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### Enclava transport on Bun
+
+- `createEnclavaProviderFetch` refuses a runtime by capability instead of by
+  name. It requires `process.release.name === "node"` (set by Node and Bun) and
+  the `node:tls`/`node:https` surface the transport binds to:
+  `TLSSocket.prototype.getPeerX509Certificate`,
+  `TLSSocket.prototype.disableRenegotiation` and `Agent.prototype.createConnection`.
+  Bun 1.4 satisfies all three, so `NodeRoutstrClient` with Enclava pins and
+  `teeRequired` now work in Bun as well as Node. Deno, browsers and workers are
+  still rejected at construction, before any request is built.
+- `tests/bun/enclavaTransport.test.ts` pins that surface on the runtime running
+  the suite: data-URL WASM appraisal, SPKI extraction from the appraised socket,
+  request pinning to that socket, zero paid bytes on rejection, and an
+  env-gated replay of the real `enclava-verifier-web` artifact.
+
 ### Provider review sync
 
 - `syncReviewedProvidersFromNostr` accepts `{ allowNetworkRefresh: false }` to
