@@ -1092,6 +1092,7 @@ export class BalanceManager {
       (options.shortfallMultiplier ?? 1) <= 0) {
       return { success: false, message: "Invalid balance requirement" };
     }
+    const wasStored = !!this._storedRefundKey(options.baseUrl, options.token);
     return this._settleTopUp(options.baseUrl, async () => {
       // Hold the settlement barrier across reading, sizing and posting. Mint
       // operations have their own queue; do not re-enter the top-up barrier.
@@ -1115,6 +1116,11 @@ export class BalanceManager {
       if (capError) return { success: false, message: capError };
       const guard = this._canRunProviderWalletOperation(options.baseUrl, "topup");
       if (!guard.allowed) return { success: false, message: guard.reason };
+      // A refund can empty and drop the key while this waits; a deposit would
+      // then land on a key nothing stores.
+      if (wasStored && !this._storedRefundKey(options.baseUrl, options.token)) {
+        return { success: false, message: "API key is no longer stored for this provider" };
+      }
       const operationId = this._beginProviderWalletOperation(options.baseUrl, "topup");
       let skipped = false;
       try {
