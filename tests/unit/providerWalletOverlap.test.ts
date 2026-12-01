@@ -40,7 +40,7 @@ for (const type of ["refund", "topup"] as const) {
       for (const throws of [false, true]) {
         it(`keeps sibling locked when caller ${first} ${throws ? "throws" : "finishes"} first`, async () => {
           const { managers: m, gates } = setup();
-          const start = (i: number) => type === "refund" ? m[i].refundApiKey(refund) : m[i].topUp(topup);
+          const start = (i: number) => type === "refund" ? m[i].refundApiKey({ ...refund, apiKey: `key-${i}` }) : m[i].topUp(topup);
           const opposite = () => type === "refund" ? m[2].topUp(topup) : m[2].refundApiKey(refund);
           const pending = [start(0), start(1)];
           if (throws) {
@@ -82,7 +82,7 @@ it("a queued same-key refund cannot run or release the guard ahead of a live ref
 it("a skip preserves, but does not extend, a completed sibling's cooldown", async () => {
   const { managers: m, gates } = setup();
   const real = m[0].refundApiKey(refund);
-  const skipped = m[1].refundApiKey(refund);
+  const skipped = m[1].refundApiKey({ ...refund, apiKey: "other-key" });
   gates[0].resolve({ success: true });
   await real;
   await vi.advanceTimersByTimeAsync(5_000);
@@ -118,7 +118,7 @@ it("all skipped overlapping refunds leave no cooldown", async () => {
 it("a final throwing refund starts a fresh cooldown", async () => {
   const { managers: m, gates } = setup();
   const first = m[0].refundApiKey(refund);
-  const last = m[1].refundApiKey(refund);
+  const last = m[1].refundApiKey({ ...refund, apiKey: "other-key" });
   gates[0].resolve({ success: true });
   await first;
   await vi.advanceTimersByTimeAsync(10_001);
