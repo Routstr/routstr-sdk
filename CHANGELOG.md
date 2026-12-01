@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Provider review sync
+
+- `syncReviewedProvidersFromNostr` accepts `{ allowNetworkRefresh: false }` to
+  evaluate the review policy from the trusted store alone. Without it, a base
+  URL that the kind-38421 index does not know triggers a live relay fetch on
+  every call, so a local enable/disable paid a relay round-trip (hundreds of
+  milliseconds, up to the 5 s query timeout) to reach the same verdict. An
+  unresolved URL still fails closed: it is unreviewed, never enabled. The
+  default is unchanged, because the refresh is what recovers a node whose
+  announcement is missing from the persistent cache.
+
 ### Provider reachability
 
 - Automatic routing and failover prefer recent model catalogs, then price.

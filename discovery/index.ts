@@ -11,5 +11,6 @@ export {
   type BootstrapOptions,
   type ProviderReviewIndex,
   type ReviewLabelMatch,
+  type ReviewSyncOptions,
 } from "./ModelManager";
 export { MintDiscovery } from "./MintDiscovery";

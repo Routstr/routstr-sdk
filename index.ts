@@ -17,6 +17,7 @@ export {
   type ModelManagerConfig,
   type ProviderReviewIndex,
   type ReviewLabelMatch,
+  type ReviewSyncOptions,
   MintDiscovery,
 } from "./discovery";
 

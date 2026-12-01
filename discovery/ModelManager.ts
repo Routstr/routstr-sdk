@@ -286,6 +286,26 @@ export interface ProviderReviewIndex {
   latestLabelByNode: Map<string, string>;
 }
 
+/**
+ * Options for {@link ModelManager.syncReviewedProvidersFromNostr}.
+ */
+export interface ReviewSyncOptions {
+  /**
+   * Whether a base URL that the trusted kind-38421 index does not know may
+   * trigger a live relay fetch to resolve its node identity. Defaults to
+   * `true`, which is what recovers a node whose announcement is missing from
+   * the persistent cache.
+   *
+   * Set this to `false` on paths that must not wait on relays — an interactive
+   * enable/disable, a UI toggle, or a read served from cache. An unresolved URL
+   * is evaluated as unreviewed, which fails closed exactly as the refresh would
+   * for a URL relays do not know either; the only thing skipped is the
+   * round-trip, which repeats on every call while the announcement stays
+   * missing. `forceRefresh` still refreshes unconditionally.
+   */
+  allowNetworkRefresh?: boolean;
+}
+
 /** Result of resolving review labels to provider base URLs. */
 export interface ReviewLabelMatch {
   /** Provider base URLs whose latest review label matched a request. */
@@ -1186,12 +1206,16 @@ export class ModelManager {
    * Manually re-enabled providers are exempt.
    *
    * @param baseUrls Current provider base URLs to evaluate
+   * @param providerNodes Pre-built index; rebuilt from the store when omitted
+   * @param forceRefresh Re-query relays for the index and the review events
+   * @param options See {@link ReviewSyncOptions}
    * @returns Array of provider base URLs disabled by the review set
    */
   async syncReviewedProvidersFromNostr(
     baseUrls: string[] = this.adapter.getBaseUrlsList(),
     providerNodes?: Map<string, Set<string>>,
-    forceRefresh: boolean = false
+    forceRefresh: boolean = false,
+    options: ReviewSyncOptions = {}
   ): Promise<string[] | null> {
     if (baseUrls.length === 0) return null;
 
@@ -1204,11 +1228,25 @@ export class ModelManager {
 
     if (!providerNodes || providerNodes.size === 0) {
       providerNodes = await this.rebuildProviderNodesFromStore(forceRefresh);
-      if (
-        !forceRefresh && providerNodes.size > 0 &&
-        baseUrls.some((url) => !providerNodes!.has(this.normalizeUrl(url)))
-      ) {
-        providerNodes = await this.rebuildProviderNodesFromStore(true);
+      const unknown =
+        providerNodes.size > 0
+          ? baseUrls.filter((url) => !providerNodes!.has(this.normalizeUrl(url)))
+          : [];
+      if (!forceRefresh && unknown.length > 0) {
+        if (options.allowNetworkRefresh === false) {
+          // A policy read must not become a relay round-trip. The verdict is
+          // unchanged: an announcement the store has never seen is one the
+          // refresh would not resolve either when relays do not have it, and an
+          // unresolved provider fails closed below.
+          this.logger.debug(
+            `NostrReviews: ${unknown.length} base URL(s) have no stored kind-38421 announcement; ` +
+              `evaluating them as unreviewed without a relay refresh (${unknown
+                .slice(0, 3)
+                .join(", ")}${unknown.length > 3 ? ", ..." : ""})`
+          );
+        } else {
+          providerNodes = await this.rebuildProviderNodesFromStore(true);
+        }
       }
       this.providerNodePubkeysByUrl = providerNodes;
     }
