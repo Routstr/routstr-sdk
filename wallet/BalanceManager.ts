@@ -304,7 +304,7 @@ const providerWalletOperations = new WeakMap<
 // the adapter cannot persist a marker or the caller supplied an unstored key.
 interface RefundMarkers {
   pending: Set<string>;
-  settlements: Map<string, Promise<unknown>>;
+  settlements: Map<string, Promise<RefundResult | void>>;
 }
 const refundMarkersByStorage = new WeakMap<object, RefundMarkers>();
 
@@ -547,7 +547,11 @@ export class BalanceManager {
       const settlements = this.refundMarkers.settlements;
       const previous = settlements.get(key);
       const run = () => this._refundApiKeyImpl({ mintUrl, baseUrl, apiKey, forceRefund });
-      const current = previous ? previous.then(run) : run();
+      // A queued refund of a key the one ahead just paid out shares that
+      // result: asking again only gets the spent payout handed out again.
+      const current = previous
+        ? previous.then((prior) => (prior?.success ? prior : run()))
+        : run();
       const tail = current.catch(() => {});
       settlements.set(key, tail);
       void tail.then(() => { if (settlements.get(key) === tail) settlements.delete(key); });

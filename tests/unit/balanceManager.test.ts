@@ -1293,6 +1293,33 @@ describe("refundApiKey parks the refund token before receiving it", () => {
     expect(ctx.parked()).toEqual(["refund-a"]);
   });
 
+  it("asks the node once when two refunds of one key overlap", async () => {
+    const asked: string[] = [];
+    let received = 0;
+    const { refund } = setup(async () => {
+      if (received++) throw new Error("Token already spent");
+      return { success: true, amount: 100, unit: "sat" };
+    }, (url) => asked.push(url));
+
+    const results = await Promise.all([refund(NODE_A, "key-a"), refund(NODE_A, "key-a")]);
+
+    expect(results.map((result) => result.success)).toEqual([true, true]);
+    expect(asked).toHaveLength(1);
+  });
+
+  it("asks again when the overlapping refund ahead did not pay out", async () => {
+    const asked: string[] = [];
+    const { refund } = setup(async () => {
+      if (asked.length < 2) throw new Error("Token already spent");
+      return { success: true, amount: 100, unit: "sat" };
+    }, (url) => asked.push(url));
+
+    const results = await Promise.all([refund(NODE_A, "key-a"), refund(NODE_A, "key-a")]);
+
+    expect(results.map((result) => result.success)).toEqual([false, true]);
+    expect(asked).toHaveLength(2);
+  });
+
   it("keeps both tokens when two refunds fail to receive at the same time", async () => {
     const { storage, refund, parked } = setup(async () => {
       await new Promise((resolve) => setTimeout(resolve, 10));
