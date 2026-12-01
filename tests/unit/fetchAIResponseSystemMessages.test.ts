@@ -113,6 +113,20 @@ describe("fetchAIResponse system messages", () => {
     expect(body.messages).toEqual(history);
   });
 
+  it("hands over an error that arrives inside the stream as a system note, not as the answer", async () => {
+    const stream = [
+      { choices: [{ delta: { content: "The answer is " } }] },
+      { error: { code: "UPSTREAM_TIMEOUT", message: "Upstream stream stalled" } },
+    ];
+    const finalize = vi.fn(async () => 0);
+    const response = Object.assign(new Response(stream.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("")), { finalize });
+    const callbacks = makeCallbacks();
+    await fetchAIResponse(fetchOptions([{ role: "user", content: "hello" }]), callbacks, makeDeps(vi.fn(async () => response)));
+    expect(vi.mocked(callbacks.onMessageAppend).mock.calls).toEqual([[{ role: "system", content: "Upstream stream stalled" }]]);
+    // the partial answer is still paid and logged
+    expect(finalize).toHaveBeenCalledOnce();
+  });
+
   it("does not invent a system message when the caller sends none", async () => {
     const body = await sentBody([
       { role: "user", content: "hello" },

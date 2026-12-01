@@ -359,7 +359,9 @@ export async function fetchAIResponse(
       options.abortSignal
     );
 
-    if (streamingResult.finish_reason === "content_filter") {
+    if (streamingResult.error) {
+      callbacks.onMessageAppend({ role: "system", content: streamingResult.error });
+    } else if (streamingResult.finish_reason === "content_filter") {
       callbacks.onMessageAppend({
         role: "assistant",
         content: "Your request was denied due to content filtering.",
