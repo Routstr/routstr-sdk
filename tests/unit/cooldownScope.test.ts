@@ -252,7 +252,8 @@ describe("_handleErrorResponse cooldown scope (provider-wide branches)", () => {
       BASE_URL,
       expect.stringContaining("status=-1"),
       undefined,
-      undefined
+      undefined,
+      true
     );
   });
 

@@ -80,5 +80,6 @@ export interface SdkStorageState {
     modelPath?: string;
     timestamp: number;
     cooldownUntil?: number;
+    transportFailure?: true;
   }>;
 }

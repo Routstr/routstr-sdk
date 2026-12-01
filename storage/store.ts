@@ -91,21 +91,14 @@ export interface SdkStorageStore extends SdkStorageState {
   setLastFailed: (value: Record<string, number>) => void;
   setLastFailedTimestamp: (baseUrl: string, timestamp: number) => void;
   setModelFailureStreaks: (value: SdkStorageStore["modelFailureStreaks"]) => void;
-  setProvidersOnCooldown: (
-    value: Array<{
-      baseUrl: string;
-      modelId?: string;
-      modelPath?: string;
-      timestamp: number;
-      cooldownUntil?: number;
-    }>
-  ) => void;
+  setProvidersOnCooldown: (value: SdkStorageStore["providersOnCooldown"]) => void;
   addProviderOnCooldown: (
     baseUrl: string,
     timestamp: number,
     modelId?: string,
     modelPath?: string,
-    cooldownUntil?: number
+    cooldownUntil?: number,
+    transportFailure?: true
   ) => void;
   /** Remove one cooldown scope: provider + path when modelPath is present,
    * otherwise provider + modelId (undefined modelId means provider-wide). */
@@ -425,15 +418,17 @@ const createEmptyStore = (
         modelPath: entry.modelPath,
         timestamp: entry.timestamp,
         cooldownUntil: entry.cooldownUntil,
+        ...(entry.transportFailure ? { transportFailure: true as const } : {}),
       }));
       void driver.setItem(SDK_STORAGE_KEYS.PROVIDERS_ON_COOLDOWN, normalized);
       set({ providersOnCooldown: normalized });
     },
-    addProviderOnCooldown: (baseUrl, timestamp, modelId, modelPath, cooldownUntil) => {
+    addProviderOnCooldown: (baseUrl, timestamp, modelId, modelPath, cooldownUntil, transportFailure) => {
       const normalized = normalizeBaseUrl(baseUrl);
       const current = get().providersOnCooldown;
       const updated = current.filter((entry) => !(entry.baseUrl === normalized && entry.modelPath === modelPath && (modelPath !== undefined || entry.modelId === modelId)));
-      updated.push({ baseUrl: normalized, modelId, modelPath, timestamp, cooldownUntil });
+      updated.push({ baseUrl: normalized, modelId, modelPath, timestamp, cooldownUntil,
+        ...(transportFailure ? { transportFailure } : {}) });
       void driver.setItem(SDK_STORAGE_KEYS.PROVIDERS_ON_COOLDOWN, updated);
       set({ providersOnCooldown: updated });
     },
@@ -572,13 +567,7 @@ const hydrateStoreFromDriver = async (
     >(SDK_STORAGE_KEYS.CLIENT_IDS, []),
     driver.getItem<string[]>(SDK_STORAGE_KEYS.FAILED_PROVIDERS, []),
     driver.getItem<Record<string, number>>(SDK_STORAGE_KEYS.LAST_FAILED, {}),
-    driver.getItem<Array<{
-      baseUrl: string;
-      modelId?: string;
-      modelPath?: string;
-      timestamp: number;
-      cooldownUntil?: number;
-    }>>(SDK_STORAGE_KEYS.PROVIDERS_ON_COOLDOWN, []),
+    driver.getItem<SdkStorageStore["providersOnCooldown"]>(SDK_STORAGE_KEYS.PROVIDERS_ON_COOLDOWN, []),
     driver.getItem<SdkStorageStore["modelFailureStreaks"]>(SDK_STORAGE_KEYS.MODEL_FAILURE_STREAKS, []),
   ]);
 
@@ -698,6 +687,7 @@ const hydrateStoreFromDriver = async (
     modelPath: entry.modelPath,
     timestamp: entry.timestamp,
     cooldownUntil: entry.cooldownUntil,
+    ...(entry.transportFailure ? { transportFailure: true as const } : {}),
   }));
 
   const ownedTokens = new Set(
