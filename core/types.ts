@@ -324,6 +324,7 @@ export interface StreamingResult {
   finish_reason?: string;
   citations?: string[];
   annotations?: AnnotationData[];
+  error?: string;
 }
 
 /**
