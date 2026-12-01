@@ -104,6 +104,35 @@ describe("provider reachability in shared routing", () => {
     expect(pm.isOnCooldown(B)).toBe(false);
   });
 
+  it("upgrades a transport hold only after two hard failures and keeps it after a probe", async () => {
+    const { updates, manager } = fixture({ [A]: [model(1)] });
+    const { store, hydrate } = createSdkStore({ driver: createMemoryDriver() });
+    await hydrate;
+    const pm = manager(store);
+    transportFailure(pm, A);
+    expect(store.getState().lastFailed[A]).toBeUndefined();
+
+    vi.setSystemTime(NOW + 10_000);
+    pm.markFailed(A, "mint unreachable");
+    expect(order(pm)).toEqual([A]);
+
+    vi.setSystemTime(NOW + 20_000);
+    pm.markFailed(A, "mint unreachable");
+    expect(order(pm)).toEqual([]);
+    expect(store.getState().providersOnCooldown).toEqual([
+      expect.objectContaining({ baseUrl: A, timestamp: NOW + 20_000 }),
+    ]);
+    expect(store.getState().providersOnCooldown[0]?.transportFailure).toBeUndefined();
+
+    vi.setSystemTime(NOW + 30_000);
+    updates[A] = Date.now();
+    expect(order(manager(store))).toEqual([]);
+    expect(order(pm)).toEqual([]);
+
+    vi.setSystemTime(NOW + 230_000);
+    expect(order(pm)).toEqual([A]);
+  });
+
   it("fails open even when all providers are held across restart", async () => {
     const { manager } = fixture({ [A]: [model(1)], [B]: [model(2)] });
     const driver = createMemoryDriver();

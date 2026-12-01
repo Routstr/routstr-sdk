@@ -1433,16 +1433,17 @@ export class ProviderManager {
     const now = Date.now();
     const key = cooldownKey(baseUrl, modelId, modelPath);
     const lastFailure = this.lastFailed.get(key);
+    const isTransportHold = transportFailure && modelId === undefined && modelPath === undefined;
 
-    // Track this failure in memory
-    this.lastFailed.set(key, now);
+    // A transport failure starts a hold, not a strike toward a hard cooldown.
+    if (!isTransportHold) this.lastFailed.set(key, now);
     this.failedProviders.add(baseUrl);
 
     // Persist to store. Model- and path-scoped strike counts stay in-memory
     // only; the cooldown entries themselves are persisted, so cross-restart
     // behavior is preserved once a cooldown actually triggers.
     if (this.store) {
-      if (modelId === undefined && modelPath === undefined) {
+      if (!isTransportHold && modelId === undefined && modelPath === undefined) {
         this.store.getState().setLastFailedTimestamp(baseUrl, now);
       }
       this.store.getState().addFailedProvider(baseUrl);
@@ -1458,7 +1459,7 @@ export class ProviderManager {
       return;
     }
 
-    if (transportFailure) {
+    if (isTransportHold) {
       // A transport failure must not downgrade an existing hard cooldown.
       const existing = this.providersOnCoolDown.get(key);
       if (existing && !existing.transportFailure) return;
@@ -1473,8 +1474,9 @@ export class ProviderManager {
       lastFailure !== undefined &&
       now - lastFailure < ProviderManager.COOLDOWN_DURATION_MS
     ) {
-      // Second failure within the window - add this scope to cooldown
-      if (!this.providersOnCoolDown.has(key)) {
+      // Upgrade a transport hold without restarting an existing hard cooldown.
+      const existing = this.providersOnCoolDown.get(key);
+      if (!existing || existing.transportFailure) {
         this.providersOnCoolDown.set(key, {
           baseUrl,
           modelId,
