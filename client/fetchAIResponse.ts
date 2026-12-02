@@ -47,6 +47,8 @@ export type { ResolveContextInput, ResolvedContext } from "./resolveRequestConte
  *    resolves a mint, and builds a RoutstrClient internally.
  */
 export interface FetchOptions {
+  sessionId?: string;
+  logger?: SdkLogger;
   requestLifecycleDriver?: RequestLifecycleDriver;
   lifecycle?: RequestLifecycleContext;
   trackLifecycle?: boolean;
@@ -121,6 +123,8 @@ export interface FetchOptions {
 
 interface FetchAIResponseClient {
   routeRequest(params: {
+    sessionId?: string;
+    logger?: SdkLogger;
     lifecycle?: RequestLifecycleContext;
     requestLifecycleDriver?: RequestLifecycleDriver;
     trackLifecycle?: boolean;
@@ -183,9 +187,10 @@ export async function fetchAIResponse(
     headers,
   } = options;
 
+  const logger = options.logger ?? deps.logger;
   let operation: EnclavaOperation | undefined;
   if (options.selectedModel && options.baseUrl && options.mintUrl) operation = deps.client?.beginEnclavaOperation?.();
-  const lifecycle = options.lifecycle ?? (options.trackLifecycle !== false ? await beginRequestLifecycle({ driver: options.requestLifecycleDriver ?? deps.client?.getRequestLifecycleDriver?.(), method: "POST", path: "/v1/chat/completions", modelId: options.modelId ?? options.selectedModel?.id, stream: true, mode: options.mode, logger: deps.logger }) : undefined);
+  const lifecycle = options.lifecycle ?? (options.trackLifecycle !== false ? await beginRequestLifecycle({ driver: options.requestLifecycleDriver ?? deps.client?.getRequestLifecycleDriver?.(), method: "POST", path: "/v1/chat/completions", modelId: options.modelId ?? options.selectedModel?.id, stream: true, mode: options.mode, logger }) : undefined);
   try {
     await lifecycle?.updateRequest({ modelId: options.modelId ?? options.selectedModel?.id, stream: true });
     const routingClient = deps.client;
@@ -210,7 +215,7 @@ export async function fetchAIResponse(
       client = deps.client;
     } else if (options.modelId) {
       // Auto-discovery path
-      if (!deps.logger) {
+      if (!logger) {
         throw new Error(
           "fetchAIResponse auto-discovery requires a logger in deps"
         );
@@ -246,7 +251,7 @@ export async function fetchAIResponse(
         mode: options.mode,
         routstrPubkey: options.routstrPubkey,
         routstrModelsPubkey: options.routstrModelsPubkey,
-        logger: deps.logger,
+        logger,
         modelManager: options.modelManager,
         providerManager: options.providerManager,
         client: routingClient?.getProviderManager && routingClient.setDebugLevel
@@ -309,6 +314,7 @@ export async function fetchAIResponse(
       : headers;
 
     const response = await client.routeRequest({
+      sessionId: options.sessionId, logger,
       lifecycle,
       requestLifecycleDriver: options.requestLifecycleDriver,
       trackLifecycle: options.trackLifecycle,
@@ -400,7 +406,7 @@ export async function fetchAIResponse(
       });
       return;
     }
-    handleError(error, callbacks, deps.alertLevel, deps.logger);
+    handleError(error, callbacks, deps.alertLevel, logger);
   } finally {
     if (lifecycle) callbacks.onRequestId?.(lifecycle.requestId);
     callbacks.onPaymentProcessing?.(false);

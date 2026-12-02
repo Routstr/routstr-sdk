@@ -41,6 +41,7 @@ export type { ResolveContextInput, ResolvedContext };
  * Options for routeRequests function
  */
 export interface RouteRequestOptions {
+  sessionId?: string;
   requestLifecycleDriver?: RequestLifecycleDriver;
   lifecycle?: RequestLifecycleContext;
   /** Optional: abort the in-flight request and stream consumption. */
@@ -280,6 +281,7 @@ export async function routeRequests(
     } = await awaitWithAbort(resolveRouteRequestContext(options), options.signal);
 
     const response = await client.routeRequest({
+      sessionId: options.sessionId, logger: options.logger,
       lifecycle,
       requestLifecycleDriver: options.requestLifecycleDriver,
       trackLifecycle: options.trackLifecycle,

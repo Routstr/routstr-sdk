@@ -1,3 +1,4 @@
+import { reduceAggregate } from "../../storage/usageTracking/aggregate";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { RoutstrClient, type EnclavaOperation, type RoutstrClientConfig, type RouteRequestParams } from "../../client/RoutstrClient";
 import { ambientProviderFetch, ProviderDeadlineError, ProviderPrewriteError, type ProviderFetch } from "../../client/ProviderFetch";
@@ -90,6 +91,28 @@ function harness(options: { pins?: string[]; balance?: number; noKeys?: boolean;
 afterEach(() => vi.unstubAllGlobals());
 
 describe("Enclava client routing on the API-key flow", () => {
+  it("keeps usage rows and logs attributed to concurrent calls on one client", async () => {
+    const h = harness();
+    h.client.setDebugLevel("DEBUG");
+    const run = async (sessionId: string, baseUrl: string) => {
+      const lines: string[] = [];
+      const log = (...args: unknown[]) => lines.push(`[req:${sessionId}] ${args.join(" ")}`);
+      const response = await h.request({ sessionId, baseUrl, logger: { ...logger, log, warn: log, error: log } });
+      await response.finalize?.();
+      return lines.join("\n");
+    };
+    const [first, second] = await Promise.all([run("one", A), run("two", B)]);
+    expect(first).toContain(`[req:one]`);
+    expect(first).toContain(A);
+    expect(first).not.toContain(B);
+    expect(second).toContain(`[req:two]`);
+    expect(second).toContain(B);
+    expect(second).not.toContain(A);
+    const rows = h.writeUsage.mock.calls.map(([entry]) => entry);
+    expect(rows.map(row => [row.sessionId, row.baseUrl])).toEqual(expect.arrayContaining([["one", A], ["two", B]]));
+    expect(reduceAggregate(rows, { groupBy: "sessionId" }).map(row => [row.group, row.requests]).sort()).toEqual([["one", 1], ["two", 1]]);
+  });
+
   it("retains required across selection, dispatch and failover after a flip", async () => {
     const h = harness({ pins: [A] });
     const failure = new ProviderPrewriteError("socket not written");
