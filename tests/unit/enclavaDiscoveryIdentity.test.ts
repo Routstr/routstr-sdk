@@ -5,7 +5,7 @@ import { of } from "rxjs";
 import { RoutstrClient } from "../../client/RoutstrClient";
 import { isProviderPrewriteError } from "../../client/ProviderFetch";
 import { noopLogger } from "../../core/types";
-import { createEnclavaTransport, ModelManager, type EnclavaProviderPin } from "../../node";
+import { checkEnclavaPinIdentity, createEnclavaTransport, ModelManager, type EnclavaProviderPin } from "../../node";
 import { createDiscoveryAdapterFromStore, createMemoryDriver, createSdkStore, createStorageAdapterFromStore } from "../../storage";
 import type { WalletAdapter } from "../../wallet/interfaces";
 
@@ -83,6 +83,33 @@ async function setup(inStore: NostrEvent[] = [], register = true) {
 afterEach(() => { relay.queries.length = 0; relay.events.length = 0; });
 
 describe("Enclava discovery/client identity", () => {
+  it("checks a pin using only stored signed evidence", async () => {
+    const good = release();
+    const wrongSigner = release(digest, other);
+    const wrongDigest = release(`sha256:${"a".repeat(64)}`);
+    const cases = [
+      [undefined, "ENCLAVA_IDENTITY_UNAVAILABLE"],
+      [wrongSigner, "ENCLAVA_IDENTITY_MISMATCH"],
+      [wrongDigest, "ENCLAVA_POLICY_MISMATCH"],
+      [good, undefined],
+    ] as const;
+    for (const [signedRelease, code] of cases) {
+      const { manager } = await setup(signedRelease ? [signedRelease, announce(signedRelease), review(author)] : []);
+      expect(checkEnclavaPinIdentity(manager, pin)).toEqual(code
+        ? { ok: false, origin, code, reason: expect.stringContaining(origin) }
+        : { ok: true, origin, imageDigest: digest });
+    }
+    expect(relay.queries).toEqual([]);
+  });
+
+  it("returns a reason instead of throwing for a malformed policy", async () => {
+    const { manager } = await setup();
+    expect(checkEnclavaPinIdentity(manager, { ...pin, policy: "not JSON" })).toMatchObject({
+      ok: false, origin, code: "ENCLAVA_IDENTITY_UNAVAILABLE", reason: expect.stringMatching(/JSON/i),
+    });
+    expect(relay.queries).toEqual([]);
+  });
+
   it("fails closed before funding when cold, then permits a warm identity without relays", async () => {
     const { client, manager, sendToken, transport } = await setup();
     await expect(client.routeRequest({ baseUrl: origin, path: "/v1/chat/completions", method: "POST",

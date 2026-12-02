@@ -1,9 +1,10 @@
 import { consoleLogger } from "../core/types";
 import type { ModelManager } from "../discovery/ModelManager";
 import type { DiscoveryAdapter } from "../discovery/interfaces";
+import { EnclavaProviderPrewriteError, isEnclavaPrewriteError } from "./EnclavaErrors";
 import { validatePinIdentity, verifyEnclavaRelease } from "./EnclavaRelease";
 import type { EnclavaMode, EnclavaTransport } from "./EnclavaTrust";
-import { createEnclavaProviderFetch, EnclavaProviderPrewriteError, type EnclavaProviderConfig } from "./NodeEnclavaTransport";
+import { createEnclavaProviderFetch, type EnclavaProviderConfig } from "./NodeEnclavaTransport";
 import { ambientProviderFetch, ProviderPrewriteError, type ProviderFetch } from "./ProviderFetch";
 
 export type EnclavaProviderPin = Omit<EnclavaProviderConfig, "resolveIdentity">;
@@ -34,8 +35,26 @@ function makeIdentityReader(manager: ModelManager, pin: EnclavaProviderPin) {
     if (imageDigest !== expectedDigest) {
       throw new EnclavaProviderPrewriteError("ENCLAVA_POLICY_MISMATCH", `Enclava release digest requires a policy re-pin for ${origin}`);
     }
-    return identity;
+    return imageDigest;
   };
+}
+
+export type EnclavaPinIdentityCheck =
+  | { ok: true; origin: string; imageDigest: string }
+  | { ok: false; origin: string;
+      code: "ENCLAVA_IDENTITY_UNAVAILABLE" | "ENCLAVA_IDENTITY_MISMATCH" | "ENCLAVA_POLICY_MISMATCH";
+      reason: string };
+
+/** Check a loaded pin against stored identity evidence only. This performs no I/O or appraisal. */
+export function checkEnclavaPinIdentity(modelManager: ModelManager, pin: EnclavaProviderPin): EnclavaPinIdentityCheck {
+  const { origin } = pin;
+  try {
+    return { ok: true, origin, imageDigest: makeIdentityReader(modelManager, pin)() };
+  } catch (error) {
+    const code = isEnclavaPrewriteError(error) && error.code !== "ENCLAVA_CHANNEL_UNVERIFIED"
+      ? error.code : "ENCLAVA_IDENTITY_UNAVAILABLE";
+    return { ok: false, origin, code, reason: error instanceof Error ? error.message : String(error) };
+  }
 }
 
 function originFor(baseUrl: string): string | undefined {

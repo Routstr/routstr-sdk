@@ -3,7 +3,7 @@
 // browser-safe default and @routstr/sdk/browser entrypoints.
 
 export * from "./index";
-export { createEnclavaTransport, loadEnclavaTrust, validateEnclavaTrustSpec, type EnclavaTrustSpec, type EnclavaProviderPin } from "./node";
+export { checkEnclavaPinIdentity, createEnclavaTransport, type EnclavaPinIdentityCheck, loadEnclavaTrust, validateEnclavaTrustSpec, type EnclavaTrustSpec, type EnclavaProviderPin } from "./node";
 export { createBunSqliteDriver } from "./storage/drivers/bunSqlite";
 export {
   createBunSqliteUsageTrackingDriver as createBunSqliteUsageTrackingDriverWithDatabase,
