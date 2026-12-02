@@ -1,5 +1,5 @@
 import { awaitWithAbort } from "../client/abortable";
-import { ProviderPrewriteError } from "../client/ProviderFetch";
+import { isProviderPrewriteError } from "../client/ProviderFetch";
 import { throwIfFundingAborted } from "./fundingCancellation";
 /**
  * CashuSpender - Core spending logic for Cashu tokens
@@ -786,7 +786,7 @@ export class CashuSpender {
             );
           }
         } catch (error) {
-          if (isTopUp || error instanceof ProviderPrewriteError) {
+          if (isTopUp || isProviderPrewriteError(error)) {
             // No legacy claim was dispatched. Keep the existing recovery owner.
             results.push({ baseUrl, token: xcashuToken.token, success: false,
               error: error instanceof Error ? error.message : String(error) });
@@ -957,7 +957,7 @@ export class CashuSpender {
             ),
           });
         } catch (error) {
-          if (!(error instanceof ProviderPrewriteError)) throw error;
+          if (!isProviderPrewriteError(error)) throw error;
           results.push({ baseUrl: apiKeyEntry.baseUrl, success: false });
           continue;
         }

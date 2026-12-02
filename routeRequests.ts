@@ -29,7 +29,7 @@ import {
   type ResolveContextInput,
   type ResolvedContext,
 } from "./client/resolveRequestContext";
-import { InsufficientBalanceError } from "./core/errors";
+import { isInsufficientBalanceError } from "./core/errors";
 import type { InferenceDeadlines } from "./client/deadlines";
 import { MODEL_PATH_HEADER } from "./utils/modelPaths";
 
@@ -321,7 +321,7 @@ export async function routeRequests(
     if (error instanceof Error && lifecycle) Object.assign(error, { requestId: lifecycle.requestId });
     // Preserve typed SDK errors so callers (e.g. routstrd) can instanceof-check
     // them and map to the correct HTTP status (e.g. 402 for InsufficientBalanceError).
-    if (error instanceof InsufficientBalanceError) {
+    if (isInsufficientBalanceError(error)) {
       throw error;
     }
 

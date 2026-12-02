@@ -3,7 +3,7 @@ import { Readable } from "stream";
 import {
   routeRequests,
   createSdkStore,
-  InsufficientBalanceError,
+  isInsufficientBalanceError,
 } from "@routstr/sdk";
 import {
   createSqliteDriver,
@@ -493,7 +493,7 @@ async function main(): Promise<void> {
         const message = error instanceof Error ? error.message : String(error);
         console.error(`[daemon] Error: ${message}`);
 
-        if (error instanceof InsufficientBalanceError) {
+        if (isInsufficientBalanceError(error)) {
           res.writeHead(402, { "Content-Type": "application/json" });
           res.end(
             JSON.stringify({

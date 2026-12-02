@@ -1,4 +1,12 @@
-import { guardedProviderFetch, ambientProviderFetch, ProviderDeadlineError, ProviderPrewriteError, type ProviderFetch } from "./ProviderFetch";
+import {
+  guardedProviderFetch,
+  ambientProviderFetch,
+  ProviderDeadlineError,
+  ProviderPrewriteError,
+  isProviderDeadlineError,
+  isProviderPrewriteError,
+  type ProviderFetch,
+} from "./ProviderFetch";
 import { copyAttestationMetadata, setAttestationMetadata, usageAttestationMetadata, type AttestationMetadata } from "./attestationMetadata";
 import { FundingCallers, throwIfFundingAborted } from "../wallet/fundingCancellation";
 import { awaitWithAbort } from "./abortable";
@@ -21,6 +29,7 @@ import type { SdkLogger, TopUpResult } from "../core/types";
 import type { Model } from "../core/types";
 import { consoleLogger } from "../core/types";
 import { redactCredentials } from "../core/redact";
+import { markError, matchesError } from "../core/errorBrand";
 import type {
   RecoveryCredential,
   WalletAdapter,
@@ -32,7 +41,7 @@ import { safeUrl } from "../storage/requestLifecycle/privacy";
 import type { UsageTrackingDriver } from "../storage/usageTracking";
 import type { SdkStore } from "../storage/store";
 import { CashuSpender } from "../wallet/CashuSpender";
-import { BalanceManager, ProviderTopUpUnresolvedError } from "../wallet/BalanceManager";
+import { BalanceManager, ProviderTopUpUnresolvedError, isProviderTopUpUnresolvedError } from "../wallet/BalanceManager";
 import { ProviderManager, completionCapFromBody } from "./ProviderManager";
 import { MODEL_PATH_HEADER, canonicalModelPath, modelPathCandidateKey, selectorModelId } from "../utils/modelPaths";
 import type { ModelPathSatsPricing } from "../utils/modelPaths";
@@ -42,6 +51,7 @@ import {
   InsufficientBalanceError,
   toInsufficientBalanceError,
   ProviderMintBalanceError,
+  isProviderMintBalanceError,
   TokenAlreadySpentError,
   MintError,
   InvalidTokenError,
@@ -170,11 +180,17 @@ const MAX_NETWORK_RETRIES_PER_PROVIDER = 1;
 const REDACTED_CREDENTIAL = "[REDACTED]";
 
 /** This provider cannot be used without replacing its only refund credential. */
-class RefundPendingKeyError extends Error {
+export class RefundPendingKeyError extends Error {
   constructor(baseUrl: string) {
     super(`API key for ${baseUrl} is unusable but its refund is unresolved; refusing to replace it`);
     this.name = "RefundPendingKeyError";
+    markError(this, "RefundPendingKeyError");
   }
+}
+
+/** Entrypoint-safe identity check: the class is duplicated by tsup `splitting: false`. */
+export function isRefundPendingKeyError(e: unknown): e is RefundPendingKeyError {
+  return matchesError(e, "RefundPendingKeyError");
 }
 
 class EnclavaDepositCapError extends Error {
@@ -904,7 +920,7 @@ export class RoutstrClient {
           // legitimate read failures (EHBP/encrypted payloads, non-JSON
           // bodies). Handing back a response whose body is already dead would
           // report success for a request that failed, and record no fault.
-          if (prepared.deadlineExpired?.() || error instanceof ProviderDeadlineError) throw error;
+          if (prepared.deadlineExpired?.() || isProviderDeadlineError(error)) throw error;
           // Encrypted (EHBP/Tinfoil) or non-JSON body: usage then comes from the
           // response headers, exactly as when accounting read the body itself.
           jsonBody = undefined;
@@ -997,10 +1013,10 @@ export class RoutstrClient {
         throwIfFundingAborted(current.signal);
         if (!(caught instanceof PreflightFundingError)) throw caught;
         const error = caught.failure;
-        if (error instanceof ProviderPrewriteError) this.providerManager.markFailed(current.baseUrl, error.name);
-        const reason = error instanceof ProviderPrewriteError ? "provider_prewrite"
-          : error instanceof EnclavaDepositCapError ? "bootstrap_deposit_cap"
-          : error instanceof RefundPendingKeyError ? "refund_pending" : "provider_mint_balance";
+        if (isProviderPrewriteError(error)) this.providerManager.markFailed(current.baseUrl, error.name);
+        const reason = error instanceof EnclavaDepositCapError ? "bootstrap_deposit_cap"
+          : isProviderPrewriteError(error) ? "provider_prewrite"
+          : isRefundPendingKeyError(error) ? "refund_pending" : "provider_mint_balance";
         await current.lifecycle?.event("preflight_funding_failed", { reason }, { baseUrl: current.baseUrl });
         const selector = this._findModelPathHeader(current.headers ?? {});
         if (current.pinnedProvider || (selector && !current.autoModelPath)) {
@@ -1296,7 +1312,7 @@ export class RoutstrClient {
         });
         return spendResult;
       } catch (error) {
-        if (error instanceof ProviderPrewriteError || error instanceof ProviderMintBalanceError || error instanceof RefundPendingKeyError || error instanceof EnclavaDepositCapError) {
+        if (isProviderPrewriteError(error) || isProviderMintBalanceError(error) || isRefundPendingKeyError(error) || error instanceof EnclavaDepositCapError) {
           throw new PreflightFundingError(error);
         }
         throw error;
@@ -1665,7 +1681,7 @@ export class RoutstrClient {
       } catch (error) {
         // A local deadline that expires before headers must not be mistaken
         // for a caller abort: the caller did not cancel, the provider stalled.
-        if (deadline.timedOut() && !(error instanceof ProviderPrewriteError)) throw deadline.reason();
+        if (deadline.timedOut() && !isProviderPrewriteError(error)) throw deadline.reason();
         throw error;
       }
       headersReceived = true;
@@ -1864,7 +1880,7 @@ export class RoutstrClient {
       // the failover path even though the composed signal is now aborted.
       const localTimeout = deadline.timedOut();
       const networkFailure = isNetworkErrorMessage(transportMessage) || isNetworkErrorCode(transportCode);
-      if (!headersReceived && !signal?.aborted && error instanceof ProviderPrewriteError) {
+      if (!headersReceived && !signal?.aborted && isProviderPrewriteError(error)) {
         deadline.dispose();
         return await this._handleErrorResponse(params, token, -1, undefined, undefined,
           params.retryCount ?? 0, undefined, error);
@@ -1876,7 +1892,7 @@ export class RoutstrClient {
         // Keep future routing healthy without reusing this paid attempt.
         // Once headers have arrived, a transport rejection can belong to a
         // nested failover attempt, which records its own failure.
-        const providerTimeout = localTimeout || error instanceof ProviderDeadlineError;
+        const providerTimeout = localTimeout || isProviderDeadlineError(error);
         if (!headersReceived && !signal?.aborted && error?.name !== "AbortError" && (providerTimeout || networkFailure)) {
           this.providerManager.markFailed(
             baseUrl,
@@ -2103,7 +2119,7 @@ export class RoutstrClient {
         settled = true;
       }
     } catch (error) {
-      if (error instanceof ProviderPrewriteError || params.signal?.aborted || (error as any)?.name === "AbortError") throw error;
+      if (isProviderPrewriteError(error) || params.signal?.aborted || (error as any)?.name === "AbortError") throw error;
       this._log("WARN", "[RoutstrClient] Could not revalidate reserved balance", error);
     }
     return false;
@@ -2471,7 +2487,7 @@ export class RoutstrClient {
             }
           }
         } catch (e) {
-          if (e instanceof ProviderPrewriteError) return this._handleErrorResponse(params, token, -1, undefined, undefined, retryCount, undefined, e);
+          if (isProviderPrewriteError(e)) return this._handleErrorResponse(params, token, -1, undefined, undefined, retryCount, undefined, e);
           this._log(
             "WARN",
             `[RoutstrClient] _handleErrorResponse: Skipping topup for ${baseUrl}; could not validate current API-key balance`,
@@ -2502,10 +2518,10 @@ export class RoutstrClient {
               }),
             params.signal
           ).catch(error => {
-            if (error instanceof ProviderPrewriteError) return error;
+            if (isProviderPrewriteError(error)) return error;
             throw error;
           });
-          if (topupResult instanceof ProviderPrewriteError) {
+          if (isProviderPrewriteError(topupResult)) {
             return this._handleErrorResponse(params, token, -1, undefined, undefined, retryCount, undefined, topupResult);
           }
           this._log(
@@ -2542,7 +2558,7 @@ export class RoutstrClient {
               reservedBalance > 0 &&
               availableBalance + reservedBalance >= params.requiredSats &&
               (reservationWaitResult = await this._waitForReservedBalance(params, pendingReservations).catch(error => {
-                if (error instanceof ProviderPrewriteError) {
+                if (isProviderPrewriteError(error)) {
                   prewriteError = error;
                   return false as const;
                 }
@@ -2642,10 +2658,10 @@ export class RoutstrClient {
       const balance = await awaitUntilDeadline(
         this.balanceManager.getTokenBalance(token, baseUrl), apiKeyRecoveryDeadline, params.signal
       ).catch(error => {
-        if (error instanceof ProviderPrewriteError) return error;
+        if (isProviderPrewriteError(error)) return error;
         throw error;
       });
-      if (balance instanceof ProviderPrewriteError) {
+      if (isProviderPrewriteError(balance)) {
         return this._handleErrorResponse(params, token, -1, undefined, undefined, retryCount, undefined, balance);
       }
       throwIfFundingAborted(params.signal);
@@ -2695,10 +2711,10 @@ export class RoutstrClient {
       const latestBalanceInfo = checkedApiKeyBalance ?? (await awaitUntilDeadline(
         this.balanceManager.getTokenBalance(token, baseUrl), deadline, params.signal
       ).then(result => result?.value).catch(error => {
-        if (error instanceof ProviderPrewriteError) return error;
+        if (isProviderPrewriteError(error)) return error;
         throw error;
       }));
-      if (latestBalanceInfo instanceof ProviderPrewriteError) {
+      if (isProviderPrewriteError(latestBalanceInfo)) {
         return this._handleErrorResponse(params, token, -1, undefined, undefined, retryCount, undefined, latestBalanceInfo);
       }
       throwIfFundingAborted(params.signal);
@@ -2722,10 +2738,10 @@ export class RoutstrClient {
           return result;
         });
         const refunded = await awaitUntilDeadline(refund, deadline, params.signal).catch(error => {
-          if (error instanceof ProviderPrewriteError) return error;
+          if (isProviderPrewriteError(error)) return error;
           throw error;
         });
-        if (refunded instanceof ProviderPrewriteError) {
+        if (isProviderPrewriteError(refunded)) {
           return this._handleErrorResponse(params, token, -1, undefined, undefined, retryCount, undefined, refunded);
         }
         refundResult = refunded?.value;
@@ -3113,9 +3129,9 @@ export class RoutstrClient {
           break;
         } catch (error) {
           throwIfFundingAborted(params.signal);
-          if (error instanceof ProviderMintBalanceError || error instanceof RefundPendingKeyError || error instanceof ProviderPrewriteError || error instanceof EnclavaDepositCapError) {
+          if (isProviderMintBalanceError(error) || isRefundPendingKeyError(error) || isProviderPrewriteError(error) || error instanceof EnclavaDepositCapError) {
             if (error instanceof EnclavaDepositCapError) depositCapError ??= error;
-            if (error instanceof ProviderPrewriteError) {
+            if (isProviderPrewriteError(error)) {
               prewriteError ??= error;
               this.providerManager.markFailed(nextProvider, error.name);
             }
@@ -3128,7 +3144,7 @@ export class RoutstrClient {
               "WARN",
               `[RoutstrClient] _handleErrorResponse: ${error.name} on ${nextProvider}; trying another provider`
             );
-            if (error instanceof ProviderMintBalanceError) providerMintBalance ??= error;
+            if (isProviderMintBalanceError(error)) providerMintBalance ??= error;
             attemptedForSpend.add(nextProvider);
             failures.attemptedProviders.add(nextProvider);
             failures.providerWideExclusions.add(nextProvider);
@@ -3822,7 +3838,7 @@ export class RoutstrClient {
       try {
         await topup;
       } catch (e) {
-        if (e instanceof ProviderPrewriteError || e instanceof ProviderTopUpUnresolvedError) throw e;
+        if (isProviderPrewriteError(e) || isProviderTopUpUnresolvedError(e)) throw e;
         this._log(
           "WARN",
           `[RoutstrClient] _topUpIfNeeded: topup crashed for ${snapshot.baseUrl}`,
@@ -3871,7 +3887,7 @@ export class RoutstrClient {
     } catch (e) {
       // Preserve explicit pre-send cancellation for _topUpOnce's live-newcomer
       // retry. Financial work that started reports its settlement result instead.
-      if (e instanceof ProviderPrewriteError || e instanceof ProviderTopUpUnresolvedError || (e as Error)?.name === "AbortError") throw e;
+      if (isProviderPrewriteError(e) || isProviderTopUpUnresolvedError(e) || (e as Error)?.name === "AbortError") throw e;
       this._log(
         "WARN",
         `[RoutstrClient] _runProactiveTopup: failed for ${snapshot.baseUrl}`,
@@ -3981,7 +3997,7 @@ export class RoutstrClient {
         invalid = balanceInfo.isInvalidApiKey === true;
       } catch (e) {
         throwIfFundingAborted(params.signal);
-        if (e instanceof ProviderPrewriteError) throw e;
+        if (isProviderPrewriteError(e)) throw e;
         this._log(
           "WARN",
           "Could not validate existing API key before reuse, keeping it:",
@@ -4154,7 +4170,7 @@ export class RoutstrClient {
         );
       } catch (e) {
         throwIfFundingAborted(params.signal);
-        if (e instanceof ProviderPrewriteError) throw e;
+        if (isProviderPrewriteError(e)) throw e;
         this._log("WARN", "Could not get initial API key balance:", e);
       }
     }

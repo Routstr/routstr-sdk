@@ -1,3 +1,5 @@
+import { markError, matchesError } from "../core/errorBrand";
+
 /** Transport for a provider request that can carry prompt, credential or payment bytes. */
 export type ProviderFetch = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 export type ProviderFetchResolver = (baseUrl: string) => ProviderFetch;
@@ -6,6 +8,7 @@ export type ProviderFetchResolver = (baseUrl: string) => ProviderFetch;
 export class ProviderDeadlineError extends Error {
   constructor(message: string) {
     super(message);
+    markError(this, "ProviderDeadlineError");
     this.name = "TimeoutError";
   }
 }
@@ -20,6 +23,7 @@ export class ProviderDeadlineError extends Error {
 export class ProviderPrewriteError extends Error {
   constructor(message: string, options?: ErrorOptions) {
     super(message, options);
+    markError(this, "ProviderPrewriteError");
     this.name = "ProviderPrewriteError";
   }
 }
@@ -52,3 +56,11 @@ export function guardedProviderFetch(baseUrl: string, fetchImpl: ProviderFetch):
 
 export const ambientProviderFetch: ProviderFetchResolver = baseUrl =>
   guardedProviderFetch(baseUrl, (input, init) => globalThis.fetch(input, init));
+
+export function isProviderDeadlineError(error: unknown): error is ProviderDeadlineError {
+  return matchesError(error, "ProviderDeadlineError");
+}
+
+export function isProviderPrewriteError(error: unknown): error is ProviderPrewriteError {
+  return matchesError(error, "ProviderPrewriteError");
+}

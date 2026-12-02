@@ -25,11 +25,13 @@ import {
   guardedProviderFetch,
   ProviderDeadlineError,
   ProviderPrewriteError,
+  isProviderPrewriteError,
   type ProviderFetchResolver,
 } from "../client/ProviderFetch";
 import type { RefundResult, TopUpResult, SdkLogger } from "../core/types";
 import { consoleLogger } from "../core/types";
 import { InsufficientBalanceError, ProviderMintBalanceError } from "../core/errors";
+import { markError, matchesError } from "../core/errorBrand";
 import {
   parseCoreError,
   CoreErrorType,
@@ -130,7 +132,13 @@ export class ProviderTopUpUnresolvedError extends Error {
   ) {
     super("Provider top-up outcome unresolved; refusing another deposit until recovery");
     this.name = "ProviderTopUpUnresolvedError";
+    markError(this, "ProviderTopUpUnresolvedError");
   }
+}
+
+/** Entrypoint-safe identity check: the class is duplicated by tsup `splitting: false`. */
+export function isProviderTopUpUnresolvedError(e: unknown): e is ProviderTopUpUnresolvedError {
+  return matchesError(e, "ProviderTopUpUnresolvedError");
 }
 
 function validDepositCap(maxDepositSats: number | undefined): boolean {
@@ -556,7 +564,7 @@ export class BalanceManager {
       return result;
     } catch (error) {
       // A proven pre-write failure, unlike a lost reply, did not start a claim.
-      skipped = error instanceof ProviderPrewriteError;
+      skipped = isProviderPrewriteError(error);
       throw error;
     } finally {
       this._endProviderWalletOperation(baseUrl, "refund", operationId, skipped);
@@ -606,7 +614,7 @@ export class BalanceManager {
       try {
         fetchResult = await this.fetchRefundToken(baseUrl, apiKey);
       } catch (error) {
-        if (!wasPending && error instanceof ProviderPrewriteError) await this._clearUnsentRefundMarker(baseUrl, apiKey);
+        if (!wasPending && isProviderPrewriteError(error)) await this._clearUnsentRefundMarker(baseUrl, apiKey);
         throw error;
       }
 
@@ -783,7 +791,7 @@ export class BalanceManager {
         parsedError: fetchResult.parsedError,
       };
     } catch (error) {
-      if (!fetchResult && error instanceof ProviderPrewriteError) throw error;
+      if (!fetchResult && isProviderPrewriteError(error)) throw error;
       this.logger.error("API key refund error", error);
       // Unknown outcome: the quarantine stays until a later claim resolves it.
       return this._handleRefundError(error, mintUrl, fetchResult?.requestId);
@@ -946,7 +954,7 @@ export class BalanceManager {
         requestId,
       };
     } catch (error) {
-      if (error instanceof ProviderPrewriteError) throw error;
+      if (isProviderPrewriteError(error)) throw error;
       this.logger.error("fetchRefundToken fetch error", error);
 
       if (error instanceof Error) return { success: false, requestId, error: error.message };
@@ -1123,7 +1131,7 @@ export class BalanceManager {
           ...(options.maxDepositSats === undefined ? {} : { maxDepositSats: options.maxDepositSats }),
         });
       } catch (error) {
-        skipped = error instanceof ProviderPrewriteError;
+        skipped = isProviderPrewriteError(error);
         throw error;
       } finally {
         this._endProviderWalletOperation(options.baseUrl, "topup", operationId, skipped);
@@ -1169,7 +1177,7 @@ export class BalanceManager {
     try {
       return await this._queueTopUp({ ...options, token: apiKey });
     } catch (error) {
-      skipped = error instanceof ProviderPrewriteError;
+      skipped = isProviderPrewriteError(error);
       throw error;
     } finally {
       this._endProviderWalletOperation(baseUrl, "topup", operationId, skipped);
@@ -1379,13 +1387,13 @@ export class BalanceManager {
         requestId,
       };
     } catch (error) {
-      if (error instanceof ProviderTopUpUnresolvedError) throw error;
+      if (isProviderTopUpUnresolvedError(error)) throw error;
       if (!cashuToken && (error as Error)?.name === "AbortError") throw error;
       this.logger.log(`topup error for ${baseUrl}: ${error}`);
       if (cashuToken) {
         if (await this._recoverFailedTopUp(cashuToken)) {
-          await this._clearSettledTopUp(baseUrl, cashuToken, requestId, dispatchPossible && !(error instanceof ProviderPrewriteError));
-        } else if (dispatchPossible && !(error instanceof ProviderPrewriteError)) {
+          await this._clearSettledTopUp(baseUrl, cashuToken, requestId, dispatchPossible && !isProviderPrewriteError(error));
+        } else if (dispatchPossible && !isProviderPrewriteError(error)) {
           throw new ProviderTopUpUnresolvedError(baseUrl, requestId);
         } else {
           // Keep a recovery owner, but this token cannot have reached the node.
@@ -1399,7 +1407,7 @@ export class BalanceManager {
         }
       }
 
-      if (error instanceof ProviderPrewriteError) throw error;
+      if (isProviderPrewriteError(error)) throw error;
       return this._handleTopUpError(error, mintUrl, requestId);
     }
   }
@@ -1775,7 +1783,7 @@ export class BalanceManager {
             this._refundTimedOutProviders.add(candidate.baseUrl);
           }
         } catch (error) {
-          if (!(error instanceof ProviderPrewriteError)) throw error;
+          if (!isProviderPrewriteError(error)) throw error;
           // A blocked refund belongs to this donor, not to the provider being funded.
           this._refundTimedOutProviders.add(candidate.baseUrl);
         }
@@ -1811,7 +1819,7 @@ export class BalanceManager {
       results.forEach((r, i) => {
         if (
           (r.status === "fulfilled" && !r.value.success && r.value.message?.includes("timed out")) ||
-          (r.status === "rejected" && r.reason instanceof ProviderPrewriteError)
+          (r.status === "rejected" && isProviderPrewriteError(r.reason))
         ) {
           this._refundTimedOutProviders.add(candidates[i].baseUrl);
         }
@@ -1903,7 +1911,7 @@ export class BalanceManager {
 
       return { success: true, requestId };
     } catch (error) {
-      if (error instanceof ProviderPrewriteError) throw error;
+      if (isProviderPrewriteError(error)) throw error;
       this.logger.error("_postTopUp fetch error", error);
 
       if (error instanceof Error) return { success: false, requestId, error: error.message };
@@ -2066,7 +2074,7 @@ export class BalanceManager {
         };
       }
     } catch (error) {
-      if (error instanceof ProviderPrewriteError) throw error;
+      if (isProviderPrewriteError(error)) throw error;
       this.logger.error("getTokenBalance error", error);
     }
 
