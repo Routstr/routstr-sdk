@@ -3,7 +3,7 @@
 // browser-safe default and @routstr/sdk/browser entrypoints.
 
 export * from "./index";
-export { NodeRoutstrClient, type NodeRoutstrClientConfig, type EnclavaProviderPin } from "./client/NodeRoutstrClient";
+export { createEnclavaTransport, type EnclavaProviderPin } from "./client/EnclavaTrustNode";
 export {
   createEnclavaProviderFetch,
   createNodeEnclavaAppraiser,

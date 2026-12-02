@@ -5,7 +5,7 @@ import { pathToFileURL } from "node:url";
 import {
   createNodeEnclavaAppraiser,
   createNodeModelManager,
-  NodeRoutstrClient,
+  RoutstrClient, createEnclavaTransport,
   routeRequests,
   type DiscoveryAdapter,
   type EnclavaProviderPin,
@@ -55,12 +55,12 @@ export async function prepareEnclavaExample(options: EnclavaExampleOptions) {
   const modelManager = createNodeModelManager(discoveryAdapter, options.discoveryConfig);
   const providers = await modelManager.bootstrapProviders(false);
   await modelManager.fetchModels(providers);
-  const client = new NodeRoutstrClient(walletAdapter, storageAdapter, discoveryAdapter, "min", "apikeys", {
-    modelManager,
-    enclava: [{ ...pin, policy, appraiser }],
+  const client = new RoutstrClient(walletAdapter, storageAdapter, discoveryAdapter, "min", "apikeys", {
+    enclava: { mode: "required", transport: createEnclavaTransport({
+      modelManager, discoveryAdapter, pins: [{ ...pin, policy, appraiser }],
+    }) },
     enclavaMaxDepositSats: 0,
   });
-  client.setEnclavaMode("required");
   const result = (await client.primeEnclavaProviders()).get(pin.origin);
   if (!result) throw new Error(`No priming result for ${pin.origin}`);
   if (result.status === "rejected") throw result.reason;

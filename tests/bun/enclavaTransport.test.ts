@@ -4,6 +4,7 @@ import { readFile } from "node:fs/promises";
 import { createServer } from "node:https";
 import type { ServerResponse } from "node:http";
 import type { TLSSocket } from "node:tls";
+import { EventStore } from "applesauce-core";
 import { finalizeEvent, getPublicKey } from "applesauce-core/helpers";
 import {
   ENCLAVA_PROOF_BUNDLE_MEDIA_TYPE,
@@ -11,13 +12,17 @@ import {
   spkiSha256FromPeerCertificate,
   type EnclavaAppraiseInput,
 } from "../../client/EnclavaAttest";
-import { getAttestationMetadata } from "../../client/attestationMetadata";
 import {
-  createEnclavaProviderFetch,
-  createNodeEnclavaAppraiser,
-  type EnclavaProviderConfig,
-} from "../../client/NodeEnclavaTransport";
-import { ProviderPrewriteError } from "../../client/ProviderFetch";
+  createDiscoveryAdapterFromStore,
+  createEnclavaTransport,
+  createMemoryDriver,
+  createSdkStore,
+  isEnclavaPrewriteError,
+  ModelManager,
+  noopLogger,
+  type RoutstrResponse,
+} from "@routstr/sdk/bun";
+import { createNodeEnclavaAppraiser, type EnclavaProviderConfig } from "../../client/NodeEnclavaTransport";
 import { enclavaTestPolicy, passEnclavaTestAppraisal as pass } from "../fixtures/enclavaAppraisal";
 import { ENCLAVA_TEST_TLS_CERT as cert, ENCLAVA_TEST_TLS_KEY as key } from "../fixtures/enclavaTls";
 
@@ -35,6 +40,7 @@ import { ENCLAVA_TEST_TLS_CERT as cert, ENCLAVA_TEST_TLS_KEY as key } from "../f
 
 const nodeKey = new Uint8Array(32).fill(1);
 const teamKey = new Uint8Array(32).fill(2);
+const reviewerKey = new Uint8Array(32).fill(3);
 const coordinate = `38421:${getPublicKey(nodeKey)}:test`;
 const imageRepository = "ghcr.io/routstr/core";
 const digest = `sha256:${"a".repeat(64)}`;
@@ -129,15 +135,30 @@ describe("Enclava attested transport on Bun", () => {
     await new Promise<void>(resolve => server.close(() => resolve()));
   });
 
-  function options(imageDigest = digest, signer = teamKey): EnclavaProviderConfig {
+  async function paidTransport(appraiser: EnclavaProviderConfig["appraiser"] = input => (appraiseHook ?? pass)(input)) {
+    const { store, hydrate } = createSdkStore({ driver: createMemoryDriver() });
+    await hydrate;
+    const discoveryAdapter = createDiscoveryAdapterFromStore(store);
+    discoveryAdapter.setBaseUrlsList([origin]);
+    const eventStore = new EventStore();
     const release = finalizeEvent({ kind: 8428, created_at: 1, tags: [], content: JSON.stringify({
-      schema: "routstr.enclava-image-release.v1", scheme: "enclava-tee", image: `${imageRepository}@${imageDigest}`, image_digest: imageDigest,
-    }) }, signer);
+      schema: "routstr.enclava-image-release.v1", scheme: "enclava-tee", image: `${imageRepository}@${digest}`, image_digest: digest,
+    }) }, teamKey);
     const announcement = finalizeEvent({ kind: 38421, created_at: 1, content: "", tags: [
       ["d", "test"], ["u", origin], ["attestation", "enclava-tee", origin, release.id],
     ] }, nodeKey);
-    return { coordinate, origin, imageRepository, policy, releasePubkey: getPublicKey(teamKey), ca: cert,
-      appraiser: input => (appraiseHook ?? pass)(input), resolveIdentity: () => ({ announcement, release }) };
+    const nodePubkey = getPublicKey(nodeKey);
+    const review = finalizeEvent({ kind: 38425, created_at: 1, content: "", tags: [
+      ["d", nodePubkey], ["node", nodePubkey], ["t", "lgtm"],
+    ] }, reviewerKey);
+    for (const event of [release, announcement, review]) eventStore.add(event);
+    const modelManager = new ModelManager(discoveryAdapter, { eventStore, routstrPubkey: getPublicKey(reviewerKey), logger: noopLogger });
+    const transport = createEnclavaTransport({
+      pins: [{ coordinate, origin, imageRepository, policy, releasePubkey: getPublicKey(teamKey), ca: cert, appraiser }],
+      modelManager, discoveryAdapter,
+    });
+    await transport.assertReady(origin, "required");
+    return transport.fetch(origin, "required");
   }
 
   test("accepts this runtime: the pinned bytes are appraised from a data: URL import", async () => {
@@ -182,7 +203,8 @@ describe("Enclava attested transport on Bun", () => {
       return pass(input);
     };
 
-    const response = await createEnclavaProviderFetch(options())(`${origin}/v1/chat/completions`, paid);
+    const providerFetch = await paidTransport();
+    const response = await providerFetch(`${origin}/v1/chat/completions`, paid);
 
     expect(response.status).toBe(200);
     expect(await response.text()).toBe("provider response");
@@ -192,7 +214,7 @@ describe("Enclava attested transport on Bun", () => {
     expect(requests[0].headers).toMatchObject(paid.headers);
     expect(requests[0].socket).toBe(connections[0]);
     expect(connections).toHaveLength(2);
-    expect(getAttestationMetadata(response)).toEqual({
+    expect((response as RoutstrResponse).attestation).toEqual({
       channel_spki_sha256: expectedSpki,
       bundle_sha256: await enclavaSha256Hex(new TextEncoder().encode("proof fixture")),
       policy_sha256: await enclavaSha256Hex(new TextEncoder().encode(policy)),
@@ -200,13 +222,14 @@ describe("Enclava attested transport on Bun", () => {
   });
 
   test("writes zero paid bytes when the appraisal rejects", async () => {
-    const providerFetch = createEnclavaProviderFetch({ ...options(), appraiser: async input => {
+    const providerFetch = await paidTransport(async input => {
       const appraisal = await pass(input);
       appraisal.checks.at(-1)!.observed = "f".repeat(64);
       return appraisal;
-    } });
+    });
 
-    await expect(providerFetch(`${origin}/v1/wallet/topup`, paid)).rejects.toBeInstanceOf(ProviderPrewriteError);
+    const error = await providerFetch(`${origin}/v1/wallet/topup`, paid).catch(error => error);
+    expect(isEnclavaPrewriteError(error)).toBe(true);
     expect(bytes.get(connections[0])).toBeUndefined();
     expect(requests).toHaveLength(0);
   });

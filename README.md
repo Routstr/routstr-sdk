@@ -89,7 +89,8 @@ const client = new RoutstrClient(
 
 ## Require Enclava attestation (Node.js and Bun)
 
-Use `NodeRoutstrClient` from `@routstr/sdk/node` with independently selected
+Build an Enclava transport with `createEnclavaTransport` from `@routstr/sdk/node` or
+`@routstr/sdk/bun`. Pass it to `RoutstrClient` as `enclava: { mode: "required", transport }`. Use independently selected
 trust pins and the **same** `ModelManager` and discovery adapter used for
 normal routing. The browser/base client cannot inspect a TLS peer key and
 cannot use these pins. The transport needs a Node-compatible `node:https` /
@@ -115,12 +116,10 @@ the example does not contact a provider or spend funds.
    rejected results). As part of discovery refresh, prime again; pass `true`
    to force a refresh. Request-time identity checks use loaded discovery state,
    not relays. Priming signed listings and reviews is **not** TLS appraisal.
-3. Pass `teeRequired: true` and the prepared `client` when using the routing
-   helpers. Supply the same `modelManager` to avoid a second bootstrap.
-   `teeRequired: true` never selects or fails over to a non-pinned origin.
-   Without the flag, matching pinned origins are still gated, but ordinary
-   providers are eligible. An explicitly forced provider is not a failover
-   pool.
+3. Pass the configured `client` and the same `modelManager` to the routing helpers.
+   `required` never selects or fails over to an unpinned origin. In `auto`,
+   pinned origins are still gated but ordinary providers are eligible.
+   An explicitly forced provider is not a failover pool.
 
 Configured origins require a `PASS` bound to the TLS peer's SPKI before
 writing inference (including streaming) or `/v1/wallet/info`,

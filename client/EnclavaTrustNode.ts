@@ -1,21 +1,12 @@
-import { consoleLogger, type SdkLogger } from "../core/types";
+import { consoleLogger } from "../core/types";
 import type { ModelManager } from "../discovery/ModelManager";
 import type { DiscoveryAdapter } from "../discovery/interfaces";
-import type { WalletAdapter, StorageAdapter } from "../wallet/interfaces";
 import { verifyEnclavaRelease } from "./EnclavaRelease";
 import type { EnclavaMode, EnclavaTransport } from "./EnclavaTrust";
 import { createEnclavaProviderFetch, EnclavaProviderPrewriteError, type EnclavaProviderConfig } from "./NodeEnclavaTransport";
 import { ambientProviderFetch, ProviderPrewriteError, type ProviderFetch } from "./ProviderFetch";
-import { RoutstrClient, type AlertLevel, type RoutstrClientConfig, type RoutstrClientMode } from "./RoutstrClient";
 
 export type EnclavaProviderPin = Omit<EnclavaProviderConfig, "resolveIdentity">;
-
-export interface NodeRoutstrClientConfig extends Omit<RoutstrClientConfig, "enclava"> {
-  /** Trust pins, not a separate provider registry. Discover providers normally. */
-  enclava?: readonly EnclavaProviderPin[];
-  /** The manager used for normal discovery, on the same adapter as the client. */
-  modelManager?: ModelManager;
-}
 
 type EnclavaEntry = {
   fetch: ProviderFetch;
@@ -52,15 +43,13 @@ function originFor(baseUrl: string): string | undefined {
   catch { return undefined; }
 }
 
-function buildEnclavaTransport(
-  pins: readonly EnclavaProviderPin[] | undefined,
-  modelManager: ModelManager | undefined,
-  discoveryAdapter: DiscoveryAdapter,
-  logger: SdkLogger,
-): EnclavaTransport | undefined {
-  if (pins === undefined) return;
-  if (!Array.isArray(pins)) throw new TypeError("enclava must be an array of provider pins");
-  if (pins.length === 0) return;
+/** Bind host-approved pins to the discovery state used for routing. */
+export function createEnclavaTransport({ pins, modelManager, discoveryAdapter }: {
+  pins: readonly EnclavaProviderPin[];
+  modelManager: ModelManager;
+  discoveryAdapter: DiscoveryAdapter;
+}): EnclavaTransport {
+  if (!Array.isArray(pins)) throw new TypeError("pins must be an array");
   if (!modelManager || !modelManager.usesDiscoveryAdapter(discoveryAdapter)) {
     throw new TypeError("Enclava configuration requires the shared ModelManager with this client's discovery adapter");
   }
@@ -87,7 +76,7 @@ function buildEnclavaTransport(
     modelManager.trackEnclavaCoordinate(coordinate);
   }
   for (const origin of providers.keys()) {
-    if (!isRegistered(origin)) logger.warn(`Enclava pin ${origin} has no discovered provider yet`);
+    if (!isRegistered(origin)) consoleLogger.warn(`Enclava pin ${origin} has no discovered provider yet`);
   }
 
   const entryFor = (baseUrl: string) => {
@@ -117,22 +106,4 @@ function buildEnclavaTransport(
       return new Map(entries.map(([origin], index) => [origin, results[index]]));
     },
   };
-}
-
-/** Node client that applies pinned Enclava transport to inference and wallet I/O. */
-export class NodeRoutstrClient extends RoutstrClient {
-  constructor(
-    walletAdapter: WalletAdapter,
-    storageAdapter: StorageAdapter,
-    discoveryAdapter: DiscoveryAdapter,
-    alertLevel: AlertLevel,
-    mode: RoutstrClientMode = "apikeys",
-    options: NodeRoutstrClientConfig = {},
-  ) {
-    const { enclava, modelManager, ...clientOptions } = options;
-    const transport = buildEnclavaTransport(enclava, modelManager, discoveryAdapter, clientOptions.logger ?? consoleLogger);
-    super(walletAdapter, storageAdapter, discoveryAdapter, alertLevel, mode, transport
-      ? { ...clientOptions, enclava: { mode: "auto", transport } }
-      : clientOptions);
-  }
 }
