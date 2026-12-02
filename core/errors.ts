@@ -413,6 +413,7 @@ export function isInsufficientBalanceError(error: unknown): error is Insufficien
   return matchesError(error, "InsufficientBalanceError");
 }
 
+/** Check this narrower predicate before isInsufficientBalanceError when mapping funding failures. */
 export function isProviderMintBalanceError(error: unknown): error is ProviderMintBalanceError {
   return matchesError(error, "ProviderMintBalanceError");
 }

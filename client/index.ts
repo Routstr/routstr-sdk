@@ -15,3 +15,4 @@ export { resolveRequestContext } from "./resolveRequestContext";
 export type { ResolveContextInput, ResolvedContext } from "./resolveRequestContext";
 export * from "./EnclavaErrors";
 export { ProviderDeadlineError, ProviderPrewriteError, isProviderDeadlineError, isProviderPrewriteError } from "./ProviderFetch";
+export type { EnclavaMode, EnclavaOptions, EnclavaTransport } from "./EnclavaTrust";

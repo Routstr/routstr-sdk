@@ -26,8 +26,9 @@ import {
   ProviderDeadlineError,
   ProviderPrewriteError,
   isProviderPrewriteError,
-  type ProviderFetchResolver,
+  type ProviderFetch,
 } from "../client/ProviderFetch";
+import type { EnclavaMode } from "../client/EnclavaTrust";
 import type { RefundResult, TopUpResult, SdkLogger } from "../core/types";
 import { consoleLogger } from "../core/types";
 import { InsufficientBalanceError, ProviderMintBalanceError } from "../core/errors";
@@ -59,6 +60,16 @@ function refundKeyIdentity(key: string): string {
 }
 
 /**
+ * Resolver for the transport that carries one provider socket operation.
+ *
+ * The mode travels as an argument rather than being read from client state at
+ * the socket, so a runtime mode switch cannot retarget a request or a queued
+ * top-up that is already in flight. The resolver itself must keep a stable
+ * identity: `queuedTopUps` and its transport cache are keyed by this function.
+ */
+type ProviderFetchForMode = (baseUrl: string, mode: EnclavaMode) => ProviderFetch;
+
+/**
  * Options for refunding API key balance
  */
 export interface RefundApiKeyOptions {
@@ -73,6 +84,9 @@ export interface RefundApiKeyOptions {
 
   /** If true, forces refund even if the API key was used recently */
   forceRefund?: boolean;
+
+  /** Transport policy for this refund; defaults to the manager's current mode. */
+  mode?: EnclavaMode;
 }
 
 /**
@@ -94,6 +108,9 @@ export interface TopUpOptions {
 
   /** Optional specific API key to top up (if not provided, uses stored token) */
   token?: string;
+
+  /** Transport policy for this top-up; defaults to the manager's current mode. */
+  mode?: EnclavaMode;
 }
 
 /** Automatic funding expresses a balance requirement, never an additive deposit. */
@@ -109,6 +126,9 @@ export interface EnsureBalanceOptions {
   /** Optional cap on the rounded deposit; zero permits only already-funded keys. */
   maxDepositSats?: number;
   signal?: AbortSignal;
+
+  /** Transport policy for this funding operation; defaults to the manager's current mode. */
+  mode?: EnclavaMode;
 }
 
 export interface CreateProviderTokenOptions {
@@ -121,6 +141,9 @@ export interface CreateProviderTokenOptions {
   retryCount?: number;
   /** Optional maximum rounded amount passed to the mint adapter. */
   maxDepositSats?: number;
+
+  /** Transport policy for this token request; defaults to the manager's current mode. */
+  mode?: EnclavaMode;
 }
 
 /** An earlier top-up may already have been credited; retries/failover must not fund again. */
@@ -256,7 +279,7 @@ function runWalletSend<T>(
   return current;
 }
 
-type ResolvedTopUpOptions = TopUpOptions & { token: string };
+type ResolvedTopUpOptions = TopUpOptions & { token: string; mode: EnclavaMode };
 
 interface QueuedTopUp {
   contributions: ResolvedTopUpOptions[];
@@ -271,7 +294,7 @@ interface QueuedTopUp {
  * wallet for the same provider and resolved API key that arrive meanwhile.
  */
 // Do not let a caller join a batch that uses a different transport policy.
-const queuedTopUps = new WeakMap<WalletAdapter, WeakMap<ProviderFetchResolver, Map<string, QueuedTopUp>>>();
+const queuedTopUps = new WeakMap<WalletAdapter, WeakMap<ProviderFetchForMode, Map<string, QueuedTopUp>>>();
 
 // Transport-policy batches still share a settlement barrier at the provider:
 // a second batch must not mint before the first dispatch has been resolved.
@@ -343,7 +366,13 @@ export class BalanceManager {
     private discoveryAdapter?: DiscoveryAdapter,
     cashuSpender?: CashuSpender,
     logger?: SdkLogger,
-    private readonly providerFetch: ProviderFetchResolver = ambientProviderFetch,
+    private readonly providerFetch: ProviderFetchForMode = ambientProviderFetch,
+    /**
+     * Current client mode, consulted only when a caller omits `mode` on a
+     * top-level operation. Every nested call receives the mode snapshotted at
+     * the operation's entry instead of re-reading it here.
+     */
+    private readonly readMode: () => EnclavaMode = () => "off",
   ) {
     this.storageScope = storageIdentity(storageAdapter);
     this.refundMarkers = refundMarkersByStorage.get(this.storageScope) ?? {
@@ -364,8 +393,13 @@ export class BalanceManager {
     }
   }
 
-  private fetchWallet(baseUrl: string, url: string, init: RequestInit): Promise<Response> {
-    return guardedProviderFetch(baseUrl, this.providerFetch(baseUrl))(url, init);
+  private fetchWallet(
+    baseUrl: string,
+    url: string,
+    init: RequestInit,
+    mode: EnclavaMode,
+  ): Promise<Response> {
+    return guardedProviderFetch(baseUrl, this.providerFetch(baseUrl, mode))(url, init);
   }
 
   /**
@@ -540,6 +574,8 @@ export class BalanceManager {
    */
   async refundApiKey(options: RefundApiKeyOptions): Promise<RefundResult> {
     const { mintUrl, baseUrl, apiKey, forceRefund } = options;
+    // Snapshot once: a refund keeps the policy it started with.
+    const mode = options.mode ?? this.readMode();
 
     const guard = this._canRunProviderWalletOperation(baseUrl, "refund");
     if (!guard.allowed) {
@@ -554,7 +590,7 @@ export class BalanceManager {
       const key = refundMarkerId(baseUrl, apiKey);
       const settlements = this.refundMarkers.settlements;
       const previous = settlements.get(key);
-      const run = () => this._refundApiKeyImpl({ mintUrl, baseUrl, apiKey, forceRefund });
+      const run = () => this._refundApiKeyImpl({ mintUrl, baseUrl, apiKey, forceRefund, mode });
       const current = previous ? previous.then(run) : run();
       const tail = current.catch(() => {});
       settlements.set(key, tail);
@@ -571,8 +607,10 @@ export class BalanceManager {
     }
   }
 
-  private async _refundApiKeyImpl(options: RefundApiKeyOptions): Promise<RefundResult> {
-    const { mintUrl, baseUrl, apiKey, forceRefund } = options;
+  private async _refundApiKeyImpl(
+    options: RefundApiKeyOptions & { mode: EnclavaMode }
+  ): Promise<RefundResult> {
+    const { mintUrl, baseUrl, apiKey, forceRefund, mode } = options;
 
     if (!apiKey) {
       this.logger.warn(`refundApiKey: aborting for ${baseUrl} - no API key`);
@@ -612,7 +650,7 @@ export class BalanceManager {
         return { ...this._handleRefundError(error, mintUrl), skipped: true };
       }
       try {
-        fetchResult = await this.fetchRefundToken(baseUrl, apiKey);
+        fetchResult = await this.fetchRefundToken(baseUrl, apiKey, false, mode);
       } catch (error) {
         if (!wasPending && isProviderPrewriteError(error)) await this._clearUnsentRefundMarker(baseUrl, apiKey);
         throw error;
@@ -842,7 +880,8 @@ export class BalanceManager {
   async fetchRefundToken(
     baseUrl: string,
     apiKeyOrToken: string,
-    xCashu: boolean = false
+    xCashu: boolean = false,
+    mode?: EnclavaMode
   ): Promise<{
     success: boolean;
     token?: string;
@@ -868,6 +907,7 @@ export class BalanceManager {
     }
 
     const url = `${walletEndpointBaseUrl(baseUrl)}v1/wallet/refund`;
+    const policy = mode ?? this.readMode();
 
     let requestId: string | undefined;
     try {
@@ -879,7 +919,7 @@ export class BalanceManager {
       }
 
       const { response, responseBody } = await withWalletDeadline(30_000, async (signal) => {
-        const response = await this.fetchWallet(baseUrl, url, { method: "POST", headers, signal });
+        const response = await this.fetchWallet(baseUrl, url, { method: "POST", headers, signal }, policy);
         requestId = response.headers.get("x-routstr-request-id") || undefined;
         const responseBody = await readWalletBody(response, signal).catch(error => {
           signal.throwIfAborted();
@@ -1087,6 +1127,8 @@ export class BalanceManager {
 
   /** Ensure available balance for automatic inference funding. Manual topUp stays additive. */
   async ensureBalance(options: EnsureBalanceOptions): Promise<TopUpResult> {
+    // Snapshot once: queued and retried work keeps the policy it started with.
+    const mode = options.mode ?? this.readMode();
     throwIfFundingAborted(options.signal);
     // Hard stop: funding a key with an unresolved refund claim strands the
     // payout the node may already have issued for it.
@@ -1105,7 +1147,7 @@ export class BalanceManager {
       // operations have their own queue; do not re-enter the top-up barrier.
       await walletSendQueues.get(this.walletAdapter);
       throwIfFundingAborted(options.signal);
-      const balance = await this.getTokenBalance(options.token, options.baseUrl);
+      const balance = await this.getTokenBalance(options.token, options.baseUrl, mode);
       throwIfFundingAborted(options.signal);
       const available = getAvailableBalanceInSats(balance.amount, balance.unit);
       if (balance.balanceUnknown || balance.isInvalidApiKey || !Number.isFinite(available)) {
@@ -1127,7 +1169,7 @@ export class BalanceManager {
       let skipped = false;
       try {
         return await this._topUpImpl({
-          baseUrl: options.baseUrl, mintUrl: options.mintUrl, token: options.token, amount, signal: options.signal,
+          baseUrl: options.baseUrl, mintUrl: options.mintUrl, token: options.token, amount, signal: options.signal, mode,
           ...(options.maxDepositSats === undefined ? {} : { maxDepositSats: options.maxDepositSats }),
         });
       } catch (error) {
@@ -1143,6 +1185,9 @@ export class BalanceManager {
    * Top up API key balance with a cashu token
    */
   async topUp(options: TopUpOptions): Promise<TopUpResult> {
+    // Snapshot once: the queued batch, its deposit and its refund fanout all
+    // keep the policy this call started with.
+    const mode = options.mode ?? this.readMode();
     throwIfFundingAborted(options.signal);
     const { mintUrl, baseUrl, amount, token: providedToken } = options;
 
@@ -1175,7 +1220,7 @@ export class BalanceManager {
 
     let skipped = false;
     try {
-      return await this._queueTopUp({ ...options, token: apiKey });
+      return await this._queueTopUp({ ...options, token: apiKey, mode });
     } catch (error) {
       skipped = isProviderPrewriteError(error);
       throw error;
@@ -1196,7 +1241,9 @@ export class BalanceManager {
       transports.set(this.providerFetch, walletTopUps);
     }
     // Preserve the policy of the live contributions, including when one aborts.
-    const key = JSON.stringify([options.baseUrl, options.token, options.maxDepositSats]);
+    // The mode is part of the key: work queued under one policy never joins or
+    // resolves through a batch created under another.
+    const key = JSON.stringify([options.baseUrl, options.token, options.maxDepositSats, options.mode]);
     let batch = walletTopUps.get(key);
     if (batch?.callers.controller.signal.aborted) batch = undefined;
     if (batch) {
@@ -1287,6 +1334,7 @@ export class BalanceManager {
         excludeMints: [...excludeMints, ...rateLimited],
         signal: options.signal,
         maxDepositSats: options.maxDepositSats,
+        mode: options.mode,
       }, true);
 
       if (!tokenResult.success || !tokenResult.token) {
@@ -1313,7 +1361,7 @@ export class BalanceManager {
       this._forgetDurableTopUpState(baseUrl, cashuToken, "pending");
 
       dispatchPossible = true;
-      const topUpResult = await this._postTopUp(baseUrl, apiKey, cashuToken);
+      const topUpResult = await this._postTopUp(baseUrl, apiKey, cashuToken, options.mode);
       requestId = topUpResult.requestId;
       this.logger.log("topUpResult:", topUpResult);
 
@@ -1416,14 +1464,17 @@ export class BalanceManager {
     options: CreateProviderTokenOptions,
     forTopUp = false
   ): Promise<ProviderTokenResult> {
+    // Snapshot before the wallet send queue: a mode flip while this waits must
+    // not change which transport pays the mint run.
+    const mode = options.mode ?? this.readMode();
     return runWalletSend(this.walletAdapter, () => {
       throwIfFundingAborted(options.signal);
-      return this._createProviderToken(options, forTopUp);
+      return this._createProviderToken({ ...options, mode }, forTopUp);
     });
   }
 
   private async _createProviderToken(
-    options: CreateProviderTokenOptions,
+    options: CreateProviderTokenOptions & { mode: EnclavaMode },
     forTopUp: boolean
   ): Promise<ProviderTokenResult> {
     const {
@@ -1498,7 +1549,8 @@ export class BalanceManager {
         mintUrl,
         retryCount,
         canFund,
-        options.signal
+        options.signal,
+        options.mode
       );
       return this._createProviderToken({
         ...options,
@@ -1735,7 +1787,8 @@ export class BalanceManager {
     mintUrl: string,
     retryCount: number,
     canFund: () => Promise<boolean>,
-    signal?: AbortSignal
+    signal: AbortSignal | undefined,
+    mode: EnclavaMode
   ): Promise<void> {
     const apiKeyDistribution = this.storageAdapter.getApiKeyDistribution();
 
@@ -1778,6 +1831,7 @@ export class BalanceManager {
             baseUrl: candidate.baseUrl,
             apiKey: candidate.key!,
             forceRefund: true,
+            mode,
           });
           if (!refundResult.success && refundResult.message?.includes("timed out")) {
             this._refundTimedOutProviders.add(candidate.baseUrl);
@@ -1810,6 +1864,7 @@ export class BalanceManager {
             baseUrl: candidate.baseUrl,
             apiKey: candidate.key!,
             forceRefund: false,
+            mode,
           })
         )
       );
@@ -1833,7 +1888,8 @@ export class BalanceManager {
   private async _postTopUp(
     baseUrl: string,
     storedToken: string,
-    cashuToken: string
+    cashuToken: string,
+    mode: EnclavaMode
   ): Promise<{
     success: boolean;
     requestId?: string;
@@ -1861,7 +1917,7 @@ export class BalanceManager {
           },
           body: JSON.stringify({ cashu_token: cashuToken }),
           signal,
-        });
+        }, mode);
         requestId = response.headers.get("x-routstr-request-id") || undefined;
         if (response.ok) {
           // HTTP success settled the deposit; its unused body must not keep
@@ -2000,7 +2056,8 @@ export class BalanceManager {
    */
   async getTokenBalance(
     token: string,
-    baseUrl: string
+    baseUrl: string,
+    mode?: EnclavaMode
   ): Promise<{
     amount: number;
     reserved: number;
@@ -2017,6 +2074,7 @@ export class BalanceManager {
     // Taken before the request goes out, so a read issued later always wins
     // even when it settles first.
     const readSeq = stampBalanceRead();
+    const policy = mode ?? this.readMode();
     try {
       const { response, responseBody } = await withWalletDeadline(10_000,
         async (signal) => {
@@ -2025,7 +2083,7 @@ export class BalanceManager {
               Authorization: `Bearer ${token}`,
             },
             signal,
-          });
+          }, policy);
           return { response, responseBody: await readWalletBody(response, signal) };
         },
       );

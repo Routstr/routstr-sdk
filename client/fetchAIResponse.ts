@@ -1,3 +1,4 @@
+import { EnclavaNotEligibleError } from "./EnclavaErrors";
 import { awaitWithAbort } from "./abortable";
 import { beginRequestLifecycle, type RequestLifecycleContext, type RequestLifecycleDriver } from "../storage/requestLifecycle";
 import type { Message, Model, StreamingResult, SdkLogger } from "../core/types";
@@ -9,6 +10,7 @@ import type {
 import type { DiscoveryAdapter } from "../discovery/interfaces";
 import { StreamProcessor } from "./StreamProcessor";
 import type {
+  EnclavaOperation,
   AlertLevel,
   ModelPathPin,
   RoutstrClient,
@@ -45,8 +47,6 @@ export type { ResolveContextInput, ResolvedContext } from "./resolveRequestConte
  *    resolves a mint, and builds a RoutstrClient internally.
  */
 export interface FetchOptions {
-  /** Only use providers with a configured Enclava attestation pin. */
-  teeRequired?: boolean;
   requestLifecycleDriver?: RequestLifecycleDriver;
   lifecycle?: RequestLifecycleContext;
   trackLifecycle?: boolean;
@@ -124,7 +124,6 @@ interface FetchAIResponseClient {
     lifecycle?: RequestLifecycleContext;
     requestLifecycleDriver?: RequestLifecycleDriver;
     trackLifecycle?: boolean;
-    teeRequired?: boolean;
     path: string;
     method: string;
     body?: unknown;
@@ -138,9 +137,10 @@ interface FetchAIResponseClient {
     autoModelPath?: ModelPathPin;
     /** Caller forced a provider: never fail over to another node. */
     pinnedProvider?: boolean;
-  }): Promise<Response>;
+  }, operation?: EnclavaOperation): Promise<Response>;
   getMode(): RoutstrClientMode;
-  supportsEnclavaProvider?(baseUrl: string): boolean;
+  beginEnclavaOperation?(): EnclavaOperation;
+  isEnclavaPinned?(baseUrl: string): boolean;
   getProviderManager?(): ProviderManager;
   setDebugLevel?: RoutstrClient["setDebugLevel"];
   getRequestLifecycleDriver?(): RequestLifecycleDriver | undefined;
@@ -183,13 +183,12 @@ export async function fetchAIResponse(
     headers,
   } = options;
 
+  let operation: EnclavaOperation | undefined;
+  if (options.selectedModel && options.baseUrl && options.mintUrl) operation = deps.client?.beginEnclavaOperation?.();
   const lifecycle = options.lifecycle ?? (options.trackLifecycle !== false ? await beginRequestLifecycle({ driver: options.requestLifecycleDriver ?? deps.client?.getRequestLifecycleDriver?.(), method: "POST", path: "/v1/chat/completions", modelId: options.modelId ?? options.selectedModel?.id, stream: true, mode: options.mode, logger: deps.logger }) : undefined);
   try {
     await lifecycle?.updateRequest({ modelId: options.modelId ?? options.selectedModel?.id, stream: true });
     const routingClient = deps.client;
-    if (options.teeRequired && typeof routingClient?.supportsEnclavaProvider !== "function") {
-      throw new Error("teeRequired needs a preconfigured NodeRoutstrClient");
-    }
     // ── Resolve selectedModel / baseUrl / mintUrl / client ────────────
     let selectedModel: Model;
     let baseUrl: string;
@@ -250,7 +249,6 @@ export async function fetchAIResponse(
         logger: deps.logger,
         modelManager: options.modelManager,
         providerManager: options.providerManager,
-        teeRequired: options.teeRequired,
         client: routingClient?.getProviderManager && routingClient.setDebugLevel
           ? routingClient as RoutstrClient : undefined,
         usageTrackingDriver: options.usageTrackingDriver,
@@ -261,6 +259,7 @@ export async function fetchAIResponse(
       baseUrl = resolved.baseUrl;
       mintUrl = resolved.mintUrl;
       client = resolved.client;
+      operation = resolved.operation;
       modelPath = resolved.modelPath;
       pinnedProvider = resolved.pinnedProvider;
       requestedModelId = resolved.requestedModelId;
@@ -270,9 +269,9 @@ export async function fetchAIResponse(
       );
     }
 
-    if (options.teeRequired && client.supportsEnclavaProvider?.(baseUrl) !== true) {
-      throw new Error("No TEE provider discovered for this request");
-    }
+    const enclavaMode = operation?.mode ?? "off";
+    if (enclavaMode === "required" && !client.isEnclavaPinned?.(baseUrl)) throw new EnclavaNotEligibleError(enclavaMode, "not-pinned", baseUrl);
+    if (enclavaMode === "exclude" && client.isEnclavaPinned?.(baseUrl)) throw new EnclavaNotEligibleError(enclavaMode, "pinned-excluded", baseUrl);
     const apiMessages = await convertMessages(messageHistory);
 
     callbacks.onPaymentProcessing?.(true);
@@ -313,7 +312,6 @@ export async function fetchAIResponse(
       lifecycle,
       requestLifecycleDriver: options.requestLifecycleDriver,
       trackLifecycle: options.trackLifecycle,
-      ...(options.teeRequired ? { teeRequired: true } : {}),
       path: "/v1/chat/completions",
       method: "POST",
       body,
@@ -327,7 +325,7 @@ export async function fetchAIResponse(
       autoModelPath: modelPath
         ? { selector: modelPath.selector, satsPricing: modelPath.satsPricing }
         : undefined,
-    });
+    }, operation);
 
     if (response.status !== 200) {
       // Parse the structured error envelope from routstr-core instead of

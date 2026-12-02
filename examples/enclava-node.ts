@@ -60,6 +60,7 @@ export async function prepareEnclavaExample(options: EnclavaExampleOptions) {
     enclava: [{ ...pin, policy, appraiser }],
     enclavaMaxDepositSats: 0,
   });
+  client.setEnclavaMode("required");
   const result = (await client.primeEnclavaProviders()).get(pin.origin);
   if (!result) throw new Error(`No priming result for ${pin.origin}`);
   if (result.status === "rejected") throw result.reason;
@@ -72,7 +73,6 @@ export async function prepareEnclavaExample(options: EnclavaExampleOptions) {
     runPaidSmoke: (modelId: string, signal?: AbortSignal) => routeRequests({
       client, modelManager, discoveryAdapter, walletAdapter, storageAdapter,
       forcedProvider: pin.origin,
-      teeRequired: true,
       modelId,
       requestBody: {
         model: modelId,

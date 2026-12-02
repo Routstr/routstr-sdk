@@ -26,6 +26,7 @@ export class EnclavaNotEligibleError extends Error {
   }
 }
 
+/** Check this narrower predicate before isProviderPrewriteError when mapping appraisal failures. */
 export function isEnclavaPrewriteError(error: unknown): error is EnclavaProviderPrewriteError {
   return matchesError(error, "EnclavaProviderPrewriteError");
 }

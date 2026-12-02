@@ -41,8 +41,6 @@ export type { ResolveContextInput, ResolvedContext };
  * Options for routeRequests function
  */
 export interface RouteRequestOptions {
-  /** Only use providers with a configured Enclava attestation pin. */
-  teeRequired?: boolean;
   requestLifecycleDriver?: RequestLifecycleDriver;
   lifecycle?: RequestLifecycleContext;
   /** Optional: abort the in-flight request and stream consumption. */
@@ -143,6 +141,7 @@ export interface RouteRequestResult {
 
 async function resolveRouteRequestContext(options: RouteRequestOptions): Promise<{
   client: RoutstrClient;
+  operation: ResolvedContext["operation"];
   baseUrl: string;
   mintUrl: string;
   path: string;
@@ -180,7 +179,7 @@ async function resolveRouteRequestContext(options: RouteRequestOptions): Promise
   // path") and returns the selector to pin; every other model — and every
   // request whose caller pinned its own path — resolves exactly as before.
   const {
-    client: resolvedClient,
+    client: resolvedClient, operation,
     baseUrl,
     mintUrl,
     selectedModel,
@@ -209,7 +208,6 @@ async function resolveRouteRequestContext(options: RouteRequestOptions): Promise
       logger,
       requestResponseLogSink,
       client: options.client,
-      teeRequired: options.teeRequired,
     });
 
   const client = resolvedClient;
@@ -239,7 +237,7 @@ async function resolveRouteRequestContext(options: RouteRequestOptions): Promise
   }
 
   return {
-    client,
+    client, operation,
     baseUrl,
     mintUrl,
     path,
@@ -270,7 +268,7 @@ export async function routeRequests(
   try {
     await lifecycle?.updateRequest({ modelId: options.modelId, stream: extractStream(options.requestBody) });
     const {
-      client,
+      client, operation,
       baseUrl,
       mintUrl,
       path,
@@ -285,7 +283,6 @@ export async function routeRequests(
       lifecycle,
       requestLifecycleDriver: options.requestLifecycleDriver,
       trackLifecycle: options.trackLifecycle,
-      ...(options.teeRequired ? { teeRequired: true } : {}),
       signal: options.signal,
       reservedBalanceWaitMs: options.reservedBalanceWaitMs,
       deadlines: options.deadlines,
@@ -306,7 +303,7 @@ export async function routeRequests(
             satsPricing: modelPath.satsPricing,
           }
         : undefined,
-    });
+    }, operation);
 
     // A proxy caller forwards the node's own envelope (status + headers + body)
     // verbatim. `client.routeRequest` has already recovered, failed over, or
@@ -319,8 +316,7 @@ export async function routeRequests(
   } catch (error) {
     await lifecycle?.finish({ outcome: options.signal?.aborted || (error instanceof Error && error.name === "AbortError") ? "aborted" : "failed", errorType: error instanceof Error ? error.name : "Error" });
     if (error instanceof Error && lifecycle) Object.assign(error, { requestId: lifecycle.requestId });
-    // Preserve typed SDK errors so callers (e.g. routstrd) can instanceof-check
-    // them and map to the correct HTTP status (e.g. 402 for InsufficientBalanceError).
+    // Consumers should use the branded predicates: bundles contain separate class copies.
     if (isInsufficientBalanceError(error)) {
       throw error;
     }

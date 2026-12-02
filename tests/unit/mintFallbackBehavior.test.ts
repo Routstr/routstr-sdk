@@ -150,6 +150,7 @@ describe("BalanceManager request-scoped mint selection", () => {
 
     expect(result.success).toBe(true);
     expect(createTokenSpy).toHaveBeenNthCalledWith(1, {
+      mode: "off",
       signal: expect.any(AbortSignal),
       mintUrl: MINT_A,
       baseUrl: PROVIDER,
@@ -157,6 +158,7 @@ describe("BalanceManager request-scoped mint selection", () => {
       excludeMints: [],
     }, true);
     expect(createTokenSpy).toHaveBeenNthCalledWith(2, {
+      mode: "off",
       signal: expect.any(AbortSignal),
       mintUrl: MINT_A,
       baseUrl: PROVIDER,
@@ -203,6 +205,7 @@ describe("BalanceManager request-scoped mint selection", () => {
     expect(result.success).toBe(true);
     expect(postSpy).toHaveBeenCalledTimes(2);
     expect(createTokenSpy).toHaveBeenNthCalledWith(2, {
+      mode: "off",
       signal: expect.any(AbortSignal),
       mintUrl: MINT_A,
       baseUrl: PROVIDER,
@@ -251,6 +254,7 @@ describe("BalanceManager request-scoped mint selection", () => {
     // The throttled mint is excluded, so the retry draws from the wallet's
     // other provider-supported mint instead of the same rate-limited bucket.
     expect(createTokenSpy).toHaveBeenNthCalledWith(2, {
+      mode: "off",
       signal: expect.any(AbortSignal),
       mintUrl: MINT_A,
       baseUrl: PROVIDER,
@@ -262,6 +266,7 @@ describe("BalanceManager request-scoped mint selection", () => {
     postSpy.mockResolvedValueOnce({ success: true });
     await manager.topUp({ mintUrl: MINT_A, baseUrl: PROVIDER, amount: 10, token: "api-key" });
     expect(createTokenSpy).toHaveBeenNthCalledWith(3, {
+      mode: "off",
       signal: expect.any(AbortSignal),
       mintUrl: MINT_A,
       baseUrl: PROVIDER,

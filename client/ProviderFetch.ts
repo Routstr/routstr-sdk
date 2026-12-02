@@ -57,6 +57,7 @@ export function guardedProviderFetch(baseUrl: string, fetchImpl: ProviderFetch):
 export const ambientProviderFetch: ProviderFetchResolver = baseUrl =>
   guardedProviderFetch(baseUrl, (input, init) => globalThis.fetch(input, init));
 
+/** Do not match arbitrary TimeoutError names: only an SDK deadline carries this brand. */
 export function isProviderDeadlineError(error: unknown): error is ProviderDeadlineError {
   return matchesError(error, "ProviderDeadlineError");
 }

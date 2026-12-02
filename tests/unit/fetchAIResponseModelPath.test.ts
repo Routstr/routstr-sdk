@@ -301,7 +301,7 @@ describe("fetchAIResponse model-path pinning", () => {
           selector: DEEPSEEK_SELECTOR,
           satsPricing: { prompt: 0.001, completion: 0.0013, max_cost: 700 },
         },
-      })
+      }), undefined
     );
   });
 });

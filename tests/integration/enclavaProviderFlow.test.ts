@@ -159,10 +159,11 @@ async function setup(failProof?: number, refreshOnProof?: number, ttlMs = 30_000
     modelManager, logger: noopLogger, sdkStore: store, usageTrackingDriver: usage, enclavaMaxDepositSats: 30,
     enclava: [{ coordinate, origin, releasePubkey: getPublicKey(releaseKey), imageRepository, policy, appraiser, ca: cert, ttlMs }],
   });
+  client.setEnclavaMode("required");
   const ambient = vi.fn(async () => { throw new Error("Unexpected ambient HTTP in loopback flow"); });
   vi.stubGlobal("fetch", ambient);
   const route = () => client.routeRequest({ baseUrl, mintUrl, path: inferencePath, method: "POST", modelId,
-    pinnedProvider: true, teeRequired: true, body: { model: modelId, messages: [{ role: "user", content: prompt }] } });
+    pinnedProvider: true, body: { model: modelId, messages: [{ role: "user", content: prompt }] } });
   return { setInferenceReply: (reply: (res: ServerResponse) => void) => { inferenceReply = reply; },
     client, storage, baseUrl, usage, paid, proofs, appraised, httpBytes, certBySocket, ambient, route, sendToken, receiveToken, eventStore, modelManager, withdrawal, coordinate, origin };
 }
@@ -264,7 +265,7 @@ it.each(["idle", "caller"] as const)("preserves a pinned SSE %s abort and only r
   const markFailed = vi.spyOn(t.client.getProviderManager(), "markFailed");
   const controller = new AbortController();
   const response = await t.client.routeRequest({ baseUrl: t.baseUrl, mintUrl, modelId, path: inferencePath, method: "POST",
-    body: { model: modelId, stream: true }, teeRequired: true, pinnedProvider: true,
+    body: { model: modelId, stream: true }, pinnedProvider: true,
     signal: controller.signal, deadlines: { idleMs: 150 } });
   const reader = response.body!.getReader();
   expect(new TextDecoder().decode((await reader.read()).value)).toBe("data: {}\n\n");

@@ -3,6 +3,7 @@ import { EventStore } from "applesauce-core";
 import { finalizeEvent, getPublicKey, type Filter, type NostrEvent } from "applesauce-core/helpers";
 import { of } from "rxjs";
 import { RoutstrClient } from "../../client/RoutstrClient";
+import { isProviderPrewriteError } from "../../client/ProviderFetch";
 import { noopLogger } from "../../core/types";
 import { NodeRoutstrClient, ModelManager, type EnclavaProviderPin } from "../../node";
 import { createDiscoveryAdapterFromStore, createMemoryDriver, createSdkStore, createStorageAdapterFromStore } from "../../storage";
@@ -59,8 +60,8 @@ const pin: EnclavaProviderPin = {
 };
 
 class TestClient extends NodeRoutstrClient {
-  fetchFor(baseUrl: string) { return this.providerFetch(baseUrl); }
-  ready(baseUrl: string) { return this.assertEnclavaReady(baseUrl); }
+  fetchFor(baseUrl: string) { return this.providerFetch(baseUrl, this.getEnclavaMode()); }
+  ready(baseUrl: string) { return this._assertFundingReady(baseUrl, this.getEnclavaMode()); }
 }
 
 async function setup(inStore: NostrEvent[] = [], register = true) {
@@ -90,7 +91,7 @@ describe("Enclava discovery/client identity", () => {
   it("fails closed before funding when cold, then permits a warm identity without relays", async () => {
     const { client, manager, sendToken } = await setup();
     await expect(client.routeRequest({ baseUrl: origin, path: "/v1/chat/completions", method: "POST",
-      mintUrl: "https://mint.invalid", body: {}, teeRequired: true, pinnedProvider: true,
+      mintUrl: "https://mint.invalid", body: {}, pinnedProvider: true,
     })).rejects.toThrow(/identity is not ready/i);
     expect(sendToken).not.toHaveBeenCalled();
     expect(relay.queries).toEqual([]);
@@ -103,7 +104,7 @@ describe("Enclava discovery/client identity", () => {
     relay.events.length = 0;
     expect(manager.readEnclavaIdentity(coordinate, origin).release.id).toBe(signedRelease.id);
     await client.ready(`${origin}/some-prefix/`);
-    expect(client.supportsEnclavaProvider(`${origin}/some-prefix/`)).toBe(true);
+    expect(client.isEnclavaPinned(`${origin}/some-prefix/`)).toBe(true);
     expect(client.fetchFor(origin)).toBe(client.fetchFor(`${origin}/some-prefix/`));
     expect(relay.queries).toEqual([]);
   });
@@ -183,8 +184,9 @@ describe("Enclava discovery/client identity", () => {
   it("requires normal provider registration for routing and rejects duplicate or browser pins", async () => {
     const signedRelease = release();
     const { client, discovery, options, wallet, storage } = await setup([signedRelease, announce(signedRelease), review(author)], false);
-    await expect(client.ready(origin)).rejects.toThrow(/No TEE provider discovered/);
-    expect(client.supportsEnclavaProvider(origin)).toBe(true); // config never downgrades to ambient
+    const unregistered = await client.ready(origin).catch(error => error);
+    expect(isProviderPrewriteError(unregistered)).toBe(true);
+    expect(client.isEnclavaPinned(origin)).toBe(true); // config never downgrades to ambient
     discovery.setBaseUrlsList([origin]);
     await expect(client.ready(`${origin}/some-prefix/`)).resolves.toBeUndefined();
     discovery.setBaseUrlsList([`${origin}/some-prefix/`]);
@@ -194,6 +196,8 @@ describe("Enclava discovery/client identity", () => {
     const otherClient = await setup();
     expect(() => new NodeRoutstrClient(wallet, storage, discovery, "min", "apikeys", { ...options, modelManager: otherClient.manager }))
       .toThrow(/requires the shared ModelManager/);
-    expect(() => new RoutstrClient(wallet, storage, discovery, "min", "apikeys", options)).toThrow(/requires NodeRoutstrClient/);
+    // Required mode cannot run on a browser-safe client without an injected transport.
+    expect(() => new RoutstrClient(wallet, storage, discovery, "min", "apikeys", { enclava: { mode: "required" }, logger: noopLogger }))
+      .toThrow(TypeError);
   });
 });
