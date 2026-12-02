@@ -31,7 +31,8 @@ import { getTokenMetadata } from "@cashu/cashu-ts";
  * Options for spending cashu tokens
  */
 export interface SpendOptions {
-  mode?: EnclavaMode;
+  /** Host-only snapshot of the client transport policy; never derive from request data. */
+  enclavaMode?: EnclavaMode;
   signal?: AbortSignal;
   /** The mint URL to send from (can be overridden if insufficient balance) */
   mintUrl: string;
@@ -342,7 +343,7 @@ export class CashuSpender {
 
     try {
       const result = await this._spendInternal({
-        mode: options.mode ?? this.readMode?.(),
+        enclavaMode: options.enclavaMode ?? this.readMode?.(),
         mintUrl,
         amount,
         baseUrl,
@@ -463,7 +464,7 @@ export class CashuSpender {
 
     if (this.balanceManager) {
       const tokenResult = await this.balanceManager.createProviderToken({
-        mode: options.mode,
+        mode: options.enclavaMode,
         mintUrl,
         baseUrl,
         amount: adjustedAmount,

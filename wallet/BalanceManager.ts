@@ -85,7 +85,7 @@ export interface RefundApiKeyOptions {
   /** If true, forces refund even if the API key was used recently */
   forceRefund?: boolean;
 
-  /** Transport policy for this refund; defaults to the manager's current mode. */
+  /** Transport policy for this refund; defaults to the manager's current mode. Host-only; never derive from request data. */
   mode?: EnclavaMode;
 }
 
@@ -106,7 +106,7 @@ export interface TopUpOptions {
   /** Optional specific API key to top up (if not provided, uses stored token) */
   token?: string;
 
-  /** Transport policy for this top-up; defaults to the manager's current mode. */
+  /** Transport policy for this top-up; defaults to the manager's current mode. Host-only; never derive from request data. */
   mode?: EnclavaMode;
 }
 
@@ -122,7 +122,7 @@ export interface EnsureBalanceOptions {
   shortfallMultiplier?: number;
   signal?: AbortSignal;
 
-  /** Transport policy for this funding operation; defaults to the manager's current mode. */
+  /** Transport policy for this funding operation; defaults to the manager's current mode. Host-only; never derive from request data. */
   mode?: EnclavaMode;
 }
 
@@ -134,7 +134,7 @@ export interface CreateProviderTokenOptions {
   p2pkPubkey?: string;
   excludeMints?: string[];
   retryCount?: number;
-  /** Transport policy for this token request; defaults to the manager's current mode. */
+  /** Transport policy for this token request; defaults to the manager's current mode. Host-only; never derive from request data. */
   mode?: EnclavaMode;
 }
 
@@ -862,6 +862,7 @@ export class BalanceManager {
     baseUrl: string,
     apiKeyOrToken: string,
     xCashu: boolean = false,
+    /** Host-only snapshot of the client policy; never derive from request data. */
     mode?: EnclavaMode
   ): Promise<{
     success: boolean;
@@ -2026,6 +2027,7 @@ export class BalanceManager {
   async getTokenBalance(
     token: string,
     baseUrl: string,
+    /** Host-only snapshot of the client policy; never derive from request data. */
     mode?: EnclavaMode
   ): Promise<{
     amount: number;

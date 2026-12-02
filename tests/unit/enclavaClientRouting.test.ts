@@ -1,4 +1,4 @@
-import { reduceAggregate } from "../../storage/usageTracking/aggregate";
+import { createMemoryUsageTrackingDriver } from "../../storage/usageTracking/memory";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { RoutstrClient, type EnclavaOperation, type RoutstrClientConfig, type RouteRequestParams } from "../../client/RoutstrClient";
 import { ambientProviderFetch, ProviderDeadlineError, ProviderPrewriteError, type ProviderFetch } from "../../client/ProviderFetch";
@@ -12,7 +12,6 @@ import { routeRequests } from "../../routeRequests";
 import type { Model, SdkLogger } from "../../core/types";
 import type { WalletAdapter, StorageAdapter } from "../../wallet/interfaces";
 import type { DiscoveryAdapter } from "../../discovery/interfaces";
-import type { UsageTrackingEntry } from "../../storage/usageTracking";
 import type { SdkStore } from "../../storage/store";
 
 const A = "https://attested-a.example/";
@@ -60,7 +59,8 @@ function harness(options: { pins?: string[]; balance?: number; noKeys?: boolean;
     setAttestationMetadata(response, PROOF);
     return response;
   });
-  const writeUsage = vi.fn(async (_entry: UsageTrackingEntry) => {});
+  const usage = createMemoryUsageTrackingDriver();
+  const writeUsage = vi.spyOn(usage, "append");
   const pinned = (baseUrl: string) => pins.has(new URL(baseUrl).origin + "/");
   const transport: EnclavaTransport = {
     pinnedOrigins: () => [...pins].map(base => new URL(base).origin),
@@ -75,7 +75,7 @@ function harness(options: { pins?: string[]; balance?: number; noKeys?: boolean;
   };
   const config = { logger, enclava: { mode: "required" as const, transport },
     sdkStore: { getState: () => ({ clientIds: [], failedProviders: [], lastFailed: {}, providersOnCooldown: [], setLastFailedTimestamp() {}, addFailedProvider() {}, addProviderOnCooldown() {} }) } as unknown as SdkStore,
-    usageTrackingDriver: { append: writeUsage } as RoutstrClientConfig["usageTrackingDriver"],
+    usageTrackingDriver: usage,
   };
   const client = new RoutstrClient(wallet, storage, discovery, "min", "apikeys", config);
   const modelManager = new ModelManager(discovery, { logger });
@@ -85,7 +85,7 @@ function harness(options: { pins?: string[]; balance?: number; noKeys?: boolean;
     path: params.path, requestBody: params.body, walletAdapter: wallet, storageAdapter: storage, discoveryAdapter: discovery, logger, trackLifecycle: false });
   const names = () => wire.mock.calls.map(([input]) => String(input));
   const readyOrigins = () => onReady.mock.calls.map(baseUrl => new URL(baseUrl).origin);
-  return { client, params, config, discovery, keys, modelManager, names, onReady, readyOrigins, receiveToken, request, routedRequest, sendToken, storage, transport, wallet, wire, writeUsage };
+  return { client, usage, params, config, discovery, keys, modelManager, names, onReady, readyOrigins, receiveToken, request, routedRequest, sendToken, storage, transport, wallet, wire, writeUsage };
 }
 
 afterEach(() => vi.unstubAllGlobals());
@@ -94,6 +94,9 @@ describe("Enclava client routing on the API-key flow", () => {
   it("keeps usage rows and logs attributed to concurrent calls on one client", async () => {
     const h = harness();
     h.client.setDebugLevel("DEBUG");
+    const wire = h.wire.getMockImplementation()!;
+    h.wire.mockImplementation(async (input, init) => String(input).endsWith("v1/responses")
+      ? Response.json({ ...PASS, id: `reply-${new URL(String(input)).host}` }) : wire(input, init));
     const run = async (sessionId: string, baseUrl: string) => {
       const lines: string[] = [];
       const log = (...args: unknown[]) => lines.push(`[req:${sessionId}] ${args.join(" ")}`);
@@ -108,9 +111,9 @@ describe("Enclava client routing on the API-key flow", () => {
     expect(second).toContain(`[req:two]`);
     expect(second).toContain(B);
     expect(second).not.toContain(A);
-    const rows = h.writeUsage.mock.calls.map(([entry]) => entry);
+    const rows = await h.usage.list();
     expect(rows.map(row => [row.sessionId, row.baseUrl])).toEqual(expect.arrayContaining([["one", A], ["two", B]]));
-    expect(reduceAggregate(rows, { groupBy: "sessionId" }).map(row => [row.group, row.requests]).sort()).toEqual([["one", 1], ["two", 1]]);
+    expect((await h.usage.aggregate({ groupBy: "sessionId" })).map(row => [row.group, row.requests]).sort()).toEqual([["one", 1], ["two", 1]]);
   });
 
   it("retains required across selection, dispatch and failover after a flip", async () => {
@@ -278,6 +281,46 @@ describe("Enclava client routing on the API-key flow", () => {
     expect(h.sendToken).toHaveBeenCalledTimes(1);
     expect(h.sendToken.mock.calls[0][1]).toBeGreaterThan(0);
     expect(h.keys.has(B)).toBe(true);
+  });
+
+  it.each(["topUp", "refundApiKey", "createProviderToken"] as const)("wallet %s without an explicit mode keeps required transport", async method => {
+    const h = harness({ emptyWallet: method === "createProviderToken" });
+    const ambient = vi.fn();
+    vi.stubGlobal("fetch", ambient);
+    const fetch = vi.spyOn(h.transport, "fetch");
+    const manager = h.client.getBalanceManager();
+    if (method === "topUp") {
+      h.wire.mockResolvedValueOnce(Response.json({}));
+      expect((await manager.topUp({ mintUrl: MINT, baseUrl: A, amount: 5, token: KEY })).success).toBe(true);
+      expect(h.names()).toEqual([`${A}v1/wallet/topup`]);
+    } else {
+      // A bootstrap funded from a donor key uses the provider transport only
+      // for the donor refund, not for the mint send. Keep only pinned donors.
+      h.keys.delete(OPEN);
+      const blocked = new ProviderPrewriteError("refund prewrite");
+      h.wire.mockRejectedValue(blocked);
+      if (method === "refundApiKey") {
+        await expect(manager.refundApiKey({ baseUrl: B, apiKey: KEY, mintUrl: MINT, forceRefund: true })).rejects.toBe(blocked);
+      } else {
+        expect((await manager.createProviderToken({ baseUrl: A, mintUrl: MINT, amount: 5 })).success).toBe(false);
+      }
+      expect(h.names()).toContain(`${B}v1/wallet/refund`);
+    }
+    expect(fetch).toHaveBeenCalled();
+    expect(fetch.mock.calls.every(([, mode]) => mode === "required")).toBe(true);
+    expect(ambient).not.toHaveBeenCalled();
+  });
+
+  it.each(["auto", "exclude"] as const)("allows %s without pins and warns only once", async mode => {
+    const h = harness();
+    const warn = vi.fn();
+    const client = new RoutstrClient(h.wallet, h.storage, h.discovery, "min", "apikeys", { logger: { ...logger, warn }, enclava: { mode } });
+    expect(client.getEnclavaMode()).toBe(mode);
+    client.setEnclavaMode(mode);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(await client.primeEnclavaProviders()).toEqual(new Map());
+    expect(() => client.setEnclavaMode("required")).toThrow(TypeError);
+    expect(client.getEnclavaMode()).toBe(mode);
   });
 
   it("stops before inference and failover when a proactive transfer is unresolved", async () => {

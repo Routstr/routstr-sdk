@@ -1,3 +1,6 @@
+import { RoutstrClient } from "../../client/RoutstrClient";
+import type { EnclavaTransport } from "../../client/EnclavaTrust";
+import type { DiscoveryAdapter } from "../../discovery/interfaces";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BalanceManager } from "../../wallet/BalanceManager";
 import { InsufficientBalanceError } from "../../core/errors";
@@ -215,6 +218,37 @@ describe("top-up batch destinations", () => {
 
   afterEach(() => {
     vi.unstubAllGlobals();
+  });
+
+  it("keeps queued deposits on their original transport across an auto → off flip", async () => {
+    const { wallet, total } = createReservingWallet(128, 0);
+    const attested: string[] = [];
+    const transport: EnclavaTransport = {
+      pinnedOrigins: () => [PROVIDER], isPinned: origin => origin === PROVIDER,
+      fetch: (origin, mode) => {
+        expect([origin, mode]).toEqual([PROVIDER, "auto"]);
+        return async (_url, init) => {
+          attested.push(JSON.parse(String(init?.body)).cashu_token);
+          return Response.json({});
+        };
+      },
+      async assertReady() {}, async prime() { return new Map(); },
+    };
+    const client = new RoutstrClient(wallet, storageWithKey("sk-alice"), { getCachedMints: () => ({}) } as DiscoveryAdapter,
+      "min", "apikeys", { logger: noopLogger, enclava: { transport } });
+    const manager = client.getBalanceManager();
+    const hold = holdNextSend(wallet);
+    const blocker = manager.createProviderToken({ ...topUpOptions, amount: 3 });
+    await hold.started;
+    const auto = [manager.topUp(topUpOptions), manager.topUp(topUpOptions)];
+    client.setEnclavaMode("off");
+    const plain = [manager.topUp(topUpOptions), manager.topUp(topUpOptions)];
+    hold.release();
+    expect((await Promise.all([...auto, ...plain])).every(r => r.success)).toBe(true);
+    await blocker;
+    expect(attested).toEqual(["cashuB_22"]);
+    expect(deposits).toEqual([{ authorization: "Bearer sk-alice", token: "cashuB_22" }]);
+    expect(total()).toBe(128 - 3 - 44);
   });
 
   it.each(["stored", "explicit"])("keeps different %s API keys separate", async (mode) => {

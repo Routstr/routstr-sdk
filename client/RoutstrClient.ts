@@ -4068,7 +4068,7 @@ export class RoutstrClient {
       );
       const initialAmount = this._bootstrapDepositAmount(amount);
       const spendResult = await this.cashuSpender.spend({
-        mode: params.mode,
+        enclavaMode: params.mode,
         mintUrl: mintUrl,
         amount: initialAmount,
         baseUrl,

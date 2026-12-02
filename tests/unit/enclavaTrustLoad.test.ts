@@ -72,6 +72,12 @@ describe("Enclava trust loader", () => {
     expect(validateEnclavaTrustSpec(spec)).toEqual(spec);
   });
 
+  it.each([-1, 0.5, Infinity, NaN, Number.MAX_SAFE_INTEGER + 1])("rejects invalid ttlMs %s", ttlMs => {
+    const spec = specFor();
+    spec.pins[0].ttlMs = ttlMs;
+    expect(() => validateEnclavaTrustSpec(spec)).toThrow(/ttlMs/);
+  });
+
   it("rejects two pins for the same HTTPS origin before file I/O", async () => {
     const spec = specFor();
     spec.pins.push({ ...spec.pins[0], coordinate: `38421:${"d".repeat(64)}:secondary` });
