@@ -87,19 +87,49 @@ const client = new RoutstrClient(
 );
 ```
 
-## Require Enclava attestation (Node.js and Bun)
+## Enclava routing modes (Node.js and Bun)
 
-Build an Enclava transport with `createEnclavaTransport` from `@routstr/sdk/node` or
-`@routstr/sdk/bun`. Pass it to `RoutstrClient` as `enclava: { mode: "required", transport }`. Use independently selected
-trust pins and the **same** `ModelManager` and discovery adapter used for
-normal routing. The browser/base client cannot inspect a TLS peer key and
-cannot use these pins. The transport needs a Node-compatible `node:https` /
+Enclava is configured on `RoutstrClient`, not on individual requests. The host
+chooses the mode independently of the approved trust material: pins, policies,
+and executable verifier artifacts come from trusted deployment configuration,
+not provider metadata or request input.
+
+| Mode | Eligible origins | Enclava attestation |
+| --- | --- | --- |
+| `off` | All otherwise eligible origins | None, even if an origin is pinned |
+| `auto` | All otherwise eligible origins, with no ranking preference for pins | Required when the selected origin is pinned |
+| `required` | Pinned origins only, including for forced routing and failover | Required |
+| `exclude` | Unpinned origins only, including for forced routing and failover | None; only host-configured pins count, not provider claims |
+
+Omitting `enclava` defaults to `off`. A transport without an explicit mode
+selects `auto`; an empty options object warns and defaults to `off`. Without
+pins, `auto` has nothing to attest and `exclude` has nothing to exclude; the
+client warns once for each such mode. `required` needs a transport at
+construction and when switching modes; an empty pin set cannot route in
+`required`. `off` retains configured trust for a later switch but does not
+use the transport for provider requests.
+
+Use `client.getEnclavaMode()` to read the mode and `client.setEnclavaMode(mode)`
+to switch it without network I/O. An operation keeps the mode it starts with
+through dispatch, failover, and any top-ups it has already queued. A switch
+only affects new operations. `client.isEnclavaPinned(baseUrl)` reports a pin
+regardless of mode, not whether the provider is currently eligible or whether
+its appraisal passed.
+
+Mode governs routing, not whether money can be recovered. For example, a
+`required` client can still refund existing balances at unpinned origins over
+an unattested connection. Pinned wallet operations are attested in `auto` and
+`required`; `off` and `exclude` do not attest. An eligible provider may still
+need a bootstrap deposit or top-up; use an isolated wallet for tests.
+
+### Load trust and configure a shared client
+
+Import the transport and trust APIs from `@routstr/sdk/node` or
+`@routstr/sdk/bun`. The transport needs a Node-compatible `node:https` /
 `node:tls` surface (peer-certificate access, `disableRenegotiation`, and an
-`Agent` whose `createConnection` can be pinned to one socket); Node has it and
-so does Bun (verified on Bun 1.4). Deno, browsers and workers are refused when
-the transport is constructed. The [typed Node example](examples/enclava-node.ts)
-shows how to verify local verifier artifacts and prepare the client. Importing
-the example does not contact a provider or spend funds.
+`Agent` whose `createConnection` can be pinned to one socket). Node and Bun
+(verified on Bun 1.4) provide it; the transport is not available in browsers,
+Deno, or workers. Browsers cannot inspect the TLS peer key.
 
 1. Pin the canonical HTTPS origin (no path or trailing slash), the full
    `38421:<hex node pubkey>:<d>` coordinate, the kind `8428` release signer's
@@ -110,19 +140,60 @@ the example does not contact a provider or spend funds.
    not enough. An explicit manual enable (`setManuallyEnabledProviders`) is the
    operator's own trust decision and can stand in for a missing or disabled
    review label; a later negative review still blocks.
-2. Bootstrap providers and fetch models normally. Trust pins are **not** a
-   provider registry. Call `await client.primeEnclavaProviders()` before
-   routing and inspect each entry of the returned map (per-origin fulfilled or
-   rejected results). As part of discovery refresh, prime again; pass `true`
-   to force a refresh. Request-time identity checks use loaded discovery state,
-   not relays. Priming signed listings and reviews is **not** TLS appraisal.
-3. Pass the configured `client` and the same `modelManager` to the routing helpers.
-   `required` never selects or fails over to an unpinned origin. In `auto`,
-   pinned origins are still gated but ordinary providers are eligible.
-   An explicitly forced provider is not a failover pool.
+2. Supply these pins, policy paths and hashes, and the verifier JS/WASM paths
+   and hashes in an `EnclavaTrustSpec`. `validateEnclavaTrustSpec` validates the
+   configuration without I/O. `loadEnclavaTrust` checks the hashes, imports the
+   verified JS bytes, and returns pins that include the verified policy and an
+   appraiser. Paths starting with `~/` resolve from the home directory; other
+   relative paths resolve from `process.cwd()`.
+3. Bootstrap providers and fetch models normally. Trust pins are **not** a
+   provider registry. Use the **same** `ModelManager` and discovery adapter for
+   the transport and the routing helpers. Prime the signed identities before
+   routing and inspect each result. Prime again on discovery refresh; pass
+   `true` to force a refresh. Request-time identity checks use loaded discovery
+   state, not relays. Priming signed listings and reviews is **not** TLS appraisal.
+   Forcing a provider does not create a failover pool.
 
-Configured origins require a `PASS` bound to the TLS peer's SPKI before
-writing inference (including streaming) or `/v1/wallet/info`,
+```ts
+import {
+  ModelManager,
+  RoutstrClient,
+  createEnclavaTransport,
+  loadEnclavaTrust,
+  validateEnclavaTrustSpec,
+} from "@routstr/sdk/node";
+
+// approvedTrustSpec, discoveryAdapter, walletAdapter, and storageAdapter
+// are supplied by the host.
+const pins = await loadEnclavaTrust(validateEnclavaTrustSpec(approvedTrustSpec));
+const modelManager = new ModelManager(discoveryAdapter);
+const providers = await modelManager.bootstrapProviders(false);
+await modelManager.fetchModels(providers);
+const transport = createEnclavaTransport({ pins, modelManager, discoveryAdapter });
+const client = new RoutstrClient(walletAdapter, storageAdapter, discoveryAdapter, "min", "apikeys", {
+  enclava: { mode: "required", transport },
+});
+for (const [origin, result] of await client.primeEnclavaProviders()) {
+  if (result.status === "rejected") console.error(origin, result.reason);
+}
+// Pass client and modelManager to routeRequests. No per-request TEE flag.
+```
+
+The [typed Node example](examples/enclava-node.ts) also shows how to prepare
+this client. Importing it does not contact a provider or spend funds.
+
+**Migrating to 0.6.0:** There is no shim for `NodeRoutstrClient` or
+`teeRequired`. Replace the subclass with a `RoutstrClient` using an injected
+transport, and choose `required` on the client instead of adding a flag to
+requests. Use the SDK's branded error predicates (such as
+`isEnclavaNotEligibleError` or `isEnclavaPrewriteError`) rather than `instanceof`
+when recognizing errors across entrypoints. `EnclavaNotEligibleError` reports
+an origin selection or eligibility problem, not a failed TLS appraisal.
+
+### What attestation protects
+
+In `auto` and `required`, a pinned origin requires a `PASS` bound to the TLS
+peer's SPKI before writing inference (including streaming) or `/v1/wallet/info`,
 `/v1/wallet/topup`, or `/v1/wallet/refund` requests. The sensitive request is
 sent on that same socket. Sensitive provider calls do not follow redirects,
 including when the initial provider is unpinned: a redirect must never
@@ -133,8 +204,8 @@ one caller's cancellation aborting it for others. A `PASS` is reused for at
 most `ttlMs` (default 30 s, `0` disables, capped at 300 s), and only after the
 same local verifier also returns `PASS` at the end of that window and the new
 socket presents the same SPKI. Proof-endpoint 429s are retried with bounded
-backoff and are never negatively cached. The first request after a miss pays
-for the extra oracle appraisal; a synchronous WASM appraisal can block the
+backoff and are never negatively cached. The first request after a miss incurs the
+latency of an extra oracle appraisal; a synchronous WASM appraisal can block the
 Node event loop even when over budget.
 
 This protects the outbound request to the pinned deployment, not its upstream
@@ -178,6 +249,18 @@ provider-supplied headers; pin and retain independent appraisal evidence if
 needed for audits. Consume/forward the response body before awaiting the
 optional `response.finalize()` accounting hook.
 
+### Per-request accounting and logging
+
+A shared client can keep each request's accounting and application logs
+separate. Set optional `sessionId` and `logger` on `client.routeRequest`,
+`routeRequests`, or `fetchAIResponse` options. `sessionId` labels the local
+usage row (for example, for `aggregate({ groupBy: "sessionId" })`); it does
+not set an upstream session header. Without it, the row has no session label.
+The client uses its configured usage tracking driver (or the SDK default).
+A per-call `logger` does not replace the client's default logger: requests
+without an override use the client logger, or `deps.logger` for the
+`fetchAIResponse` helper. These options do not change Enclava policy.
+
 ### Operate and re-pin
 
 - Obtain the Enclava web verifier loader and matching WASM binary from the
@@ -185,8 +268,8 @@ optional `response.finalize()` accounting hook.
   (`enclava-verifier-web`), or build both from a reviewed revision. Verify
   provenance and independently approved hashes of both files before loading
   code. Keep them in a local directory that the provider and other untrusted
-  users cannot modify. `createNodeEnclavaAppraiser` reads local WASM bytes;
-  never fetch executable verifier files from the provider being verified.
+  users cannot modify. Pass the approved hashes to `loadEnclavaTrust`; never
+  fetch executable verifier files from the provider being verified.
 - After a deployment/platform release, verify the new signed image provenance,
   expected deployment identity, measurement, runtime and platform release out
   of band. Verify the kind `8428` release is signed by the expected key, names
@@ -206,8 +289,10 @@ A live SDK check requires the canonical origin to serve
 `/.well-known/confidential/proof-bundle`, the signed kind `38421` attestation
 tuple and exact `8428` release on reachable relays, an enabled kind `38425`
 review, a catalog entry for an available model, and a verified local policy and
-verifier. The example's optional paid smoke also needs a configured mint and an
-isolated, pre-funded provider key with enough balance for a small request.
+verifier. The example's optional paid smoke also needs a configured mint. Use
+an isolated wallet: the SDK can bootstrap or top up a provider key. To avoid
+funding during the check, use a pre-funded key with enough balance for the
+request and its proactive top-up margin.
 Check HTTP success and the three local hashes, then consume the body and await
 accounting. A standalone verifier PASS does not establish that SDK routing,
 wallet operations, or streaming work against the deployment; no live SDK
