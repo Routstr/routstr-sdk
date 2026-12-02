@@ -1,0 +1,59 @@
+import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { resolve } from "node:path";
+import { validatePinIdentity } from "./EnclavaRelease";
+import type { EnclavaProviderPin } from "./EnclavaTrustNode";
+import { createNodeEnclavaAppraiser } from "./NodeEnclavaTransport";
+
+export interface EnclavaTrustSpec {
+  verifier: { jsPath: string; jsSha256: string; wasmPath: string; wasmSha256: string };
+  pins: Array<Pick<EnclavaProviderPin, "origin" | "coordinate" | "releasePubkey" | "imageRepository" | "ttlMs"> & {
+    policyPath: string; policySha256: string;
+  }>;
+}
+
+function checkFile(path: string, hash: string): void {
+  if (typeof path !== "string" || !path.trim() || path.includes("\0")) throw new TypeError("Expected an artifact path");
+  if (typeof hash !== "string" || !/^[0-9a-f]{64}$/.test(hash)) throw new TypeError("Expected a lowercase SHA-256 digest");
+}
+
+/** Validate host-supplied configuration without opening files or executing code. */
+export function validateEnclavaTrustSpec(spec: EnclavaTrustSpec): EnclavaTrustSpec {
+  if (!spec?.verifier || !Array.isArray(spec.pins)) throw new TypeError("Expected Enclava verifier and pins");
+  const { jsPath, jsSha256, wasmPath, wasmSha256 } = spec.verifier;
+  checkFile(jsPath, jsSha256);
+  checkFile(wasmPath, wasmSha256);
+  const origins = new Set<string>();
+  const pins = spec.pins.map(({ origin, coordinate, releasePubkey, imageRepository, ttlMs, policyPath, policySha256 }) => {
+    const identity = { origin, coordinate, releasePubkey, imageRepository };
+    validatePinIdentity(identity);
+    if (origins.has(origin)) throw new TypeError(`Duplicate Enclava provider pin: ${origin}`);
+    origins.add(origin);
+    if (ttlMs !== undefined && (!Number.isSafeInteger(ttlMs) || ttlMs < 0)) throw new TypeError("Expected nonnegative ttlMs");
+    checkFile(policyPath, policySha256);
+    return { ...identity, ...(ttlMs === undefined ? {} : { ttlMs }), policyPath, policySha256 };
+  });
+  return { verifier: { jsPath, jsSha256, wasmPath, wasmSha256 }, pins };
+}
+
+async function verifiedFile(path: string, digest: string) {
+  const bytes = await readFile(path.startsWith("~/") ? resolve(homedir(), `./${path.slice(2)}`) : resolve(path));
+  if (createHash("sha256").update(bytes).digest("hex") !== digest) throw new Error(`SHA-256 mismatch: ${path}`);
+  return bytes;
+}
+
+/** Read verified snapshots. A leading ~/ uses the home directory; other relative paths use process.cwd(). */
+export async function loadEnclavaTrust(input: EnclavaTrustSpec): Promise<EnclavaProviderPin[]> {
+  const { verifier, pins } = validateEnclavaTrustSpec(input);
+  const [js, wasm, policies] = await Promise.all([
+    verifiedFile(verifier.jsPath, verifier.jsSha256), verifiedFile(verifier.wasmPath, verifier.wasmSha256),
+    Promise.all(pins.map(pin => verifiedFile(pin.policyPath, pin.policySha256))),
+  ]);
+  const module = await import(`data:text/javascript;base64,${js.toString("base64")}`);
+  if (typeof module.default !== "function" || typeof module.verify_bundle !== "function") {
+    throw new TypeError("Verified Enclava loader must export default and verify_bundle functions");
+  }
+  const appraiser = createNodeEnclavaAppraiser(module, wasm);
+  return pins.map(({ policyPath, policySha256, ...identity }, i) => ({ ...identity, policy: policies[i], appraiser }));
+}

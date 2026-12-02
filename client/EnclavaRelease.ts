@@ -5,6 +5,18 @@ const DIGEST = /^sha256:[0-9a-f]{64}$/;
 const REPOSITORY = /^ghcr\.io\/[a-z0-9]+(?:[._-][a-z0-9]+)*(?:\/[a-z0-9]+(?:[._-][a-z0-9]+)*)+$/;
 export const ENCLAVA_RELEASE_KIND = 8428;
 
+export function assertCanonicalOrigin(origin: string): void {
+  const url = new URL(origin);
+  if (url.protocol !== "https:" || url.origin !== origin) throw new TypeError("Expected a canonical HTTPS origin");
+}
+
+export function validatePinIdentity(pin: { origin: string; coordinate: string; releasePubkey: string; imageRepository: string }): void {
+  assertCanonicalOrigin(pin.origin);
+  if (typeof pin.coordinate !== "string" || !/^38421:[0-9a-f]{64}:.+$/.test(pin.coordinate)) throw new TypeError("Invalid Enclava coordinate");
+  if (typeof pin.releasePubkey !== "string" || !HEX_ID.test(pin.releasePubkey)) throw new TypeError("Invalid Enclava releasePubkey");
+  if (typeof pin.imageRepository !== "string" || !REPOSITORY.test(pin.imageRepository)) throw new TypeError("Invalid Enclava imageRepository");
+}
+
 export interface EnclavaListingClaim {
   readonly coordinate: string;
   readonly announcementId: string;
@@ -31,8 +43,7 @@ export function verifyEnclavaListing(
   expectedCoordinate: string,
   origin: string,
 ): EnclavaListingClaim {
-  const url = new URL(origin);
-  if (url.protocol !== "https:" || url.origin !== origin) throw new Error("Expected a canonical HTTPS origin");
+  assertCanonicalOrigin(origin);
   const event = verifiedSnapshot(announcement);
   const identifiers = event.tags.filter(tag => tag[0] === "d");
   if (event.kind !== 38421 || identifiers.length !== 1 || !identifiers[0][1] ||

@@ -16,7 +16,7 @@ import {
 } from "./EnclavaAttest";
 import { DEFAULT_TTFB_TIMEOUT_MS } from "./deadlines";
 import { isEventStreamContentType } from "./sse";
-import { verifyEnclavaListing, verifyEnclavaRelease } from "./EnclavaRelease";
+import { assertCanonicalOrigin, verifyEnclavaListing, verifyEnclavaRelease } from "./EnclavaRelease";
 import { setAttestationMetadata } from "./attestationMetadata";
 import { EnclavaProviderPrewriteError } from "./EnclavaErrors";
 export { EnclavaProviderPrewriteError } from "./EnclavaErrors";
@@ -302,9 +302,7 @@ export function createEnclavaProviderFetch(config: EnclavaProviderConfig): Provi
   assertTlsBindingRuntime();
   const { origin, coordinate, releasePubkey, imageRepository, ca, appraiser } = config;
   const resolveIdentity = config.resolveIdentity.bind(config);
-  if (new URL(origin).origin !== origin || new URL(origin).protocol !== "https:") {
-    throw new Error("Expected a canonical HTTPS origin");
-  }
+  assertCanonicalOrigin(origin);
   if (typeof appraiser !== "function") throw new Error("A trusted Enclava appraiser is required");
   const policy = typeof config.policy === "string" ? config.policy : new Uint8Array(config.policy);
   const parsed = JSON.parse(typeof policy === "string" ? policy : new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(policy));

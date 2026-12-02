@@ -1,7 +1,7 @@
 import { consoleLogger } from "../core/types";
 import type { ModelManager } from "../discovery/ModelManager";
 import type { DiscoveryAdapter } from "../discovery/interfaces";
-import { verifyEnclavaRelease } from "./EnclavaRelease";
+import { validatePinIdentity, verifyEnclavaRelease } from "./EnclavaRelease";
 import type { EnclavaMode, EnclavaTransport } from "./EnclavaTrust";
 import { createEnclavaProviderFetch, EnclavaProviderPrewriteError, type EnclavaProviderConfig } from "./NodeEnclavaTransport";
 import { ambientProviderFetch, ProviderPrewriteError, type ProviderFetch } from "./ProviderFetch";
@@ -57,9 +57,7 @@ export function createEnclavaTransport({ pins, modelManager, discoveryAdapter }:
   const isRegistered = (origin: string) => discoveryAdapter.getBaseUrlsList().some(base => originFor(base) === origin);
   for (const pin of pins) {
     const { coordinate, origin } = pin;
-    if (!/^38421:[0-9a-f]{64}:.+$/.test(coordinate) || !origin.startsWith("https://") || originFor(origin) !== origin) {
-      throw new TypeError("Enclava provider requires a pinned coordinate and canonical HTTPS origin");
-    }
+    validatePinIdentity(pin);
     if (providers.has(origin)) throw new TypeError(`Duplicate Enclava provider pin: ${origin}`);
     const readIdentity = makeIdentityReader(modelManager, pin);
     providers.set(origin, {

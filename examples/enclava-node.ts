@@ -1,63 +1,36 @@
-import { createHash } from "node:crypto";
-import { readFile } from "node:fs/promises";
-import { resolve } from "node:path";
-import { pathToFileURL } from "node:url";
 import {
-  createNodeEnclavaAppraiser,
+  loadEnclavaTrust, validateEnclavaTrustSpec, type EnclavaTrustSpec,
   createNodeModelManager,
   RoutstrClient, createEnclavaTransport,
   routeRequests,
   type DiscoveryAdapter,
-  type EnclavaProviderPin,
-  type EnclavaWasmVerifier,
   type ModelManagerConfig,
   type StorageAdapter,
   type WalletAdapter,
 } from "@routstr/sdk/node";
-
-type PinnedFile = { path: string; sha256: string };
-
-// Use immutable local files. Verify BOTH release artifacts before importing JS.
-// Expected hashes must come from your trusted release/approval process.
-async function verifiedFile(file: PinnedFile) {
-  const url = pathToFileURL(resolve(file.path));
-  const bytes = await readFile(url);
-  const actual = createHash("sha256").update(bytes).digest("hex");
-  if (actual !== file.sha256) throw new Error(`SHA-256 mismatch for ${url.pathname}`);
-  return bytes;
-}
 
 export interface EnclavaExampleOptions {
   discoveryAdapter: DiscoveryAdapter;
   walletAdapter: WalletAdapter;
   storageAdapter: StorageAdapter;
   discoveryConfig?: ModelManagerConfig;
-  pin: Omit<EnclavaProviderPin, "policy" | "appraiser">;
-  policy: PinnedFile;
-  verifierJs: PinnedFile;
-  verifierWasm: PinnedFile;
+  trust: EnclavaTrustSpec;
 }
 
 // Calling this performs discovery I/O, but does not call wallet or inference
 // endpoints. Importing this module alone does nothing.
 export async function prepareEnclavaExample(options: EnclavaExampleOptions) {
-  const { discoveryAdapter, walletAdapter, storageAdapter, pin } = options;
-  const [js, wasm, policy] = await Promise.all([
-    verifiedFile(options.verifierJs),
-    verifiedFile(options.verifierWasm),
-    verifiedFile(options.policy),
-  ]);
-  // The published standalone web loader takes explicit WASM bytes. Execute
-  // the checked snapshot, not a path which could change after the hash check.
-  const verifier = (await import(`data:text/javascript;base64,${js.toString("base64")}`)) as EnclavaWasmVerifier;
-  const appraiser = createNodeEnclavaAppraiser(verifier, wasm);
+  const { discoveryAdapter, walletAdapter, storageAdapter } = options;
+  const pins = await loadEnclavaTrust(validateEnclavaTrustSpec(options.trust));
+  const pin = pins[0];
+  if (!pin) throw new TypeError("The example needs at least one approved provider pin");
 
   const modelManager = createNodeModelManager(discoveryAdapter, options.discoveryConfig);
   const providers = await modelManager.bootstrapProviders(false);
   await modelManager.fetchModels(providers);
   const client = new RoutstrClient(walletAdapter, storageAdapter, discoveryAdapter, "min", "apikeys", {
     enclava: { mode: "required", transport: createEnclavaTransport({
-      modelManager, discoveryAdapter, pins: [{ ...pin, policy, appraiser }],
+      modelManager, discoveryAdapter, pins,
     }) },
     enclavaMaxDepositSats: 0,
   });
