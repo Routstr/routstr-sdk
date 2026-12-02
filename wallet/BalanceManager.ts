@@ -103,9 +103,6 @@ export interface TopUpOptions {
   /** Amount to top up in sats */
   amount: number;
 
-  /** Maximum sats for the rounded deposit, including any merged contributions. */
-  maxDepositSats?: number;
-
   /** Optional specific API key to top up (if not provided, uses stored token) */
   token?: string;
 
@@ -123,8 +120,6 @@ export interface EnsureBalanceOptions {
   minimumDeposit: number;
   minimumFraction: number;
   shortfallMultiplier?: number;
-  /** Optional cap on the rounded deposit; zero permits only already-funded keys. */
-  maxDepositSats?: number;
   signal?: AbortSignal;
 
   /** Transport policy for this funding operation; defaults to the manager's current mode. */
@@ -139,9 +134,6 @@ export interface CreateProviderTokenOptions {
   p2pkPubkey?: string;
   excludeMints?: string[];
   retryCount?: number;
-  /** Optional maximum rounded amount passed to the mint adapter. */
-  maxDepositSats?: number;
-
   /** Transport policy for this token request; defaults to the manager's current mode. */
   mode?: EnclavaMode;
 }
@@ -162,10 +154,6 @@ export class ProviderTopUpUnresolvedError extends Error {
 /** Entrypoint-safe identity check: the class is duplicated by tsup `splitting: false`. */
 export function isProviderTopUpUnresolvedError(e: unknown): e is ProviderTopUpUnresolvedError {
   return matchesError(e, "ProviderTopUpUnresolvedError");
-}
-
-function validDepositCap(maxDepositSats: number | undefined): boolean {
-  return maxDepositSats === undefined || (Number.isSafeInteger(maxDepositSats) && maxDepositSats >= 0);
 }
 
 /** Bound both headers and body; prefer the transport's known pre-write error over a fallback timeout. */
@@ -220,13 +208,6 @@ async function readWalletBody(response: Response, signal: AbortSignal): Promise<
   } finally {
     signal.removeEventListener("abort", cancel);
     reader.releaseLock();
-  }
-}
-
-function depositCapError(roundedAmount: number, maxDepositSats: number | undefined): string | undefined {
-  if (!validDepositCap(maxDepositSats)) return "Invalid maxDepositSats";
-  if (maxDepositSats !== undefined && (!Number.isFinite(roundedAmount) || roundedAmount > maxDepositSats)) {
-    return `Provider deposit exceeds maxDepositSats (${maxDepositSats})`;
   }
 }
 
@@ -1134,7 +1115,6 @@ export class BalanceManager {
     // payout the node may already have issued for it.
     const refundPending = this._refundPendingTopUp(options.baseUrl, options.token);
     if (refundPending) return refundPending;
-    if (!validDepositCap(options.maxDepositSats)) return { success: false, message: "Invalid maxDepositSats" };
     if (![options.requiredSats, options.targetSats, options.minimumDeposit,
       options.minimumFraction, options.shortfallMultiplier ?? 1].every(Number.isFinite) ||
       options.requiredSats <= 0 || options.targetSats < options.requiredSats ||
@@ -1161,8 +1141,6 @@ export class BalanceManager {
         options.minimumFraction * options.requiredSats,
         options.minimumDeposit,
       );
-      const capError = depositCapError(Math.ceil(amount), options.maxDepositSats);
-      if (capError) return { success: false, message: capError };
       const guard = this._canRunProviderWalletOperation(options.baseUrl, "topup");
       if (!guard.allowed) return { success: false, message: guard.reason };
       const operationId = this._beginProviderWalletOperation(options.baseUrl, "topup");
@@ -1170,7 +1148,6 @@ export class BalanceManager {
       try {
         return await this._topUpImpl({
           baseUrl: options.baseUrl, mintUrl: options.mintUrl, token: options.token, amount, signal: options.signal, mode,
-          ...(options.maxDepositSats === undefined ? {} : { maxDepositSats: options.maxDepositSats }),
         });
       } catch (error) {
         skipped = isProviderPrewriteError(error);
@@ -1209,9 +1186,6 @@ export class BalanceManager {
       return { success: false, message: "Invalid top up amount" };
     }
 
-    const capError = depositCapError(Math.ceil(amount), options.maxDepositSats);
-    if (capError) return { success: false, message: capError };
-
     if (!apiKey) {
       return { success: false, message: "No API key available for top up" };
     }
@@ -1243,7 +1217,7 @@ export class BalanceManager {
     // Preserve the policy of the live contributions, including when one aborts.
     // The mode is part of the key: work queued under one policy never joins or
     // resolves through a batch created under another.
-    const key = JSON.stringify([options.baseUrl, options.token, options.maxDepositSats, options.mode]);
+    const key = JSON.stringify([options.baseUrl, options.token, options.mode]);
     let batch = walletTopUps.get(key);
     if (batch?.callers.controller.signal.aborted) batch = undefined;
     if (batch) {
@@ -1333,7 +1307,6 @@ export class BalanceManager {
         amount,
         excludeMints: [...excludeMints, ...rateLimited],
         signal: options.signal,
-        maxDepositSats: options.maxDepositSats,
         mode: options.mode,
       }, true);
 
@@ -1488,10 +1461,6 @@ export class BalanceManager {
 
     throwIfFundingAborted(options.signal);
     const adjustedAmount = Math.ceil(amount);
-    // Check the merged, rounded total here before refund/recovery side effects
-    // or a wallet send. Every mint candidate receives this exact amount.
-    const capError = depositCapError(adjustedAmount, options.maxDepositSats);
-    if (capError) return { success: false, error: capError };
     this.logger.log(`createProviderToken: baseUrl=${baseUrl} mintUrl=${mintUrl} amount=${amount} adjustedAmount=${adjustedAmount} retryCount=${retryCount}`);
     if (!adjustedAmount || isNaN(adjustedAmount)) {
       this.logger.error(`createProviderToken: invalid amount=${amount}`);

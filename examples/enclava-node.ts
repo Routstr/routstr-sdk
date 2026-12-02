@@ -32,7 +32,6 @@ export async function prepareEnclavaExample(options: EnclavaExampleOptions) {
     enclava: { mode: "required", transport: createEnclavaTransport({
       modelManager, discoveryAdapter, pins,
     }) },
-    enclavaMaxDepositSats: 0,
   });
   const result = (await client.primeEnclavaProviders()).get(pin.origin);
   if (!result) throw new Error(`No priming result for ${pin.origin}`);
@@ -41,8 +40,7 @@ export async function prepareEnclavaExample(options: EnclavaExampleOptions) {
   return {
     client,
     modelManager,
-    // Call ONLY when ready to pay from an existing provider balance. No new
-    // automatic deposits are allowed; this is not a free inference probe.
+    // Call ONLY when ready to pay. Routing can bootstrap or top up a provider key.
     runPaidSmoke: (modelId: string, signal?: AbortSignal) => routeRequests({
       client, modelManager, discoveryAdapter, walletAdapter, storageAdapter,
       forcedProvider: pin.origin,

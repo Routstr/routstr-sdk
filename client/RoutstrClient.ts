@@ -196,17 +196,10 @@ export function isRefundPendingKeyError(e: unknown): e is RefundPendingKeyError 
   return matchesError(e, "RefundPendingKeyError");
 }
 
-class EnclavaDepositCapError extends Error {
-  constructor(readonly maxDeposit: number) {
-    super(`TEE bootstrap deposit exceeds enclavaMaxDepositSats (${maxDeposit})`);
-    this.name = "EnclavaDepositCapError";
-  }
-}
-
 // Only the preflight funding block may hand these failures to its failover
 // loop. A typed error from exhausted inference failover must not restart it.
 class PreflightFundingError extends Error {
-  constructor(readonly failure: ProviderPrewriteError | ProviderMintBalanceError | RefundPendingKeyError | EnclavaDepositCapError) {
+  constructor(readonly failure: ProviderPrewriteError | ProviderMintBalanceError | RefundPendingKeyError) {
     super("Provider funding failed before inference", { cause: failure });
   }
 }
@@ -540,8 +533,6 @@ export interface RequestResponseLogSink {
 
 export interface RoutstrClientConfig {
   enclava?: EnclavaOptions;
-  /** Maximum automatic bootstrap or top-up deposit in sats for a TEE provider. */
-  enclavaMaxDepositSats?: number;
   requestLifecycleDriver?: RequestLifecycleDriver;
   usageTrackingDriver?: UsageTrackingDriver;
   sdkStore?: SdkStore;
@@ -586,7 +577,6 @@ export class RoutstrClient {
   private enclavaMode: EnclavaMode = "off";
   private readonly transport?: EnclavaTransport;
   private readonly warnedModes = new Set<EnclavaMode>();
-  private readonly enclavaMaxDepositSats?: number;
   private cashuSpender: CashuSpender;
   private balanceManager: BalanceManager;
   private providerManager: ProviderManager;
@@ -619,11 +609,6 @@ export class RoutstrClient {
       throw new TypeError("enclava must be a configuration object");
     }
     this.transport = enclava?.transport;
-    this.enclavaMaxDepositSats = options.enclavaMaxDepositSats;
-    if (this.enclavaMaxDepositSats !== undefined &&
-        (!Number.isSafeInteger(this.enclavaMaxDepositSats) || this.enclavaMaxDepositSats < 0)) {
-      throw new TypeError("enclavaMaxDepositSats must be a nonnegative safe integer");
-    }
     this.logger = (options.logger ?? consoleLogger).child("RoutstrClient");
     this.setEnclavaMode(enclava?.mode === undefined ? (this.transport ? "auto" : "off") : enclava.mode);
     if (enclava && enclava.mode === undefined && !this.transport) this.logger.warn("Empty enclava configuration; attestation inactive");
@@ -694,10 +679,6 @@ export class RoutstrClient {
   private _assertModeAllowsProvider(baseUrl: string, mode: EnclavaMode): void {
     if (mode === "required" && !this.isEnclavaPinned(baseUrl)) throw new EnclavaNotEligibleError(mode, "not-pinned", baseUrl);
     if (mode === "exclude" && this.isEnclavaPinned(baseUrl)) throw new EnclavaNotEligibleError(mode, "pinned-excluded", baseUrl);
-  }
-
-  private _maxProviderDeposit(baseUrl: string, mode: EnclavaMode): number | undefined {
-    return this.treatAsTee(baseUrl, mode) ? this.enclavaMaxDepositSats ?? 0 : undefined;
   }
 
   protected async _assertFundingReady(baseUrl: string, mode: EnclavaMode, signal?: AbortSignal): Promise<void> {
@@ -1065,8 +1046,7 @@ export class RoutstrClient {
         if (!(caught instanceof PreflightFundingError)) throw caught;
         const error = caught.failure;
         if (isProviderPrewriteError(error)) this.providerManager.markFailed(current.baseUrl, error.name);
-        const reason = error instanceof EnclavaDepositCapError ? "bootstrap_deposit_cap"
-          : isProviderPrewriteError(error) ? "provider_prewrite"
+        const reason = isProviderPrewriteError(error) ? "provider_prewrite"
           : isRefundPendingKeyError(error) ? "refund_pending" : "provider_mint_balance";
         await current.lifecycle?.event("preflight_funding_failed", { reason }, { baseUrl: current.baseUrl });
         const selector = this._findModelPathHeader(current.headers ?? {});
@@ -1075,10 +1055,10 @@ export class RoutstrClient {
         }
         attempted.add(current.baseUrl);
         if (!current.modelId) throw error;
-        // A nonzero cap may fit another provider's request price. Only a
-        // zero cap calls for skipping candidates that need a bootstrap key.
-        const fundedOnly = error instanceof EnclavaDepositCapError && error.maxDeposit === 0;
-        const fundedMints = fundedOnly ? [] : Object.entries(
+        // Prefer providers the funded mints can already pay. A provider that
+        // needs a fresh bootstrap key is still a candidate: the deposit is
+        // sized by this request, exactly as for any other provider.
+        const fundedMints = Object.entries(
           await this.walletAdapter.getBalances()
         )
           .filter(([, balance]) => typeof balance === "number" && balance > 0)
@@ -1095,7 +1075,7 @@ export class RoutstrClient {
               excludeBaseUrls: attempted,
               excludeModelPaths: triedModelPaths,
               acceptableMintUrls: fundedMints,
-              ...this._enclavaRankingOptions(current.mode, fundedOnly),
+              ...this._enclavaRankingOptions(current.mode),
             }
           );
           const nextSelector = next?.selector;
@@ -1112,8 +1092,7 @@ export class RoutstrClient {
               current.baseUrl,
               attempted,
               fundedMints,
-              current.mode,
-              fundedOnly
+              current.mode
             );
             if (!fallback || attempted.has(fallback)) throw error;
             this._log(params.logger,
@@ -1144,8 +1123,7 @@ export class RoutstrClient {
           current.baseUrl,
           attempted,
           fundedMints,
-          current.mode,
-          fundedOnly
+          current.mode
         );
         if (!nextProvider || attempted.has(nextProvider)) throw error;
         this._log(params.logger,
@@ -1345,11 +1323,10 @@ export class RoutstrClient {
     const { token, selectedMintUrl } = await (async () => {
       try {
         await this._assertFundingReady(baseUrl, params.mode, params.signal);
-        // Reject a capped bootstrap before an empty local wallet can mask
-        // it and prevent fallback to a provider with existing credit.
+        // Surface an unresolved TEE top-up before an empty local wallet masks
+        // it and prevents fallback to a provider that already holds credit.
         if (this.treatAsTee(baseUrl, params.mode) && !this.storageAdapter.getApiKey(baseUrl)) {
           this.balanceManager.assertNoUnresolvedTopUp(baseUrl);
-          this._bootstrapDepositAmount(baseUrl, requiredSats, params.mode);
         }
         await this._checkBalance(baseUrl);
         const spendResult = await this._spendToken({
@@ -1365,7 +1342,7 @@ export class RoutstrClient {
         });
         return spendResult;
       } catch (error) {
-        if (isProviderPrewriteError(error) || isProviderMintBalanceError(error) || isRefundPendingKeyError(error) || error instanceof EnclavaDepositCapError) {
+        if (isProviderPrewriteError(error) || isProviderMintBalanceError(error) || isRefundPendingKeyError(error)) {
           throw new PreflightFundingError(error);
         }
         throw error;
@@ -2106,11 +2083,10 @@ export class RoutstrClient {
    * when the wallet has no funded mints, so providers are never filtered on
    * an empty set (and callers/tests observe the plain three-argument call).
    */
-  private _enclavaRankingOptions(mode: EnclavaMode, fundedOnly = false) {
-    if ((mode !== "required" && mode !== "exclude") && !fundedOnly) return {};
+  private _enclavaRankingOptions(mode: EnclavaMode) {
+    if (mode !== "required" && mode !== "exclude") return {};
     return { providerEligible: (baseUrl: string) =>
-      ((mode !== "required" && mode !== "exclude") || eligibleForMode(mode, this.isEnclavaPinned(baseUrl))) &&
-      (!fundedOnly || Boolean(this.storageAdapter.getApiKey(baseUrl))) };
+      eligibleForMode(mode, this.isEnclavaPinned(baseUrl)) };
   }
 
   private _findNextBestProvider(
@@ -2118,17 +2094,16 @@ export class RoutstrClient {
     currentBaseUrl: string,
     attempted: ReadonlySet<string>,
     fundedMints: string[],
-    mode: EnclavaMode,
-    fundedOnly = false
+    mode: EnclavaMode
   ): string | null {
-    if (fundedMints.length === 0 && (mode !== "required" && mode !== "exclude") && !fundedOnly) {
+    if (fundedMints.length === 0 && mode !== "required" && mode !== "exclude") {
       return this.providerManager.findNextBestProvider(
         modelId,
         currentBaseUrl,
         attempted
       );
     }
-    const eligibility = this._enclavaRankingOptions(mode, fundedOnly);
+    const eligibility = this._enclavaRankingOptions(mode);
     const candidate = this.providerManager.findNextBestProvider(
       modelId,
       currentBaseUrl,
@@ -2270,7 +2245,6 @@ export class RoutstrClient {
     // mint this one does not. Deferred so it surfaces (as a 402) only when
     // every provider is exhausted, never mid-failover.
     let providerMintBalance: ProviderMintBalanceError | undefined;
-    let depositCapError: EnclavaDepositCapError | undefined;
     // routstr-core's own API-key balance error authorizes a top-up. It is a
     // local wallet condition, so the provider must not be cooled down for it.
     const localWalletShortfall =
@@ -3189,8 +3163,7 @@ export class RoutstrClient {
           break;
         } catch (error) {
           throwIfFundingAborted(params.signal);
-          if (isProviderMintBalanceError(error) || isRefundPendingKeyError(error) || isProviderPrewriteError(error) || error instanceof EnclavaDepositCapError) {
-            if (error instanceof EnclavaDepositCapError) depositCapError ??= error;
+          if (isProviderMintBalanceError(error) || isRefundPendingKeyError(error) || isProviderPrewriteError(error)) {
             if (isProviderPrewriteError(error)) {
               prewriteError ??= error;
               this.providerManager.markFailed(nextProvider, error.name);
@@ -3372,7 +3345,6 @@ export class RoutstrClient {
     if (prewriteError) throw prewriteError;
 
     if (providerMintBalance) throw providerMintBalance;
-    if (depositCapError) throw depositCapError;
 
     if (insufficientBalance) throw insufficientBalance;
 
@@ -3972,8 +3944,7 @@ export class RoutstrClient {
 
   private async _ensureProviderBalance(options: Parameters<BalanceManager["ensureBalance"]>[0] & { mode: EnclavaMode }): Promise<TopUpResult> {
     await this._assertFundingReady(options.baseUrl, options.mode, options.signal);
-    const maxDepositSats = this._maxProviderDeposit(options.baseUrl, options.mode);
-    return this.balanceManager.ensureBalance(maxDepositSats === undefined ? options : { ...options, maxDepositSats });
+    return this.balanceManager.ensureBalance(options);
   }
 
   /**
@@ -4012,13 +3983,8 @@ export class RoutstrClient {
     return awaitWithAbort(entry.promise, signal);
   }
 
-  private _bootstrapDepositAmount(baseUrl: string, requiredSats: number, mode: EnclavaMode): number {
-    const amount = Math.max(Math.ceil(requiredSats * TOPUP_MARGIN), MIN_DEPOSIT_SATS);
-    const maxDeposit = this._maxProviderDeposit(baseUrl, mode);
-    if (maxDeposit !== undefined && (!Number.isFinite(amount) || amount > maxDeposit)) {
-      throw new EnclavaDepositCapError(maxDeposit);
-    }
-    return amount;
+  private _bootstrapDepositAmount(requiredSats: number): number {
+    return Math.max(Math.ceil(requiredSats * TOPUP_MARGIN), MIN_DEPOSIT_SATS);
   }
 
   /**
@@ -4100,7 +4066,7 @@ export class RoutstrClient {
         "DEBUG",
         `[RoutstrClient] _spendToken: No existing API key for ${baseUrl}, creating new one via Cashu`
       );
-      const initialAmount = this._bootstrapDepositAmount(baseUrl, amount, params.mode);
+      const initialAmount = this._bootstrapDepositAmount(amount);
       const spendResult = await this.cashuSpender.spend({
         mode: params.mode,
         mintUrl: mintUrl,

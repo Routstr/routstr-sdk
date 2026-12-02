@@ -147,10 +147,6 @@ or choice among funded mints; they can also prevent routing altogether. Mint
 I/O itself is outside the provider TLS gate. If catalog and mint integrity are
 required, do not treat these reads as trusted payment policy.
 
-`enclavaMaxDepositSats` is a client-wide maximum **per automatic bootstrap or
-top-up deposit** to a pinned origin, not a per-request, session, or wallet
-budget. The default `0` disables new automatic deposits, not charges against
-an existing provider balance. Use an isolated test wallet/balance when testing.
 Removing per-request X-Cashu did not remove the outgoing-token ledger or
 bootstrap/top-up recovery. Creating a local bootstrap token can precede the
 appraisal of its wallet connection. A typed pre-write failure means nothing

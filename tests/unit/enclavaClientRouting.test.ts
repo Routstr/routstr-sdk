@@ -26,7 +26,7 @@ const PASS = { id: "reply", choices: [], usage: { prompt_tokens: 1, completion_t
 const logger: SdkLogger = { log() {}, error() {}, warn() {}, debug() {}, child() { return this; } };
 const model = (price: number) => ({ id: MODEL, sats_pricing: { prompt: price, completion: price, max_cost: 100, max_completion_cost: 50 } }) as Model;
 
-function harness(options: { pins?: string[]; balance?: number; noKeys?: boolean; noModels?: boolean; cap?: number; emptyWallet?: boolean } = {}) {
+function harness(options: { pins?: string[]; balance?: number; noKeys?: boolean; noModels?: boolean; emptyWallet?: boolean } = {}) {
   const pins = new Set(options.pins ?? [A, B]);
   const choices = options.noModels ? {} : { [OPEN]: [model(1)], [A]: [model(2)], [B]: [model(3)] };
   const getCachedModels = vi.fn(() => choices);
@@ -73,7 +73,7 @@ function harness(options: { pins?: string[]; balance?: number; noKeys?: boolean;
     },
     async prime() { return new Map(); },
   };
-  const config = { enclavaMaxDepositSats: options.cap ?? 1000, logger, enclava: { mode: "required" as const, transport },
+  const config = { logger, enclava: { mode: "required" as const, transport },
     sdkStore: { getState: () => ({ clientIds: [], failedProviders: [], lastFailed: {}, providersOnCooldown: [], setLastFailedTimestamp() {}, addFailedProvider() {}, addProviderOnCooldown() {} }) } as unknown as SdkStore,
     usageTrackingDriver: { append: writeUsage } as RoutstrClientConfig["usageTrackingDriver"],
   };
@@ -266,42 +266,18 @@ describe("Enclava client routing on the API-key flow", () => {
     expect(h.sendToken).not.toHaveBeenCalled();
   });
 
-  it("requires caller budget for a bootstrap deposit sized by public pricing", async () => {
-    const h = harness({ noKeys: true, cap: 0 });
-    await expect(h.request()).rejects.toThrow("TEE bootstrap deposit exceeds");
-    expect(h.sendToken).not.toHaveBeenCalled();
-    expect(h.wire).not.toHaveBeenCalled();
-  });
-
-  it("skips a cap-blocked provider for a funded eligible origin even with an empty local wallet", async () => {
-    const h = harness({ cap: 0, emptyWallet: true });
-    h.keys.delete(A);
-    const markFailed = vi.spyOn(h.client.getProviderManager(), "markFailed");
-    const response = await h.request();
-    await response.finalize?.();
-    expect(h.names()).toEqual([`${B}v1/responses`, `${B}v1/wallet/info`]);
-    expect(markFailed).not.toHaveBeenCalled();
-    expect(h.sendToken).not.toHaveBeenCalled();
-    await expect(h.request({ pinnedProvider: true })).rejects.toThrow("TEE bootstrap deposit exceeds");
-    expect(h.names()).toEqual([`${B}v1/responses`, `${B}v1/wallet/info`]);
-  });
-
-  it("evaluates a nonzero bootstrap deposit cap for each candidate", async () => {
-    const h = harness({ noKeys: true, cap: 20 });
-    // A is cheaper in the token basket, but requires a larger reserve than B.
-    const b = model(3);
-    b.sats_pricing!.max_cost = 10;
-    vi.mocked(h.discovery.getCachedModels).mockReturnValue({ [A]: [model(2)], [B]: [b] });
-    const markFailed = vi.spyOn(h.client.getProviderManager(), "markFailed");
-    const spend = vi.spyOn(h.client.getCashuSpender(), "spend").mockResolvedValue({
-      token: "cashuA-local-bootstrap", status: "success", balance: 14, selectedMintUrl: MINT,
-    });
-
+  it("bootstraps an unfunded second provider after the first attempt fails prewrite", async () => {
+    const h = harness();
+    h.keys.delete(B);
+    h.wire.mockRejectedValueOnce(new ProviderPrewriteError("before first inference write"));
     const response = await h.routedRequest();
     await response.finalize?.();
-    expect(spend).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ baseUrl: B, amount: 14 }));
-    expect(h.names()).toEqual([`${B}v1/wallet/info`, `${B}v1/responses`, `${B}v1/wallet/info`]);
-    expect(markFailed).not.toHaveBeenCalled();
+    expect(response.status).toBe(200);
+    expect(h.names()).toContain(`${A}v1/responses`);
+    expect(h.names()).toContain(`${B}v1/responses`);
+    expect(h.sendToken).toHaveBeenCalledTimes(1);
+    expect(h.sendToken.mock.calls[0][1]).toBeGreaterThan(0);
+    expect(h.keys.has(B)).toBe(true);
   });
 
   it("stops before inference and failover when a proactive transfer is unresolved", async () => {
@@ -375,8 +351,8 @@ describe("Enclava client routing on the API-key flow", () => {
     await response.finalize?.();
   });
 
-  it.each([0, 1000])("keeps unresolved topups authoritative over the bootstrap cap (%s)", async cap => {
-    const h = harness({ noKeys: true, cap });
+  it("keeps an unresolved topup authoritative over a fresh bootstrap", async () => {
+    const h = harness({ noKeys: true });
     const failure = new ProviderTopUpUnresolvedError(A);
     const check = vi.spyOn(h.client.getBalanceManager(), "assertNoUnresolvedTopUp").mockImplementation(() => { throw failure; });
     await expect(h.request()).rejects.toBe(failure);

@@ -160,7 +160,7 @@ async function setup(failProof?: number, refreshOnProof?: number, ttlMs = 30_000
     modelManager, discoveryAdapter: discovery,
   });
   const client = new RoutstrClient(wallet, storage, discovery, "min", "apikeys", {
-    logger: noopLogger, sdkStore: store, usageTrackingDriver: usage, enclavaMaxDepositSats: 30,
+    logger: noopLogger, sdkStore: store, usageTrackingDriver: usage,
     enclava: { mode: "required", transport },
   });
   const ambient = vi.fn(async () => { throw new Error("Unexpected ambient HTTP in loopback flow"); });

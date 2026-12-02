@@ -81,9 +81,7 @@
 - A manual provider enable is an explicit operator override: it can stand in
   for a missing review label on a pinned origin, but a negative review still
   blocks admission.
-- Public catalog and mint-discovery reads remain unattested. The client caps
-  individual automatic deposits to pinned origins (default: no new deposits),
-  not cumulative spending. API-key bootstrap and recovery remain after the
+- Public catalog and mint-discovery reads remain unattested. API-key bootstrap and recovery remain after the
   removal of per-request X-Cashu.
 
 ### Unresolved refunds quarantine their API key
