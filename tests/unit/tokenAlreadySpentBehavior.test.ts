@@ -348,7 +348,7 @@ describe("BalanceManager.topUp — spent topup token", () => {
     expect(postTopUpSpy).toHaveBeenCalledWith(
       BASE_URL,
       API_KEY,
-      "cashu_topup_token"
+      "cashu_topup_token", "off"
     );
   });
 

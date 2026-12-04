@@ -1,5 +1,6 @@
+import type { EnclavaMode } from "../client/EnclavaTrust";
 import { awaitWithAbort } from "../client/abortable";
-import { ProviderPrewriteError } from "../client/ProviderFetch";
+import { isProviderPrewriteError } from "../client/ProviderFetch";
 import { throwIfFundingAborted } from "./fundingCancellation";
 /**
  * CashuSpender - Core spending logic for Cashu tokens
@@ -30,6 +31,8 @@ import { getTokenMetadata } from "@cashu/cashu-ts";
  * Options for spending cashu tokens
  */
 export interface SpendOptions {
+  /** Host-only snapshot of the client transport policy; never derive from request data. */
+  enclavaMode?: EnclavaMode;
   signal?: AbortSignal;
   /** The mint URL to send from (can be overridden if insufficient balance) */
   mintUrl: string;
@@ -80,7 +83,8 @@ export class CashuSpender {
     private storageAdapter: StorageAdapter,
     private _discoveryAdapter?: unknown,
     private balanceManager?: BalanceManager,
-    logger?: SdkLogger
+    logger?: SdkLogger,
+    private readonly readMode?: () => EnclavaMode,
   ) {
     this.logger = (logger ?? consoleLogger).child("CashuSpender");
   }
@@ -339,6 +343,7 @@ export class CashuSpender {
 
     try {
       const result = await this._spendInternal({
+        enclavaMode: options.enclavaMode ?? this.readMode?.(),
         mintUrl,
         amount,
         baseUrl,
@@ -459,6 +464,7 @@ export class CashuSpender {
 
     if (this.balanceManager) {
       const tokenResult = await this.balanceManager.createProviderToken({
+        mode: options.enclavaMode,
         mintUrl,
         baseUrl,
         amount: adjustedAmount,
@@ -577,6 +583,7 @@ export class CashuSpender {
       success: boolean;
       error?: string;
     }[] = [];
+    const mode = this.readMode?.();
     const xcashuTokens = this.storageAdapter.getXcashuTokens();
     const excludedUrls = new Set(excludeBaseUrls || []);
 
@@ -605,7 +612,8 @@ export class CashuSpender {
           const fetchResult = await this.balanceManager.fetchRefundToken(
             baseUrl,
             xcashuToken.token,
-            true
+            true,
+            ...(mode ? [mode] as const : []),
           );
 
           // 425 "Refund is pending" is a race condition on the provider side:
@@ -786,7 +794,7 @@ export class CashuSpender {
             );
           }
         } catch (error) {
-          if (isTopUp || error instanceof ProviderPrewriteError) {
+          if (isTopUp || isProviderPrewriteError(error)) {
             // No legacy claim was dispatched. Keep the existing recovery owner.
             results.push({ baseUrl, token: xcashuToken.token, success: false,
               error: error instanceof Error ? error.message : String(error) });
@@ -874,6 +882,7 @@ export class CashuSpender {
 
     const apiKeyDistribution = this.storageAdapter.getApiKeyDistribution();
 
+    const mode = this.readMode?.();
     // Refresh balances from providers before refunding
     for (const apiKeyEntry of apiKeyDistribution) {
       const apiKeyEntryFull = this.storageAdapter.getApiKey(
@@ -884,7 +893,8 @@ export class CashuSpender {
         try {
           const balanceResult = await this.balanceManager.getTokenBalance(
             apiKeyEntryFull.key,
-            apiKeyEntry.baseUrl
+            apiKeyEntry.baseUrl,
+            ...(mode ? [mode] as const : []),
           );
 
           if (balanceResult.isInvalidApiKey) {
@@ -947,7 +957,7 @@ export class CashuSpender {
         let refundResult: Awaited<ReturnType<BalanceManager["refundApiKey"]>>;
         try {
           refundResult = await this.balanceManager.refundApiKey({
-            mintUrl,
+            mode, mintUrl,
             baseUrl: apiKeyEntry.baseUrl,
             apiKey: refreshedEntry.key,
             // A pending claim is a retry, not a new refund. A recent lastUsed
@@ -957,7 +967,7 @@ export class CashuSpender {
             ),
           });
         } catch (error) {
-          if (!(error instanceof ProviderPrewriteError)) throw error;
+          if (!isProviderPrewriteError(error)) throw error;
           results.push({ baseUrl: apiKeyEntry.baseUrl, success: false });
           continue;
         }

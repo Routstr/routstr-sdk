@@ -1,3 +1,5 @@
+import { markError, matchesError } from "./errorBrand";
+
 /**
  * Custom error classes for the Routstr SDK
  * Provides specific error types for different failure modes
@@ -26,6 +28,7 @@ export class InsufficientBalanceError extends Error {
             ? `Largest mint balance: ${maxMintBalance} sats from ${maxMintUrl}`
             : ""))
     );
+    markError(this, "InsufficientBalanceError");
     this.name = "InsufficientBalanceError";
   }
 }
@@ -75,6 +78,7 @@ export class ProviderMintBalanceError extends InsufficientBalanceError {
           ? ` (largest accepted mint balance: ${maxMintBalance} sats from ${maxMintUrl})`
           : "")
     );
+    markError(this, "ProviderMintBalanceError");
     this.name = "ProviderMintBalanceError";
   }
 }
@@ -403,4 +407,13 @@ export class MintDiscoveryError extends Error {
     super(message || `Failed to discover mints from provider ${baseUrl}`);
     this.name = "MintDiscoveryError";
   }
+}
+
+export function isInsufficientBalanceError(error: unknown): error is InsufficientBalanceError {
+  return matchesError(error, "InsufficientBalanceError");
+}
+
+/** Check this narrower predicate before isInsufficientBalanceError when mapping funding failures. */
+export function isProviderMintBalanceError(error: unknown): error is ProviderMintBalanceError {
+  return matchesError(error, "ProviderMintBalanceError");
 }

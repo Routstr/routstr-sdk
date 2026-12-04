@@ -165,6 +165,7 @@ describe("RoutstrClient proactive (pre-request) topup", () => {
     await vi.waitFor(() => expect(topUp).toHaveBeenCalledOnce());
     // target = 100 * 1.4 = 140; shortfall = 140 - 20 = 120 (floor 21)
     expect(topUp).toHaveBeenCalledWith({
+      mode: "off",
       signal: expect.any(AbortSignal),
       mintUrl: MINT_URL,
       baseUrl: BASE_URL,
@@ -195,6 +196,7 @@ describe("RoutstrClient proactive (pre-request) topup", () => {
 
     await vi.waitFor(() => expect(topUp).toHaveBeenCalledOnce());
     expect(topUp).toHaveBeenCalledWith({
+      mode: "off",
       signal: expect.any(AbortSignal),
       mintUrl: MINT_URL,
       baseUrl: BASE_URL,
@@ -222,6 +224,7 @@ describe("RoutstrClient proactive (pre-request) topup", () => {
     await vi.waitFor(() => expect(topUp).toHaveBeenCalledOnce());
     // floor = 0.21 * 100 = 21
     expect(topUp).toHaveBeenCalledWith({
+      mode: "off",
       signal: expect.any(AbortSignal),
       mintUrl: MINT_URL,
       baseUrl: BASE_URL,
@@ -245,6 +248,7 @@ describe("RoutstrClient proactive (pre-request) topup", () => {
 
     await vi.waitFor(() => expect(topUp).toHaveBeenCalledOnce());
     expect(topUp).toHaveBeenCalledWith({
+      mode: "off",
       signal: expect.any(AbortSignal),
       mintUrl: MINT_URL,
       baseUrl: BASE_URL,

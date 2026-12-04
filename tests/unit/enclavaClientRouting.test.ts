@@ -1,6 +1,9 @@
+import { createMemoryUsageTrackingDriver } from "../../storage/usageTracking/memory";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { RoutstrClient, type RoutstrClientConfig, type RouteRequestParams } from "../../client/RoutstrClient";
+import { RoutstrClient, type EnclavaOperation, type RoutstrClientConfig, type RouteRequestParams } from "../../client/RoutstrClient";
 import { ambientProviderFetch, ProviderDeadlineError, ProviderPrewriteError, type ProviderFetch } from "../../client/ProviderFetch";
+import { isEnclavaNotEligibleError } from "../../client/EnclavaErrors";
+import type { EnclavaTransport } from "../../client/EnclavaTrust";
 import { setAttestationMetadata } from "../../client/attestationMetadata";
 import { ProviderTopUpUnresolvedError } from "../../wallet/BalanceManager";
 import { ModelManager } from "../../discovery/ModelManager";
@@ -9,7 +12,6 @@ import { routeRequests } from "../../routeRequests";
 import type { Model, SdkLogger } from "../../core/types";
 import type { WalletAdapter, StorageAdapter } from "../../wallet/interfaces";
 import type { DiscoveryAdapter } from "../../discovery/interfaces";
-import type { UsageTrackingEntry } from "../../storage/usageTracking";
 import type { SdkStore } from "../../storage/store";
 
 const A = "https://attested-a.example/";
@@ -23,8 +25,8 @@ const PASS = { id: "reply", choices: [], usage: { prompt_tokens: 1, completion_t
 const logger: SdkLogger = { log() {}, error() {}, warn() {}, debug() {}, child() { return this; } };
 const model = (price: number) => ({ id: MODEL, sats_pricing: { prompt: price, completion: price, max_cost: 100, max_completion_cost: 50 } }) as Model;
 
-function harness(options: { pins?: string[]; balance?: number; noKeys?: boolean; noModels?: boolean; cap?: number; emptyWallet?: boolean } = {}) {
-  const pins = new Set(options.pins ?? [A, B]);
+function harness(options: { pins?: string[]; balance?: number; noKeys?: boolean; noModels?: boolean; emptyWallet?: boolean } = {}) {
+  const pins = new Set((options.pins ?? [A, B]).map(base => new URL(base).origin));
   const choices = options.noModels ? {} : { [OPEN]: [model(1)], [A]: [model(2)], [B]: [model(3)] };
   const getCachedModels = vi.fn(() => choices);
   const discovery = {
@@ -57,37 +59,132 @@ function harness(options: { pins?: string[]; balance?: number; noKeys?: boolean;
     setAttestationMetadata(response, PROOF);
     return response;
   });
-  const writeUsage = vi.fn(async (_entry: UsageTrackingEntry) => {});
-  const config = { enclavaMaxDepositSats: options.cap ?? 1000, logger,
-    sdkStore: { getState: () => ({ clientIds: [], failedProviders: [], lastFailed: {}, providersOnCooldown: [], setLastFailedTimestamp() {}, addFailedProvider() {}, addProviderOnCooldown() {} }) } as unknown as SdkStore,
-    usageTrackingDriver: { append: writeUsage } as RoutstrClientConfig["usageTrackingDriver"],
+  const usage = createMemoryUsageTrackingDriver();
+  const writeUsage = vi.spyOn(usage, "append");
+  // Implement the public interface literally: keys are origins, not base URLs.
+  const pinned = (origin: string) => pins.has(origin);
+  const transport: EnclavaTransport = {
+    pinnedOrigins: () => [...pins],
+    isPinned: pinned,
+    fetch: (baseUrl, mode) => (mode === "auto" || mode === "required") && pinned(baseUrl)
+      ? wire
+      : ambientProviderFetch(baseUrl),
+    async assertReady(baseUrl, mode) {
+      expect(pins.has(baseUrl)).toBe(true);
+      if (mode === "auto" || mode === "required") await onReady(baseUrl);
+    },
+    async prime() { return new Map(); },
   };
-  class TestClient extends RoutstrClient {
-    protected isEnclavaProvider(baseUrl: string): boolean { return pins.has(new URL(baseUrl).origin + "/"); }
-    protected assertEnclavaReady(baseUrl: string): Promise<void> { return onReady(baseUrl); }
-    protected providerFetch(baseUrl: string): ProviderFetch {
-      return this.isEnclavaProvider(baseUrl) ? wire : super.providerFetch(baseUrl);
-    }
-  }
-  const client = new TestClient(wallet, storage, discovery, "min", "apikeys", config);
+  const config = { logger, enclava: { mode: "required" as const, transport },
+    sdkStore: { getState: () => ({ clientIds: [], failedProviders: [], lastFailed: {}, providersOnCooldown: [], setLastFailedTimestamp() {}, addFailedProvider() {}, addProviderOnCooldown() {} }) } as unknown as SdkStore,
+    usageTrackingDriver: usage,
+  };
+  const client = new RoutstrClient(wallet, storage, discovery, "min", "apikeys", config);
   const modelManager = new ModelManager(discovery, { logger });
   const params = { modelId: MODEL, path: "/v1/responses", method: "POST", baseUrl: A, mintUrl: MINT, body: { model: MODEL, input: "secret" }, trackLifecycle: false };
   const request = (overrides: Partial<RouteRequestParams> = {}) => client.routeRequest({ ...params, ...overrides });
-  const routedRequest = () => routeRequests({ client, modelManager, modelId: MODEL, teeRequired: true,
+  const routedRequest = () => routeRequests({ client, modelManager, modelId: MODEL,
     path: params.path, requestBody: params.body, walletAdapter: wallet, storageAdapter: storage, discoveryAdapter: discovery, logger, trackLifecycle: false });
   const names = () => wire.mock.calls.map(([input]) => String(input));
-  return { client, config, discovery, keys, modelManager, names, onReady, receiveToken, request, routedRequest, sendToken, storage, wallet, wire, writeUsage };
+  const readyOrigins = () => onReady.mock.calls.map(baseUrl => new URL(baseUrl).origin);
+  return { client, usage, params, config, discovery, keys, modelManager, names, onReady, readyOrigins, receiveToken, request, routedRequest, sendToken, storage, transport, wallet, wire, writeUsage };
 }
 
 afterEach(() => vi.unstubAllGlobals());
 
 describe("Enclava client routing on the API-key flow", () => {
+  it("snapshots required at routeRequests entry, before the first await", async () => {
+    const h = harness({ pins: [A] });
+    const ambient = vi.fn(async () => Response.json(PASS));
+    vi.stubGlobal("fetch", ambient);
+    const pending = h.routedRequest();
+    h.client.setEnclavaMode("off");
+    const response = await pending;
+    await response.finalize?.();
+    expect(h.names()).toContain(`${A}v1/responses`);
+    expect(ambient).not.toHaveBeenCalled();
+  });
+
+  it("keeps usage rows and logs attributed to concurrent calls on one client", async () => {
+    const h = harness();
+    h.client.setDebugLevel("DEBUG");
+    const wire = h.wire.getMockImplementation()!;
+    h.wire.mockImplementation(async (input, init) => String(input).endsWith("v1/responses")
+      ? Response.json({ ...PASS, id: `reply-${new URL(String(input)).host}` }) : wire(input, init));
+    const run = async (sessionId: string, baseUrl: string) => {
+      const lines: string[] = [];
+      const log = (...args: unknown[]) => lines.push(`[req:${sessionId}] ${args.join(" ")}`);
+      const response = await h.request({ sessionId, baseUrl, logger: { ...logger, log, warn: log, error: log } });
+      await response.finalize?.();
+      return lines.join("\n");
+    };
+    const [first, second] = await Promise.all([run("one", A), run("two", B)]);
+    expect(first).toContain(`[req:one]`);
+    expect(first).toContain(A);
+    expect(first).not.toContain(B);
+    expect(second).toContain(`[req:two]`);
+    expect(second).toContain(B);
+    expect(second).not.toContain(A);
+    const rows = await h.usage.list();
+    expect(rows.map(row => [row.sessionId, row.baseUrl])).toEqual(expect.arrayContaining([["one", A], ["two", B]]));
+    expect((await h.usage.aggregate({ groupBy: "sessionId" })).map(row => [row.group, row.requests]).sort()).toEqual([["one", 1], ["two", 1]]);
+  });
+
+  it("retains required across selection, dispatch and failover after a flip", async () => {
+    const h = harness({ pins: [A] });
+    const failure = new ProviderPrewriteError("socket not written");
+    h.wire.mockRejectedValue(failure);
+    const dispatch = h.client.routeRequest.bind(h.client);
+    vi.spyOn(h.client, "routeRequest").mockImplementation(async (params, operation) => {
+      await Promise.resolve().then(() => h.client.setEnclavaMode("off"));
+      return dispatch(params, operation);
+    });
+    const ambient = vi.fn();
+    vi.stubGlobal("fetch", ambient);
+    await expect(h.routedRequest()).rejects.toBe(failure);
+    expect(h.names()).toEqual([`${A}v1/responses`]);
+    expect(ambient).not.toHaveBeenCalled();
+  });
+
+  it("rejects an operation minted by a different client", async () => {
+    const h = harness();
+    const other = harness().client;
+    other.setEnclavaMode("off");
+    await expect(h.client.routeRequest(h.params, other.beginEnclavaOperation())).rejects.toBeInstanceOf(TypeError);
+    expect(h.wire).not.toHaveBeenCalled();
+  });
+
+  it("rejects fabricated operation handles", async () => {
+    const h = harness();
+    const fake = { ...h.client.beginEnclavaOperation(), mode: "off" } as EnclavaOperation;
+    await expect(h.client.routeRequest(h.params, fake)).rejects.toBeInstanceOf(TypeError);
+    expect(h.wire).not.toHaveBeenCalled();
+  });
+
+  it.each(["off", "auto", "required", "exclude"] as const)("direct requests use current mode %s", async mode => {
+    const h = harness();
+    h.client.setEnclavaMode(mode);
+    vi.stubGlobal("fetch", vi.fn().mockImplementation(async () => Response.json(PASS)));
+    const fetch = vi.spyOn(h.transport, "fetch");
+    for (const [baseUrl, pinned] of [[A, true], [OPEN, false]] as const) {
+      const attempt = h.request({ baseUrl, pinnedProvider: true });
+      if ((mode === "required" && !pinned) || (mode === "exclude" && pinned)) {
+        await expect(attempt).rejects.toMatchObject({ mode, reason: pinned ? "pinned-excluded" : "not-pinned" });
+      } else {
+        const response = await attempt;
+        expect(response.status).toBe(200);
+        await response.finalize?.();
+      }
+    }
+    if (mode === "off") expect(fetch).not.toHaveBeenCalled();
+  });
+
   it("selects a TEE node instead of the cheapest ambient node; fails over prewrite to another pin", async () => {
     const h = harness();
     const ambient = vi.fn();
     vi.stubGlobal("fetch", ambient);
     h.wire.mockImplementationOnce(async () => { throw new ProviderPrewriteError("appraisal failed before write"); });
-    const response = await routeRequests({ client: h.client, modelManager: h.modelManager, modelId: MODEL, teeRequired: true,
+    const response = await routeRequests({ client: h.client, modelManager: h.modelManager, modelId: MODEL,
       path: "/v1/responses", requestBody: { model: MODEL, input: "secret" },
       walletAdapter: h.wallet, storageAdapter: h.storage, discoveryAdapter: h.discovery, logger, trackLifecycle: false });
     expect(response.status).toBe(200);
@@ -103,16 +200,21 @@ describe("Enclava client routing on the API-key flow", () => {
     const h = harness({ pins: [A], noKeys: true, emptyWallet: true });
     const failure = new ProviderPrewriteError("listing unavailable");
     h.onReady.mockRejectedValue(failure);
-    await expect(h.request({ teeRequired: true })).rejects.toBe(failure);
+    await expect(h.request()).rejects.toBe(failure);
     expect(h.sendToken).not.toHaveBeenCalled();
     expect(h.wire).not.toHaveBeenCalled();
   });
 
   it("fails closed before funding for cold discovery, unpinned origins, and base/browser config", async () => {
     const h = harness({ noModels: true, noKeys: true, emptyWallet: true });
-    await expect(h.request({ teeRequired: true })).rejects.toThrow("No TEE provider discovered");
-    await expect(h.request({ baseUrl: OPEN, teeRequired: true })).rejects.toThrow("No TEE provider discovered");
-    expect(() => new RoutstrClient(h.wallet, h.storage, h.discovery, "min", "apikeys", { enclava: [] } as RoutstrClientConfig)).toThrow("requires NodeRoutstrClient");
+    const noModel = await h.request().catch(error => error);
+    expect(isEnclavaNotEligibleError(noModel)).toBe(true);
+    expect(noModel).toMatchObject({ mode: "required", reason: "no-eligible-provider" });
+    const unpinned = await h.request({ baseUrl: OPEN }).catch(error => error);
+    expect(isEnclavaNotEligibleError(unpinned)).toBe(true);
+    expect(unpinned).toMatchObject({ mode: "required", reason: "not-pinned", baseUrl: OPEN });
+    expect(() => new RoutstrClient(h.wallet, h.storage, h.discovery, "min", "apikeys", { enclava: { mode: "required" }, logger }))
+      .toThrow(TypeError);
     expect(h.onReady).not.toHaveBeenCalled();
     expect(h.sendToken).not.toHaveBeenCalled();
   });
@@ -134,7 +236,7 @@ describe("Enclava client routing on the API-key flow", () => {
     } else {
       h.wire.mockRejectedValueOnce(new ProviderDeadlineError("transport headers deadline"));
     }
-    await expect(h.request({ teeRequired: true, body: { model: MODEL, stream: true }, deadlines: { ttfbMs: 20 } })).rejects.toMatchObject({ name: "TimeoutError" });
+    await expect(h.request({ body: { model: MODEL, stream: true }, deadlines: { ttfbMs: 20 } })).rejects.toMatchObject({ name: "TimeoutError" });
     expect(h.names()).toEqual([`${A}v1/responses`, `${A}v1/responses`]);
     expect(markFailed).toHaveBeenCalledTimes(2);
     expect(providers.isOnCooldown(A)).toBe(true);
@@ -154,7 +256,7 @@ describe("Enclava client routing on the API-key flow", () => {
       caller.abort(reason);
       throw reason;
     });
-    await expect(h.request({ teeRequired: true, signal: caller.signal })).rejects.toMatchObject({ name: "AbortError" });
+    await expect(h.request({ signal: caller.signal })).rejects.toMatchObject({ name: "AbortError" });
     await new Promise(resolve => setImmediate(resolve));
     expect(h.names()).toEqual([`${A}v1/responses`]);
     expect(markFailed).not.toHaveBeenCalled();
@@ -165,7 +267,7 @@ describe("Enclava client routing on the API-key flow", () => {
     const h = harness();
     const failure = new ProviderPrewriteError("appraisal failed");
     h.wire.mockRejectedValue(failure);
-    await expect(h.request({ teeRequired: true })).rejects.toBe(failure);
+    await expect(h.request()).rejects.toBe(failure);
     expect(h.names()).toEqual([`${A}v1/responses`, `${B}v1/responses`]);
   });
 
@@ -174,49 +276,65 @@ describe("Enclava client routing on the API-key flow", () => {
     const entry = h.keys.get(A)!;
     entry.key = "cashuA-local-bootstrap";
     h.wire.mockRejectedValueOnce(new ProviderPrewriteError("wallet socket failed appraisal"));
-    const response = await h.request({ teeRequired: true });
+    const response = await h.request();
     await response.finalize?.();
     expect(h.keys.get(A)?.key).toBe("cashuA-local-bootstrap");
     expect(h.names()).toEqual([`${A}v1/wallet/info`, `${B}v1/responses`, `${B}v1/wallet/info`]);
     expect(h.sendToken).not.toHaveBeenCalled();
   });
 
-  it("requires caller budget for a bootstrap deposit sized by public pricing", async () => {
-    const h = harness({ noKeys: true, cap: 0 });
-    await expect(h.request({ teeRequired: true })).rejects.toThrow("TEE bootstrap deposit exceeds");
-    expect(h.sendToken).not.toHaveBeenCalled();
-    expect(h.wire).not.toHaveBeenCalled();
-  });
-
-  it("skips a cap-blocked provider for a funded eligible origin even with an empty local wallet", async () => {
-    const h = harness({ cap: 0, emptyWallet: true });
-    h.keys.delete(A);
-    const markFailed = vi.spyOn(h.client.getProviderManager(), "markFailed");
-    const response = await h.request({ teeRequired: true });
-    await response.finalize?.();
-    expect(h.names()).toEqual([`${B}v1/responses`, `${B}v1/wallet/info`]);
-    expect(markFailed).not.toHaveBeenCalled();
-    expect(h.sendToken).not.toHaveBeenCalled();
-    await expect(h.request({ teeRequired: true, pinnedProvider: true })).rejects.toThrow("TEE bootstrap deposit exceeds");
-    expect(h.names()).toEqual([`${B}v1/responses`, `${B}v1/wallet/info`]);
-  });
-
-  it("evaluates a nonzero bootstrap deposit cap for each candidate", async () => {
-    const h = harness({ noKeys: true, cap: 20 });
-    // A is cheaper in the token basket, but requires a larger reserve than B.
-    const b = model(3);
-    b.sats_pricing!.max_cost = 10;
-    vi.mocked(h.discovery.getCachedModels).mockReturnValue({ [A]: [model(2)], [B]: [b] });
-    const markFailed = vi.spyOn(h.client.getProviderManager(), "markFailed");
-    const spend = vi.spyOn(h.client.getCashuSpender(), "spend").mockResolvedValue({
-      token: "cashuA-local-bootstrap", status: "success", balance: 14, selectedMintUrl: MINT,
-    });
-
+  it("bootstraps an unfunded second provider after the first attempt fails prewrite", async () => {
+    const h = harness();
+    h.keys.delete(B);
+    h.wire.mockRejectedValueOnce(new ProviderPrewriteError("before first inference write"));
     const response = await h.routedRequest();
     await response.finalize?.();
-    expect(spend).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ baseUrl: B, amount: 14 }));
-    expect(h.names()).toEqual([`${B}v1/wallet/info`, `${B}v1/responses`, `${B}v1/wallet/info`]);
-    expect(markFailed).not.toHaveBeenCalled();
+    expect(response.status).toBe(200);
+    expect(h.names()).toContain(`${A}v1/responses`);
+    expect(h.names()).toContain(`${B}v1/responses`);
+    expect(h.sendToken).toHaveBeenCalledTimes(1);
+    expect(h.sendToken.mock.calls[0][1]).toBeGreaterThan(0);
+    expect(h.keys.has(B)).toBe(true);
+  });
+
+  it.each(["topUp", "refundApiKey", "createProviderToken"] as const)("wallet %s without an explicit mode keeps required transport", async method => {
+    const h = harness({ emptyWallet: method === "createProviderToken" });
+    const ambient = vi.fn();
+    vi.stubGlobal("fetch", ambient);
+    const fetch = vi.spyOn(h.transport, "fetch");
+    const manager = h.client.getBalanceManager();
+    if (method === "topUp") {
+      h.wire.mockResolvedValueOnce(Response.json({}));
+      expect((await manager.topUp({ mintUrl: MINT, baseUrl: A, amount: 5, token: KEY })).success).toBe(true);
+      expect(h.names()).toEqual([`${A}v1/wallet/topup`]);
+    } else {
+      // A bootstrap funded from a donor key uses the provider transport only
+      // for the donor refund, not for the mint send. Keep only pinned donors.
+      h.keys.delete(OPEN);
+      const blocked = new ProviderPrewriteError("refund prewrite");
+      h.wire.mockRejectedValue(blocked);
+      if (method === "refundApiKey") {
+        await expect(manager.refundApiKey({ baseUrl: B, apiKey: KEY, mintUrl: MINT, forceRefund: true })).rejects.toBe(blocked);
+      } else {
+        expect((await manager.createProviderToken({ baseUrl: A, mintUrl: MINT, amount: 5 })).success).toBe(false);
+      }
+      expect(h.names()).toContain(`${B}v1/wallet/refund`);
+    }
+    expect(fetch).toHaveBeenCalled();
+    expect(fetch.mock.calls.every(([, mode]) => mode === "required")).toBe(true);
+    expect(ambient).not.toHaveBeenCalled();
+  });
+
+  it.each(["auto", "exclude"] as const)("allows %s without pins and warns only once", async mode => {
+    const h = harness();
+    const warn = vi.fn();
+    const client = new RoutstrClient(h.wallet, h.storage, h.discovery, "min", "apikeys", { logger: { ...logger, warn }, enclava: { mode } });
+    expect(client.getEnclavaMode()).toBe(mode);
+    client.setEnclavaMode(mode);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(await client.primeEnclavaProviders()).toEqual(new Map());
+    expect(() => client.setEnclavaMode("required")).toThrow(TypeError);
+    expect(client.getEnclavaMode()).toBe(mode);
   });
 
   it("stops before inference and failover when a proactive transfer is unresolved", async () => {
@@ -224,10 +342,10 @@ describe("Enclava client routing on the API-key flow", () => {
     vi.spyOn(h.client.getProviderManager(), "getRequiredSatsForModel").mockReturnValue(10);
     const failure = new ProviderTopUpUnresolvedError(A);
     const ensure = vi.spyOn(h.client.getBalanceManager(), "ensureBalance").mockRejectedValue(failure);
-    await expect(h.request({ teeRequired: true })).rejects.toBe(failure);
+    await expect(h.request()).rejects.toBe(failure);
     expect(ensure).toHaveBeenCalledOnce();
     expect(h.names()).toEqual([]);
-    expect(h.onReady.mock.calls.flat()).not.toContain(B);
+    expect(h.readyOrigins()).not.toContain(new URL(B).origin);
   });
 
   it("stops after a 402 when its reactive transfer is unresolved", async () => {
@@ -239,10 +357,10 @@ describe("Enclava client routing on the API-key flow", () => {
     h.wire.mockResolvedValueOnce(Response.json({ balance: 0, api_key: KEY }));
     const failure = new ProviderTopUpUnresolvedError(A);
     const ensure = vi.spyOn(h.client.getBalanceManager(), "ensureBalance").mockRejectedValue(failure);
-    await expect(h.request({ teeRequired: true })).rejects.toBe(failure);
+    await expect(h.request()).rejects.toBe(failure);
     expect(ensure).toHaveBeenCalledOnce();
     expect(h.names()).toEqual([`${A}v1/responses`, `${A}v1/wallet/info`]);
-    expect(h.onReady.mock.calls.flat()).not.toContain(B);
+    expect(h.readyOrigins()).not.toContain(new URL(B).origin);
   });
 
   it("keeps the configured client and the TEE policy in the auto-discovery streaming helper", async () => {
@@ -259,15 +377,18 @@ describe("Enclava client routing on the API-key flow", () => {
     });
     const run = vi.spyOn(h.client, "routeRequest");
     const onMessageAppend = vi.fn();
-    await fetchAIResponse({ modelId: MODEL, messageHistory: [{ role: "user", content: "secret" }],
-      teeRequired: true, trackLifecycle: false, modelManager: h.modelManager,
+    const pending = fetchAIResponse({ modelId: MODEL, messageHistory: [{ role: "user", content: "secret" }],
+      trackLifecycle: false, modelManager: h.modelManager,
       walletAdapter: h.wallet, storageAdapter: h.storage, discoveryAdapter: h.discovery,
     }, {
       onMessageAppend, onStreamingUpdate: vi.fn(), onThinkingUpdate: vi.fn(),
       onBalanceUpdate: vi.fn(), onTransactionUpdate: vi.fn(),
     }, { client: h.client, alertLevel: "min", logger });
+    h.client.setEnclavaMode("off");
+    await pending;
     expect(run).toHaveBeenCalledOnce();
-    expect(run).toHaveBeenCalledWith(expect.objectContaining({ teeRequired: true, baseUrl: A }));
+    expect(run).toHaveBeenCalledWith(expect.objectContaining({ baseUrl: A }), expect.objectContaining({ mode: "required" }));
+    expect(run.mock.calls[0][0]).not.toHaveProperty("mode");
     expect(onMessageAppend).toHaveBeenCalledWith(expect.objectContaining({ role: "assistant", content: "attested hello" }));
     expect((await run.mock.results[0].value).attestation).toEqual(PROOF);
     expect(h.names()).toEqual([`${A}v1/chat/completions`, `${A}v1/wallet/info`]);
@@ -281,7 +402,7 @@ describe("Enclava client routing on the API-key flow", () => {
       start(controller) { controller.enqueue(new TextEncoder().encode('data: {"id":"stream"}\n\n')); },
       cancel,
     }), { headers: { "content-type": "text/event-stream" } }));
-    const response = await h.request({ teeRequired: true });
+    const response = await h.request();
     const reader = response.body!.getReader();
     expect((await reader.read()).done).toBe(false);
     await reader.cancel();
@@ -289,11 +410,11 @@ describe("Enclava client routing on the API-key flow", () => {
     await response.finalize?.();
   });
 
-  it.each([0, 1000])("keeps unresolved topups authoritative over the bootstrap cap (%s)", async cap => {
-    const h = harness({ noKeys: true, cap });
+  it("keeps an unresolved topup authoritative over a fresh bootstrap", async () => {
+    const h = harness({ noKeys: true });
     const failure = new ProviderTopUpUnresolvedError(A);
     const check = vi.spyOn(h.client.getBalanceManager(), "assertNoUnresolvedTopUp").mockImplementation(() => { throw failure; });
-    await expect(h.request({ teeRequired: true })).rejects.toBe(failure);
+    await expect(h.request()).rejects.toBe(failure);
     expect(check).toHaveBeenCalledExactlyOnceWith(A);
     expect(h.sendToken).not.toHaveBeenCalled();
     expect(h.wire).not.toHaveBeenCalled();
@@ -306,7 +427,7 @@ describe("Enclava client routing on the API-key flow", () => {
       throw new ProviderPrewriteError("readiness exceeded the caller's attempt budget");
     });
     const route = h.client.routeRequest.bind(h.client);
-    const response = await route({ teeRequired: true, trackLifecycle: false, baseUrl: A, mintUrl: MINT,
+    const response = await route({ trackLifecycle: false, baseUrl: A, mintUrl: MINT,
       modelId: MODEL, method: "POST", path: "/v1/responses", body: { model: MODEL, stream: true }, deadlines: { ttfbMs: 20 } });
     expect(response.status).toBe(200);
     await response.finalize?.();

@@ -178,6 +178,7 @@ describe("RoutstrClient 402 top-up validation", () => {
     expect(response.status).toBe(200);
     expect(topUp).toHaveBeenCalledOnce();
     expect(topUp).toHaveBeenCalledWith({
+      mode: "off",
       signal: expect.any(AbortSignal),
       mintUrl: MINT_URL,
       baseUrl: BASE_URL,
@@ -280,6 +281,7 @@ describe("RoutstrClient 402 top-up validation", () => {
     );
 
     expect(topUp).toHaveBeenCalledWith({
+      mode: "off",
       signal: expect.any(AbortSignal),
       mintUrl: MINT_URL,
       baseUrl: BASE_URL,

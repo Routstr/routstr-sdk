@@ -213,7 +213,8 @@ describe("fetchAIResponse model-path pinning", () => {
 
     expect(routeRequest).toHaveBeenCalledOnce();
     expect(vi.mocked(resolveRequestContext)).toHaveBeenCalledWith(
-      expect.objectContaining({ autoModelPath: true })
+      expect.objectContaining({ autoModelPath: true }),
+      undefined, // no shared client: the resolver creates its own operation
     );
     const call = routeRequest.mock.calls[0][0];
     // The real resolver picked the cheaper node and pinned its selector.
@@ -301,7 +302,7 @@ describe("fetchAIResponse model-path pinning", () => {
           selector: DEEPSEEK_SELECTOR,
           satsPricing: { prompt: 0.001, completion: 0.0013, max_cost: 700 },
         },
-      })
+      }), undefined
     );
   });
 });

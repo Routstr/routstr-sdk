@@ -1,3 +1,5 @@
+import { eligibleForMode } from "./EnclavaTrust";
+import { EnclavaNotEligibleError } from "./EnclavaErrors";
 /**
  * Shared context resolution for routeRequests and fetchAIResponse.
  *
@@ -19,6 +21,7 @@ import { estimateCost, hasUsableTokenRates, WARM_COST_BASKET } from "./costEstim
 import { canonicalizeModelId, findModelForId } from "../core/modelMappings";
 import {
   RoutstrClient,
+  type EnclavaOperation,
   type DebugLevel,
   type RequestResponseLogSink,
   type RoutstrClientMode,
@@ -43,7 +46,6 @@ function hasModelPathHeader(headers?: Record<string, string>): boolean {
 export interface ResolveContextInput {
   /** The model ID to route (e.g., "gpt-4o"). Required for auto-discovery. */
   modelId: string;
-  teeRequired?: boolean;
   /** Optional: force a specific provider base URL (skips ranking). */
   forcedProvider?: string;
   /** Optional: caller-supplied request headers (an x-routstr-model-path
@@ -97,6 +99,7 @@ export interface ResolveContextInput {
 }
 
 export interface ResolvedContext {
+  operation: EnclavaOperation;
   client: RoutstrClient;
   baseUrl: string;
   mintUrl: string;
@@ -134,8 +137,10 @@ export interface ResolvedContext {
  * This is the shared pipeline used by both routeRequests and fetchAIResponse.
  */
 export async function resolveRequestContext(
-  input: ResolveContextInput
+  input: ResolveContextInput,
+  operation = input.client?.beginEnclavaOperation?.(),
 ): Promise<ResolvedContext> {
+  const enclavaMode = operation?.mode ?? "off";
   const {
     modelId,
     forcedProvider,
@@ -159,13 +164,11 @@ export async function resolveRequestContext(
     logger,
   } = input;
 
-  const providerEligible = input.teeRequired
-    ? (baseUrl: string) => input.client?.supportsEnclavaProvider?.(baseUrl) === true
+  const providerEligible = enclavaMode === "required" || enclavaMode === "exclude"
+    ? (baseUrl: string) => eligibleForMode(enclavaMode, input.client!.isEnclavaPinned(baseUrl))
     : undefined;
-  const noProvider = () => new Error(input.teeRequired
-    ? "No TEE provider discovered for this request"
-    : `No providers found for model: ${modelId}`);
-  if (input.teeRequired && !input.client) throw noProvider();
+  const noProvider = () => providerEligible ? new EnclavaNotEligibleError(enclavaMode, "no-eligible-provider")
+    : new Error(`No providers found for model: ${modelId}`);
 
   // ── ModelManager bootstrap ──────────────────────────────────────────
   let modelManager: ModelManager;
@@ -174,7 +177,7 @@ export async function resolveRequestContext(
     modelManager = providedModelManager;
     const providers = modelManager.getBaseUrls();
     if (providers.length === 0) {
-      if (input.teeRequired) throw noProvider();
+      if (providerEligible) throw noProvider();
       throw new Error("No providers available - run bootstrap first");
     }
   } else {
@@ -190,7 +193,7 @@ export async function resolveRequestContext(
 
     const providers = await modelManager.bootstrapProviders(torMode);
     if (providers.length === 0) {
-      if (input.teeRequired) throw noProvider();
+      if (providerEligible) throw noProvider();
       throw new Error("No providers available");
     }
 
@@ -248,7 +251,9 @@ export async function resolveRequestContext(
       ? forcedProvider
       : `${forcedProvider}/`;
 
-    if (providerEligible?.(normalizedProvider) === false) throw noProvider();
+    if (providerEligible?.(normalizedProvider) === false) {
+      throw new EnclavaNotEligibleError(enclavaMode, enclavaMode === "required" ? "not-pinned" : "pinned-excluded", normalizedProvider);
+    }
 
     // Honor disabled providers list even for forced providers.
     // This includes manually-disabled providers that must never be
@@ -266,7 +271,7 @@ export async function resolveRequestContext(
     // forced provider also serves requests using the canonical id.
     const match = findModelForId(models, modelId, discoveryAdapter.getModelIdMappings?.() ?? undefined);
     if (!match) {
-      if (input.teeRequired) throw noProvider();
+      if (providerEligible) throw noProvider();
       throw new Error(
         `Provider ${normalizedProvider} does not offer model: ${modelId}`
       );
@@ -431,6 +436,7 @@ export async function resolveRequestContext(
   }
 
   return {
+    operation: operation ?? client.beginEnclavaOperation?.(),
     client,
     baseUrl,
     mintUrl,

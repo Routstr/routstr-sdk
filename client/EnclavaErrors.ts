@@ -1,0 +1,36 @@
+import { hasBrand, markError, matchesError } from "../core/errorBrand";
+
+import { ProviderPrewriteError } from "./ProviderFetch";
+import type { EnclavaMode } from "./EnclavaTrust";
+
+export class EnclavaProviderPrewriteError extends ProviderPrewriteError {
+  constructor(
+    readonly code: "ENCLAVA_IDENTITY_UNAVAILABLE" | "ENCLAVA_IDENTITY_MISMATCH" |
+      "ENCLAVA_POLICY_MISMATCH" | "ENCLAVA_CHANNEL_UNVERIFIED",
+    message: string,
+    cause?: unknown,
+  ) {
+    super(message, { cause });
+    markError(this, "EnclavaProviderPrewriteError");
+    this.name = "EnclavaProviderPrewriteError";
+  }
+}
+
+export type EnclavaNotEligibleReason = "no-eligible-provider" | "not-pinned" | "pinned-excluded";
+
+export class EnclavaNotEligibleError extends Error {
+  constructor(readonly mode: EnclavaMode, readonly reason: EnclavaNotEligibleReason, readonly baseUrl?: string) {
+    super(`Enclava mode ${mode}: ${reason}${baseUrl ? ` (${baseUrl})` : ""}`);
+    markError(this, "EnclavaNotEligibleError");
+    this.name = "EnclavaNotEligibleError";
+  }
+}
+
+/** Check this narrower predicate before isProviderPrewriteError when mapping appraisal failures. */
+export function isEnclavaPrewriteError(error: unknown): error is EnclavaProviderPrewriteError {
+  return hasBrand(error, "EnclavaProviderPrewriteError");
+}
+
+export function isEnclavaNotEligibleError(error: unknown): error is EnclavaNotEligibleError {
+  return matchesError(error, "EnclavaNotEligibleError");
+}

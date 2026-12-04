@@ -16,9 +16,11 @@ import {
 } from "./EnclavaAttest";
 import { DEFAULT_TTFB_TIMEOUT_MS } from "./deadlines";
 import { isEventStreamContentType } from "./sse";
-import { verifyEnclavaListing, verifyEnclavaRelease } from "./EnclavaRelease";
+import { assertCanonicalOrigin, verifyEnclavaListing, verifyEnclavaRelease } from "./EnclavaRelease";
 import { setAttestationMetadata } from "./attestationMetadata";
-import { ProviderDeadlineError, ProviderPrewriteError, type ProviderFetch } from "./ProviderFetch";
+import { EnclavaProviderPrewriteError } from "./EnclavaErrors";
+export { EnclavaProviderPrewriteError } from "./EnclavaErrors";
+import { ProviderDeadlineError, isProviderDeadlineError, isProviderPrewriteError, type ProviderFetch } from "./ProviderFetch";
 
 export function createNodeEnclavaAppraiser(verifier: EnclavaWasmVerifier, wasmFile: string | URL | Uint8Array): EnclavaAppraiser {
   const init = verifier.default;
@@ -63,18 +65,6 @@ export interface EnclavaProviderConfig {
   ttlMs?: number;
   /** Backoff for a rejected/inconclusive appraisal. Proof/HTTP 429 failures are never cached. */
   failureTtlMs?: number;
-}
-
-export class EnclavaProviderPrewriteError extends ProviderPrewriteError {
-  constructor(
-    readonly code: "ENCLAVA_IDENTITY_UNAVAILABLE" | "ENCLAVA_IDENTITY_MISMATCH" |
-      "ENCLAVA_POLICY_MISMATCH" | "ENCLAVA_CHANNEL_UNVERIFIED",
-    message: string,
-    cause?: unknown,
-  ) {
-    super(message, { cause });
-    this.name = "EnclavaProviderPrewriteError";
-  }
 }
 
 function inTime<T>(pending: Promise<T>, signal: AbortSignal): Promise<T> {
@@ -312,9 +302,7 @@ export function createEnclavaProviderFetch(config: EnclavaProviderConfig): Provi
   assertTlsBindingRuntime();
   const { origin, coordinate, releasePubkey, imageRepository, ca, appraiser } = config;
   const resolveIdentity = config.resolveIdentity.bind(config);
-  if (new URL(origin).origin !== origin || new URL(origin).protocol !== "https:") {
-    throw new Error("Expected a canonical HTTPS origin");
-  }
+  assertCanonicalOrigin(origin);
   if (typeof appraiser !== "function") throw new Error("A trusted Enclava appraiser is required");
   const policy = typeof config.policy === "string" ? config.policy : new Uint8Array(config.policy);
   const parsed = JSON.parse(typeof policy === "string" ? policy : new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(policy));
@@ -338,7 +326,7 @@ export function createEnclavaProviderFetch(config: EnclavaProviderConfig): Provi
     try {
       identity = resolveIdentity();
     } catch (error) {
-      if (error instanceof ProviderPrewriteError) throw error;
+      if (isProviderPrewriteError(error)) throw error;
       throw new EnclavaProviderPrewriteError("ENCLAVA_IDENTITY_UNAVAILABLE", "No admitted Enclava identity in discovery", error);
     }
     let claim: ReturnType<typeof verifyEnclavaListing>;
@@ -480,10 +468,10 @@ export function createEnclavaProviderFetch(config: EnclavaProviderConfig): Provi
     } catch (error) {
       if (callerSignal?.aborted && signal.reason === callerSignal.reason) {
         const reason = callerSignal.reason;
-        if (submitted || !(reason instanceof ProviderDeadlineError)) throw reason;
+        if (submitted || !isProviderDeadlineError(reason)) throw reason;
       }
       if (signal.aborted) error = signal.reason;
-      if (submitted || error instanceof ProviderPrewriteError) throw error;
+      if (submitted || isProviderPrewriteError(error)) throw error;
       throw new EnclavaProviderPrewriteError("ENCLAVA_CHANNEL_UNVERIFIED", "Enclava request failed before sending provider bytes", error);
     } finally {
       clearTimeout(timer);

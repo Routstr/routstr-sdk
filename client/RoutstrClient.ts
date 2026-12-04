@@ -1,4 +1,15 @@
-import { guardedProviderFetch, ambientProviderFetch, ProviderDeadlineError, ProviderPrewriteError, type ProviderFetch } from "./ProviderFetch";
+import { eligibleForMode } from "./EnclavaTrust";
+import type { EnclavaMode, EnclavaOptions, EnclavaTransport } from "./EnclavaTrust";
+import { EnclavaNotEligibleError } from "./EnclavaErrors";
+import {
+  guardedProviderFetch,
+  ambientProviderFetch,
+  ProviderDeadlineError,
+  ProviderPrewriteError,
+  isProviderDeadlineError,
+  isProviderPrewriteError,
+  type ProviderFetch,
+} from "./ProviderFetch";
 import { copyAttestationMetadata, setAttestationMetadata, usageAttestationMetadata, type AttestationMetadata } from "./attestationMetadata";
 import { FundingCallers, throwIfFundingAborted } from "../wallet/fundingCancellation";
 import { awaitWithAbort } from "./abortable";
@@ -21,6 +32,7 @@ import type { SdkLogger, TopUpResult } from "../core/types";
 import type { Model } from "../core/types";
 import { consoleLogger } from "../core/types";
 import { redactCredentials } from "../core/redact";
+import { markError, matchesError } from "../core/errorBrand";
 import type {
   RecoveryCredential,
   WalletAdapter,
@@ -32,7 +44,7 @@ import { safeUrl } from "../storage/requestLifecycle/privacy";
 import type { UsageTrackingDriver } from "../storage/usageTracking";
 import type { SdkStore } from "../storage/store";
 import { CashuSpender } from "../wallet/CashuSpender";
-import { BalanceManager, ProviderTopUpUnresolvedError } from "../wallet/BalanceManager";
+import { BalanceManager, ProviderTopUpUnresolvedError, isProviderTopUpUnresolvedError } from "../wallet/BalanceManager";
 import { ProviderManager, completionCapFromBody } from "./ProviderManager";
 import { MODEL_PATH_HEADER, canonicalModelPath, modelPathCandidateKey, selectorModelId } from "../utils/modelPaths";
 import type { ModelPathSatsPricing } from "../utils/modelPaths";
@@ -42,6 +54,7 @@ import {
   InsufficientBalanceError,
   toInsufficientBalanceError,
   ProviderMintBalanceError,
+  isProviderMintBalanceError,
   TokenAlreadySpentError,
   MintError,
   InvalidTokenError,
@@ -170,24 +183,23 @@ const MAX_NETWORK_RETRIES_PER_PROVIDER = 1;
 const REDACTED_CREDENTIAL = "[REDACTED]";
 
 /** This provider cannot be used without replacing its only refund credential. */
-class RefundPendingKeyError extends Error {
+export class RefundPendingKeyError extends Error {
   constructor(baseUrl: string) {
     super(`API key for ${baseUrl} is unusable but its refund is unresolved; refusing to replace it`);
     this.name = "RefundPendingKeyError";
+    markError(this, "RefundPendingKeyError");
   }
 }
 
-class EnclavaDepositCapError extends Error {
-  constructor(readonly maxDeposit: number) {
-    super(`TEE bootstrap deposit exceeds enclavaMaxDepositSats (${maxDeposit})`);
-    this.name = "EnclavaDepositCapError";
-  }
+/** Entrypoint-safe identity check: the class is duplicated by tsup `splitting: false`. */
+export function isRefundPendingKeyError(e: unknown): e is RefundPendingKeyError {
+  return matchesError(e, "RefundPendingKeyError");
 }
 
 // Only the preflight funding block may hand these failures to its failover
 // loop. A typed error from exhausted inference failover must not restart it.
 class PreflightFundingError extends Error {
-  constructor(readonly failure: ProviderPrewriteError | ProviderMintBalanceError | RefundPendingKeyError | EnclavaDepositCapError) {
+  constructor(readonly failure: ProviderPrewriteError | ProviderMintBalanceError | RefundPendingKeyError) {
     super("Provider funding failed before inference", { cause: failure });
   }
 }
@@ -446,8 +458,8 @@ function rewrapRoutstrResponse(
 }
 
 export interface RouteRequestParams {
-  /** Only use providers with a configured Enclava attestation pin. */
-  teeRequired?: boolean;
+  sessionId?: string;
+  logger?: SdkLogger;
   lifecycle?: RequestLifecycleContext;
   requestLifecycleDriver?: RequestLifecycleDriver;
   trackLifecycle?: boolean;
@@ -520,8 +532,7 @@ export interface RequestResponseLogSink {
 }
 
 export interface RoutstrClientConfig {
-  /** Maximum automatic bootstrap or top-up deposit in sats for a TEE provider. */
-  enclavaMaxDepositSats?: number;
+  enclava?: EnclavaOptions;
   requestLifecycleDriver?: RequestLifecycleDriver;
   usageTrackingDriver?: UsageTrackingDriver;
   sdkStore?: SdkStore;
@@ -546,8 +557,26 @@ export interface RoutstrClientConfig {
   tinfoilCacheSecretPath?: string;
 }
 
+// The private field cannot be copied (even by spreading a genuine handle).
+const operationIssuer = Symbol("Enclava operation issuer");
+class RoutingOperation {
+  readonly #owner: RoutstrClient;
+  constructor(issuer: typeof operationIssuer, owner: RoutstrClient, readonly mode: EnclavaMode) {
+    if (issuer !== operationIssuer) throw new TypeError("Invalid operation issuer");
+    this.#owner = owner;
+    Object.freeze(this);
+  }
+  static modeFor(operation: RoutingOperation, owner: RoutstrClient): EnclavaMode {
+    if (operation.#owner !== owner) throw new TypeError("Operation belongs to another client");
+    return operation.mode;
+  }
+}
+export type EnclavaOperation = RoutingOperation;
+
 export class RoutstrClient {
-  private readonly enclavaMaxDepositSats?: number;
+  private enclavaMode: EnclavaMode = "off";
+  private readonly transport?: EnclavaTransport;
+  private readonly warnedModes = new Set<EnclavaMode>();
   private cashuSpender: CashuSpender;
   private balanceManager: BalanceManager;
   private providerManager: ProviderManager;
@@ -575,29 +604,30 @@ export class RoutstrClient {
     _mode: RoutstrClientMode = "apikeys",
     options: RoutstrClientConfig = {}
   ) {
-    if ((options as RoutstrClientConfig & { enclava?: unknown }).enclava !== undefined) {
-      throw new TypeError("Enclava configuration requires NodeRoutstrClient from the Node entrypoint");
+    const enclava = options.enclava;
+    if (enclava !== undefined && (!enclava || typeof enclava !== "object" || Array.isArray(enclava))) {
+      throw new TypeError("enclava must be a configuration object");
     }
-    this.enclavaMaxDepositSats = options.enclavaMaxDepositSats;
-    if (this.enclavaMaxDepositSats !== undefined &&
-        (!Number.isSafeInteger(this.enclavaMaxDepositSats) || this.enclavaMaxDepositSats < 0)) {
-      throw new TypeError("enclavaMaxDepositSats must be a nonnegative safe integer");
-    }
+    this.transport = enclava?.transport;
     this.logger = (options.logger ?? consoleLogger).child("RoutstrClient");
+    this.setEnclavaMode(enclava?.mode === undefined ? (this.transport ? "auto" : "off") : enclava.mode);
+    if (enclava && enclava.mode === undefined && !this.transport) this.logger.warn("Empty enclava configuration; attestation inactive");
     this.balanceManager = new BalanceManager(
       walletAdapter,
       storageAdapter,
       discoveryAdapter,
       undefined,
       this.logger,
-      (baseUrl) => this.providerFetch(baseUrl)
+      (baseUrl, mode) => this.providerFetch(baseUrl, mode),
+      () => this.getEnclavaMode()
     );
     this.cashuSpender = new CashuSpender(
       walletAdapter,
       storageAdapter,
       discoveryAdapter,
       this.balanceManager,
-      this.logger
+      this.logger,
+      () => this.getEnclavaMode(),
     );
     this.alertLevel = alertLevel;
     this.usageTrackingDriver = options.usageTrackingDriver;
@@ -612,33 +642,47 @@ export class RoutstrClient {
       new ProviderManager(discoveryAdapter, this.sdkStore, this.logger);
   }
 
-  protected providerFetch(baseUrl: string): ProviderFetch {
-    return ambientProviderFetch(baseUrl);
-  }
+  /** @internal Host-only snapshot; never derive from request data. */
+  beginEnclavaOperation(): EnclavaOperation { return new RoutingOperation(operationIssuer, this, this.getEnclavaMode()); }
 
-  protected isEnclavaProvider(_baseUrl: string): boolean { return false; }
+  getEnclavaMode(): EnclavaMode { return this.enclavaMode; }
 
-  protected async assertEnclavaReady(_baseUrl: string, _signal?: AbortSignal): Promise<void> {
-    throw new Error("This client does not support Enclava providers");
-  }
-
-  /** Whether an origin is pinned; its discovery and appraisal may still fail. */
-  supportsEnclavaProvider(baseUrl: string): boolean {
-    return this.isEnclavaProvider(baseUrl);
-  }
-
-  private _requireEnclavaProvider(baseUrl: string, teeRequired?: boolean): void {
-    if (teeRequired && !this.isEnclavaProvider(baseUrl)) {
-      throw new Error("No TEE provider discovered for this request");
+  setEnclavaMode(mode: EnclavaMode): void {
+    if (!["off", "auto", "required", "exclude"].includes(mode)) throw new TypeError("Invalid Enclava mode");
+    if (mode === "required" && !this.transport) throw new TypeError("Required Enclava mode needs a transport");
+    if ((mode === "auto" || mode === "exclude") && !this.transport?.pinnedOrigins().length && !this.warnedModes.has(mode)) {
+      this.warnedModes.add(mode);
+      this.logger.warn(mode === "auto" ? "no pins configured; attestation inactive" : "no pins configured; nothing to exclude");
     }
+    this.enclavaMode = mode;
   }
 
-  private _maxProviderDeposit(baseUrl: string): number | undefined {
-    return this.isEnclavaProvider(baseUrl) ? this.enclavaMaxDepositSats ?? 0 : undefined;
+  isEnclavaPinned(baseUrl: string): boolean {
+    if (!this.transport) return false;
+    let origin: string;
+    try { origin = new URL(baseUrl).origin; } catch { return false; }
+    return this.transport.isPinned(origin);
   }
 
-  private async _assertFundingReady(baseUrl: string, signal?: AbortSignal): Promise<void> {
-    if (this.isEnclavaProvider(baseUrl)) await this.assertEnclavaReady(baseUrl, signal);
+  async primeEnclavaProviders(force = false): Promise<Map<string, PromiseSettledResult<void>>> {
+    return this.transport?.prime(force) ?? new Map();
+  }
+
+  protected providerFetch(baseUrl: string, mode: EnclavaMode): ProviderFetch {
+    return mode === "off" || !this.transport ? ambientProviderFetch(baseUrl) : this.transport.fetch(new URL(baseUrl).origin, mode);
+  }
+
+  private treatAsTee(baseUrl: string, mode: EnclavaMode): boolean {
+    return (mode === "auto" || mode === "required") && this.isEnclavaPinned(baseUrl);
+  }
+
+  private _assertModeAllowsProvider(baseUrl: string, mode: EnclavaMode): void {
+    if (mode === "required" && !this.isEnclavaPinned(baseUrl)) throw new EnclavaNotEligibleError(mode, "not-pinned", baseUrl);
+    if (mode === "exclude" && this.isEnclavaPinned(baseUrl)) throw new EnclavaNotEligibleError(mode, "pinned-excluded", baseUrl);
+  }
+
+  protected async _assertFundingReady(baseUrl: string, mode: EnclavaMode, signal?: AbortSignal): Promise<void> {
+    if (this.treatAsTee(baseUrl, mode)) await this.transport!.assertReady(new URL(baseUrl).origin, mode, signal);
     throwIfFundingAborted(signal);
   }
 
@@ -662,7 +706,8 @@ export class RoutstrClient {
     this.debugLevel = level;
   }
 
-  private _log(level: "DEBUG" | "WARN" | "ERROR", ...args: unknown[]): void {
+  private _log(callLogger: SdkLogger | undefined, level: "DEBUG" | "WARN" | "ERROR", ...args: unknown[]): void {
+    const logger = callLogger ?? this.logger;
     const levelPriority: Record<DebugLevel, number> = {
       DEBUG: 0,
       WARN: 1,
@@ -672,13 +717,13 @@ export class RoutstrClient {
     if (levelPriority[level] >= levelPriority[this.debugLevel]) {
       switch (level) {
         case "DEBUG":
-          this.logger.log(...args);
+          logger.log(...args);
           break;
         case "WARN":
-          this.logger.warn(...args);
+          logger.warn(...args);
           break;
         case "ERROR":
-          this.logger.error(...args);
+          logger.error(...args);
           break;
       }
     }
@@ -722,19 +767,20 @@ export class RoutstrClient {
    *
    * Accounting runs behind the response (`finalize()`), never in front of it.
    */
-  async routeRequest(params: RouteRequestParams): Promise<RoutstrResponse> {
+  async routeRequest(params: RouteRequestParams, operation?: EnclavaOperation): Promise<RoutstrResponse> {
+    const mode = operation === undefined ? this.getEnclavaMode() : RoutingOperation.modeFor(operation, this);
     const eligible = shouldTrackRequestLifecycle(params.method, params.path);
     const lifecycle = params.lifecycle ?? (params.trackLifecycle !== false && eligible
       ? await beginRequestLifecycle({ driver: params.requestLifecycleDriver ?? this.requestLifecycleDriver,
           method: params.method, path: params.path, modelId: params.modelId,
-          stream: Boolean((params.body as any)?.stream), mode: "apikeys", logger: this.logger })
+          stream: Boolean((params.body as any)?.stream), mode: "apikeys", logger: params.logger ?? this.logger })
       : undefined);
     const controller = new AbortController();
     const abort = () => controller.abort(params.signal?.reason);
     if (lifecycle) params.signal?.addEventListener("abort", abort, { once: true });
     if (params.signal?.aborted) abort();
     const transportState: { nodeRequestId?: string; baseUrl?: string; attemptId?: string; errorType?: string; errorCode?: string } = {};
-    const local = { ...params, lifecycle, signal: lifecycle ? controller.signal : params.signal, transportState };
+    const local = { ...params, mode, lifecycle, signal: lifecycle ? controller.signal : params.signal, transportState };
     try {
       let response = await this._routeRequest(local) as RoutstrResponse;
       if (!lifecycle) { params.signal?.removeEventListener("abort", abort); return response; }
@@ -775,7 +821,7 @@ export class RoutstrClient {
       let accountingPromise: Promise<number> | undefined;
       const accounting = () => accountingPromise ??= Promise.resolve().then(() => original.finalize?.() ?? 0);
       let settlement: Promise<void> | undefined;
-      const logSettlementError = (error: unknown) => this._log("ERROR", "[RoutstrClient] stream settlement failed:", error);
+      const logSettlementError = (error: unknown) => this._log(params.logger, "ERROR", "[RoutstrClient] stream settlement failed:", error);
       let streamController: ReadableStreamDefaultController<Uint8Array> | undefined;
       let streamReader: ReadableStreamDefaultReader<Uint8Array> | undefined;
       const onAbort = () => {
@@ -856,7 +902,7 @@ export class RoutstrClient {
     }
   }
 
-  private async _routeRequest(params: RouteRequestParams): Promise<Response> {
+  private async _routeRequest(params: RouteRequestParams & { mode: EnclavaMode }): Promise<Response> {
     const preparing = this._prepareRoutedRequestWithMintFailover(params);
     let prepared: Awaited<typeof preparing>;
     try {
@@ -904,7 +950,7 @@ export class RoutstrClient {
           // legitimate read failures (EHBP/encrypted payloads, non-JSON
           // bodies). Handing back a response whose body is already dead would
           // report success for a request that failed, and record no fault.
-          if (prepared.deadlineExpired?.() || error instanceof ProviderDeadlineError) throw error;
+          if (prepared.deadlineExpired?.() || isProviderDeadlineError(error)) throw error;
           // Encrypted (EHBP/Tinfoil) or non-JSON body: usage then comes from the
           // response headers, exactly as when accounting read the body itself.
           jsonBody = undefined;
@@ -936,13 +982,15 @@ export class RoutstrClient {
         }
         const requestId = params.lifecycle?.requestId ?? upstreamResponseId;
         const satsSpent = await this._handlePostResponseBalanceUpdate({
+          sessionId: params.sessionId,
+          logger: params.logger, mode: params.mode,
           token: prepared.tokenUsed,
           baseUrl: prepared.baseUrlUsed,
           response: accountingResponse,
           responseBody: jsonBody,
           modelId: prepared.modelId,
           usage,
-          requestId,
+          lifecycleRequestId: params.lifecycle?.requestId,
           clientApiKey: prepared.clientApiKey,
         });
         (prepared.response as any).satsSpent = satsSpent;
@@ -957,7 +1005,7 @@ export class RoutstrClient {
       // caller ignores it. `satsSpent` and `usage` are filled in when it settles.
       const finalizePromise = runFinalize()
         .catch((error) => {
-          this._log("ERROR", "[RoutstrClient] response finalize failed:", error);
+          this._log(params.logger, "ERROR", "[RoutstrClient] response finalize failed:", error);
           return 0;
         })
         .finally(() => {
@@ -981,7 +1029,7 @@ export class RoutstrClient {
    * an unresolved refund prevents funding this one.
    */
   private async _prepareRoutedRequestWithMintFailover(
-    params: RouteRequestParams
+    params: RouteRequestParams & { mode: EnclavaMode }
   ): Promise<Awaited<ReturnType<RoutstrClient["_prepareRoutedRequest"]>>> {
     let current = params;
     let previousPreflightBaseUrl = params.baseUrl;
@@ -997,10 +1045,9 @@ export class RoutstrClient {
         throwIfFundingAborted(current.signal);
         if (!(caught instanceof PreflightFundingError)) throw caught;
         const error = caught.failure;
-        if (error instanceof ProviderPrewriteError) this.providerManager.markFailed(current.baseUrl, error.name);
-        const reason = error instanceof ProviderPrewriteError ? "provider_prewrite"
-          : error instanceof EnclavaDepositCapError ? "bootstrap_deposit_cap"
-          : error instanceof RefundPendingKeyError ? "refund_pending" : "provider_mint_balance";
+        if (isProviderPrewriteError(error)) this.providerManager.markFailed(current.baseUrl, error.name);
+        const reason = isProviderPrewriteError(error) ? "provider_prewrite"
+          : isRefundPendingKeyError(error) ? "refund_pending" : "provider_mint_balance";
         await current.lifecycle?.event("preflight_funding_failed", { reason }, { baseUrl: current.baseUrl });
         const selector = this._findModelPathHeader(current.headers ?? {});
         if (current.pinnedProvider || (selector && !current.autoModelPath)) {
@@ -1008,10 +1055,10 @@ export class RoutstrClient {
         }
         attempted.add(current.baseUrl);
         if (!current.modelId) throw error;
-        // A nonzero cap may fit another provider's request price. Only a
-        // zero cap calls for skipping candidates that need a bootstrap key.
-        const fundedOnly = error instanceof EnclavaDepositCapError && error.maxDeposit === 0;
-        const fundedMints = fundedOnly ? [] : Object.entries(
+        // Prefer providers the funded mints can already pay. A provider that
+        // needs a fresh bootstrap key is still a candidate: the deposit is
+        // sized by this request, exactly as for any other provider.
+        const fundedMints = Object.entries(
           await this.walletAdapter.getBalances()
         )
           .filter(([, balance]) => typeof balance === "number" && balance > 0)
@@ -1028,7 +1075,7 @@ export class RoutstrClient {
               excludeBaseUrls: attempted,
               excludeModelPaths: triedModelPaths,
               acceptableMintUrls: fundedMints,
-              ...this._enclavaRankingOptions(current.teeRequired, fundedOnly),
+              ...this._enclavaRankingOptions(current.mode),
             }
           );
           const nextSelector = next?.selector;
@@ -1045,11 +1092,10 @@ export class RoutstrClient {
               current.baseUrl,
               attempted,
               fundedMints,
-              current.teeRequired,
-              fundedOnly
+              current.mode
             );
             if (!fallback || attempted.has(fallback)) throw error;
-            this._log(
+            this._log(params.logger,
               "WARN",
               `[RoutstrClient] routeRequest: ${reason} on ${current.baseUrl} and no model-path route left; failing over unpinned to ${fallback}`
             );
@@ -1077,11 +1123,10 @@ export class RoutstrClient {
           current.baseUrl,
           attempted,
           fundedMints,
-          current.teeRequired,
-          fundedOnly
+          current.mode
         );
         if (!nextProvider || attempted.has(nextProvider)) throw error;
-        this._log(
+        this._log(params.logger,
           "WARN",
           `[RoutstrClient] routeRequest: ${reason} on ${current.baseUrl}; failing over to ${nextProvider}`
         );
@@ -1090,7 +1135,7 @@ export class RoutstrClient {
     }
   }
 
-  private async _prepareRoutedRequest(params: RouteRequestParams, priorExclusions?: ReadonlySet<string>): Promise<{
+  private async _prepareRoutedRequest(params: RouteRequestParams & { mode: EnclavaMode }, priorExclusions?: ReadonlySet<string>): Promise<{
     response: Response;
     tokenUsed: string;
     baseUrlUsed: string;
@@ -1120,7 +1165,7 @@ export class RoutstrClient {
       userCacheSecret: providedUserCacheSecret,
     } = params;
 
-    this._requireEnclavaProvider(baseUrl, params.teeRequired);
+    this._assertModeAllowsProvider(baseUrl, params.mode);
     providerRequestUrl(baseUrl, requestPath);
     const userCacheSecret = providedUserCacheSecret ?? this.userCacheSecret;
 
@@ -1152,7 +1197,7 @@ export class RoutstrClient {
         // the provider's worst-case max_completion_cost.
         requestMaxTokens = completionCapFromBody(requestBodyForPricing);
 
-        this._log(
+        this._log(params.logger,
           "DEBUG",
           "[RoutstrClient] generic request pricing input",
           {
@@ -1172,8 +1217,8 @@ export class RoutstrClient {
       }
     }
 
-    if (params.teeRequired && modelId && !selectedModel) {
-      throw new Error("No TEE provider discovered for this request");
+    if ((params.mode === "required" || params.mode === "exclude") && modelId && !selectedModel) {
+      throw new EnclavaNotEligibleError(params.mode, "no-eligible-provider");
     }
     let requestBody = body;
     if (body && typeof body === "object") {
@@ -1208,7 +1253,7 @@ export class RoutstrClient {
       if (!FORWARDED_INFERENCE_HEADERS.has(lower)) continue;
       const text = String(value);
       if (!isForwardableHeaderValue(text)) {
-        this._log(
+        this._log(params.logger,
           "WARN",
           `[RoutstrClient] dropping ${lower}: not a forwardable header value`
         );
@@ -1250,14 +1295,14 @@ export class RoutstrClient {
     const tinfoilEnabled = Boolean(modelId && isTinfoilModel(modelId));
 
     if (tinfoilEnabled) {
-      this._log(
+      this._log(params.logger,
         "DEBUG",
         `[RoutstrClient] Attesting Tinfoil model ${modelId} before spend`
       );
 
       const { verification } = await prepareTinfoilClient({ baseUrl });
 
-      this._log(
+      this._log(params.logger,
         "DEBUG",
         `[RoutstrClient] Tinfoil attestation passed, enclave=${verification.enclaveHost}, codeFingerprint=${verification.codeFingerprint.slice(0, 16)}...`
       );
@@ -1277,26 +1322,27 @@ export class RoutstrClient {
 
     const { token, selectedMintUrl } = await (async () => {
       try {
-        await this._assertFundingReady(baseUrl, params.signal);
-        // Reject a capped bootstrap before an empty local wallet can mask
-        // it and prevent fallback to a provider with existing credit.
-        if (this.isEnclavaProvider(baseUrl) && !this.storageAdapter.getApiKey(baseUrl)) {
+        await this._assertFundingReady(baseUrl, params.mode, params.signal);
+        // Surface an unresolved TEE top-up before an empty local wallet masks
+        // it and prevents fallback to a provider that already holds credit.
+        if (this.treatAsTee(baseUrl, params.mode) && !this.storageAdapter.getApiKey(baseUrl)) {
           this.balanceManager.assertNoUnresolvedTopUp(baseUrl);
-          this._bootstrapDepositAmount(baseUrl, requiredSats);
         }
         await this._checkBalance(baseUrl);
         const spendResult = await this._spendToken({
+          logger: params.logger, mode: params.mode,
           mintUrl, amount: requiredSats, baseUrl, signal: params.signal,
         });
 
         // Wait for a necessary top-up; ordinary providers may refill the
         // margin in the background when the key can cover the request.
         await this._topUpIfNeeded({
+          logger: params.logger, mode: params.mode,
           ...spendResult, baseUrl, mintUrl, requiredSats, signal: params.signal,
         });
         return spendResult;
       } catch (error) {
-        if (error instanceof ProviderPrewriteError || error instanceof ProviderMintBalanceError || error instanceof RefundPendingKeyError || error instanceof EnclavaDepositCapError) {
+        if (isProviderPrewriteError(error) || isProviderMintBalanceError(error) || isRefundPendingKeyError(error)) {
           throw new PreflightFundingError(error);
         }
         throw error;
@@ -1339,7 +1385,7 @@ export class RoutstrClient {
       // it can get lost.
       autoModelPath: params.autoModelPath,
       pinnedProvider: params.pinnedProvider,
-      teeRequired: params.teeRequired,
+      logger: params.logger, mode: params.mode,
       requestedModelId: modelId,
       ...(priorExclusions?.size ? { failures: {
         attemptedProviders: new Set(priorExclusions),
@@ -1532,7 +1578,8 @@ export class RoutstrClient {
     autoModelPath?: ModelPathPin;
     /** Caller forced a provider: never fail over to another node. */
     pinnedProvider?: boolean;
-    teeRequired?: boolean;
+    mode: EnclavaMode;
+    logger?: SdkLogger;
     /**
      * The model id the caller originally requested. Cooldown keys, failover
      * candidate search and per-provider model lookup are all keyed by this
@@ -1548,7 +1595,7 @@ export class RoutstrClient {
     attemptKind?: "mint_retry";
   }): Promise<Response> {
     const { path, method, body, baseUrl, token, headers, tinfoilEnabled, signal } = params;
-    this._requireEnclavaProvider(baseUrl, params.teeRequired);
+    this._assertModeAllowsProvider(baseUrl, params.mode);
 
     // Bail out early if already aborted.
     if (signal?.aborted) {
@@ -1613,7 +1660,7 @@ export class RoutstrClient {
         const modelId = params.requestedModelId ?? params.selectedModel?.id;
         const label = modelId ? ` for ${modelId}` : "";
         // safeUrl drops userinfo, query and fragment; never log auth headers.
-        this._log("DEBUG", redactCredentials(
+        this._log(params.logger, "DEBUG", redactCredentials(
           `Attempting provider${label}: ${safeUrl(url)} (${describeProviderReachability(lastModelFetchAt)})`,
           [token, params.userCacheSecret],
         ));
@@ -1630,7 +1677,7 @@ export class RoutstrClient {
         headers,
         body: attemptBody,
         rawBody: requestBodyText,
-      }); } catch { this._log("ERROR", "Request response log sink failed"); }
+      }); } catch { this._log(params.logger, "ERROR", "Request response log sink failed"); }
 
       if (attempt) await params.lifecycle?.updateAttempt(attempt.attemptId, { requestLogId });
 
@@ -1639,7 +1686,7 @@ export class RoutstrClient {
 
       let response: Response;
       try {
-        const dispatch = guardedProviderFetch(baseUrl, this.providerFetch(baseUrl));
+        const dispatch = guardedProviderFetch(baseUrl, this.providerFetch(baseUrl, params.mode));
         response = tinfoilEnabled
           ? await fetchTinfoilPreservingPlaintextErrors(
               {
@@ -1665,7 +1712,7 @@ export class RoutstrClient {
       } catch (error) {
         // A local deadline that expires before headers must not be mistaken
         // for a caller abort: the caller did not cancel, the provider stalled.
-        if (deadline.timedOut() && !(error instanceof ProviderPrewriteError)) throw deadline.reason();
+        if (deadline.timedOut() && !isProviderPrewriteError(error)) throw deadline.reason();
         throw error;
       }
       headersReceived = true;
@@ -1710,7 +1757,7 @@ export class RoutstrClient {
               // must never cool a healthy provider down.
               if (!deadline.timedOut()) return;
               const reason = deadline.reason();
-              this._log("ERROR", "[RoutstrClient] Stream stalled after headers; cooling down provider", {
+              this._log(params.logger, "ERROR", "[RoutstrClient] Stream stalled after headers; cooling down provider", {
                 baseUrl,
                 path,
                 timeoutMs: (reason as { timeoutMs?: number })?.timeoutMs,
@@ -1782,7 +1829,7 @@ export class RoutstrClient {
         if (attempt) await params.lifecycle?.updateAttempt(attempt.attemptId, {
           errorType: diagnostic.type, errorCode: diagnostic.code === undefined ? undefined : String(diagnostic.code),
         });
-        this._log("ERROR", "[RoutstrClient] Upstream error response", {
+        this._log(params.logger, "ERROR", "[RoutstrClient] Upstream error response", {
           baseUrl,
           url,
           path,
@@ -1864,7 +1911,7 @@ export class RoutstrClient {
       // the failover path even though the composed signal is now aborted.
       const localTimeout = deadline.timedOut();
       const networkFailure = isNetworkErrorMessage(transportMessage) || isNetworkErrorCode(transportCode);
-      if (!headersReceived && !signal?.aborted && error instanceof ProviderPrewriteError) {
+      if (!headersReceived && !signal?.aborted && isProviderPrewriteError(error)) {
         deadline.dispose();
         return await this._handleErrorResponse(params, token, -1, undefined, undefined,
           params.retryCount ?? 0, undefined, error);
@@ -1872,11 +1919,11 @@ export class RoutstrClient {
       // Even a request using GET can be financially stateful when it carries
       // a bootstrap token. No ambiguous TEE failure can authorize replay or
       // bootstrap-token recovery (only the typed no-write error above can fail over).
-      if (this.isEnclavaProvider(baseUrl)) {
+      if (this.treatAsTee(baseUrl, params.mode)) {
         // Keep future routing healthy without reusing this paid attempt.
         // Once headers have arrived, a transport rejection can belong to a
         // nested failover attempt, which records its own failure.
-        const providerTimeout = localTimeout || error instanceof ProviderDeadlineError;
+        const providerTimeout = localTimeout || isProviderDeadlineError(error);
         if (!headersReceived && !signal?.aborted && error?.name !== "AbortError" && (providerTimeout || networkFailure)) {
           this.providerManager.markFailed(
             baseUrl,
@@ -1891,7 +1938,7 @@ export class RoutstrClient {
       }
       if (localTimeout) {
         const timedOutPhase = deadline.timedOutPhase();
-        this._log("ERROR", "[RoutstrClient] Inference deadline expired", {
+        this._log(params.logger, "ERROR", "[RoutstrClient] Inference deadline expired", {
           baseUrl,
           url: `${baseUrl.replace(/\/$/, "")}${path}`,
           path,
@@ -1925,7 +1972,7 @@ export class RoutstrClient {
         networkFailure
       ) {
         const fetchUrl = `${baseUrl.replace(/\/$/, "")}${path}`;
-        this._log("ERROR", "[RoutstrClient] Network error fetching from provider", {
+        this._log(params.logger, "ERROR", "[RoutstrClient] Network error fetching from provider", {
           baseUrl,
           url: fetchUrl,
           path,
@@ -1947,7 +1994,7 @@ export class RoutstrClient {
           (isTransientSocketErrorMessage(transportMessage) ||
             isTransientSocketErrorCode(transportCode))
         ) {
-          this._log("WARN", "[RoutstrClient] Retrying same provider after transient socket failure", {
+          this._log(params.logger, "WARN", "[RoutstrClient] Retrying same provider after transient socket failure", {
             baseUrl,
             url: fetchUrl,
             path,
@@ -2036,11 +2083,10 @@ export class RoutstrClient {
    * when the wallet has no funded mints, so providers are never filtered on
    * an empty set (and callers/tests observe the plain three-argument call).
    */
-  private _enclavaRankingOptions(teeRequired?: boolean, fundedOnly = false) {
-    if (!teeRequired && !fundedOnly) return {};
+  private _enclavaRankingOptions(mode: EnclavaMode) {
+    if (mode !== "required" && mode !== "exclude") return {};
     return { providerEligible: (baseUrl: string) =>
-      (!teeRequired || this.isEnclavaProvider(baseUrl)) &&
-      (!fundedOnly || Boolean(this.storageAdapter.getApiKey(baseUrl))) };
+      eligibleForMode(mode, this.isEnclavaPinned(baseUrl)) };
   }
 
   private _findNextBestProvider(
@@ -2048,17 +2094,16 @@ export class RoutstrClient {
     currentBaseUrl: string,
     attempted: ReadonlySet<string>,
     fundedMints: string[],
-    teeRequired?: boolean,
-    fundedOnly = false
+    mode: EnclavaMode
   ): string | null {
-    if (fundedMints.length === 0 && !teeRequired && !fundedOnly) {
+    if (fundedMints.length === 0 && mode !== "required" && mode !== "exclude") {
       return this.providerManager.findNextBestProvider(
         modelId,
         currentBaseUrl,
         attempted
       );
     }
-    const eligibility = this._enclavaRankingOptions(teeRequired, fundedOnly);
+    const eligibility = this._enclavaRankingOptions(mode);
     const candidate = this.providerManager.findNextBestProvider(
       modelId,
       currentBaseUrl,
@@ -2071,6 +2116,8 @@ export class RoutstrClient {
   /** Inference reservations belong to the provider/key, regardless of funding wallet.
    *  Gross balance is only eligibility: settlement may charge rather than refund it. */
   private async _waitForReservedBalance(params: {
+    mode: EnclavaMode;
+    logger?: SdkLogger;
     baseUrl: string; token: string; requiredSats: number; signal?: AbortSignal;
     reservedBalanceWaitMs?: number; reservationWait?: ReservationWaitState;
   }, priorRequests: Promise<void>[] = []): Promise<"settled" | "sufficient" | false> {
@@ -2088,7 +2135,7 @@ export class RoutstrClient {
         // Snapshot BEFORE reading: a hold settling during the read must still wake us.
         const requests = [...(inFlightRequests.get(key) ?? [])];
         const result = await awaitUntilDeadline(
-          this.balanceManager.getTokenBalance(params.token, params.baseUrl), deadline, params.signal
+          this.balanceManager.getTokenBalance(params.token, params.baseUrl, params.mode), deadline, params.signal
         );
         if (!result || Date.now() >= deadline) return false;
         settled ||= requests.some(request => !inFlightRequests.get(key)?.has(request));
@@ -2103,8 +2150,8 @@ export class RoutstrClient {
         settled = true;
       }
     } catch (error) {
-      if (error instanceof ProviderPrewriteError || params.signal?.aborted || (error as any)?.name === "AbortError") throw error;
-      this._log("WARN", "[RoutstrClient] Could not revalidate reserved balance", error);
+      if (isProviderPrewriteError(error) || params.signal?.aborted || (error as any)?.name === "AbortError") throw error;
+      this._log(params.logger, "WARN", "[RoutstrClient] Could not revalidate reserved balance", error);
     }
     return false;
   }
@@ -2137,7 +2184,8 @@ export class RoutstrClient {
       autoModelPath?: ModelPathPin;
       /** Caller forced a provider: never fail over to another node. */
       pinnedProvider?: boolean;
-      teeRequired?: boolean;
+      mode: EnclavaMode;
+      logger?: SdkLogger;
       /** The originally requested model id (see _makeRequest). */
       requestedModelId?: string;
       /** (node, canonical path) candidates already attempted in this request. */
@@ -2197,7 +2245,6 @@ export class RoutstrClient {
     // mint this one does not. Deferred so it surfaces (as a 402) only when
     // every provider is exhausted, never mid-failover.
     let providerMintBalance: ProviderMintBalanceError | undefined;
-    let depositCapError: EnclavaDepositCapError | undefined;
     // routstr-core's own API-key balance error authorizes a top-up. It is a
     // local wallet condition, so the provider must not be cooled down for it.
     const localWalletShortfall =
@@ -2205,7 +2252,7 @@ export class RoutstrClient {
       parsedError.type === CoreErrorType.INSUFFICIENT_QUOTA &&
       parsedError.code === CoreErrorCode.INSUFFICIENT_BALANCE;
 
-    this._log(
+    this._log(params.logger,
       "DEBUG",
       `[RoutstrClient] _handleErrorResponse: status=${status}, baseUrl=${baseUrl}, token=${REDACTED_CREDENTIAL}, requestId=${resolvedRequestId}, errorType=${parsedError.type ?? "unknown"}, errorCode=${parsedError.code ?? "unknown"}, errorMessage=${errorMessage}`
     );
@@ -2267,7 +2314,7 @@ export class RoutstrClient {
     // The token is permanently spent. Don't attempt refund/receive (the
     // token is gone), just clean up storage and failover.
     if (parsedError.type === CoreErrorType.TOKEN_ALREADY_SPENT) {
-      this._log(
+      this._log(params.logger,
         "WARN",
         `[RoutstrClient] _handleErrorResponse: token_already_spent detected for ${baseUrl}, cleaning up and failing over`
       );
@@ -2276,9 +2323,9 @@ export class RoutstrClient {
       // provider's canonical API key while this response was in flight.
       const storedApiKey = this.storageAdapter.getApiKey(baseUrl);
       if (storedApiKey?.key === params.token) {
-        this._removeApiKeyUnlessRefundPending(baseUrl);
+        this._removeApiKeyUnlessRefundPending(baseUrl, params.logger);
       } else if (storedApiKey) {
-        this._log(
+        this._log(params.logger,
           "DEBUG",
           `[RoutstrClient] _handleErrorResponse: preserving replacement API key for ${baseUrl}; spent response belongs to an older key`
         );
@@ -2300,14 +2347,14 @@ export class RoutstrClient {
         tryNextProvider = true;
       }
       if (receiveResult.success) {
-        this._log(
+        this._log(params.logger,
           "DEBUG",
           `[RoutstrClient] _handleErrorResponse: Token restored successfully, amount=${receiveResult.amount}`
         );
         tryNextProvider = true;
         recoverySucceeded = true;
       } else {
-        this._log(
+        this._log(params.logger,
           "DEBUG",
           `[RoutstrClient] _handleErrorResponse: Failed to receive token: ${receiveResult.message}`
         );
@@ -2333,7 +2380,7 @@ export class RoutstrClient {
         new Set([...(params.excludeMints || []), failedMintUrl])
       );
 
-      this._log(
+      this._log(params.logger,
         "WARN",
         `[RoutstrClient] _handleErrorResponse: ${parsedError.type ?? "mint_error"} from ${failedMintUrl}; retrying provider ${baseUrl} with another supported mint`
       );
@@ -2342,8 +2389,9 @@ export class RoutstrClient {
         | Awaited<ReturnType<RoutstrClient["_spendToken"]>>
         | undefined;
       try {
-        await this._assertFundingReady(baseUrl, params.signal);
+        await this._assertFundingReady(baseUrl, params.mode, params.signal);
         spendResult = await this._spendToken({
+          logger: params.logger, mode: params.mode,
           mintUrl,
           amount: params.requiredSats,
           baseUrl,
@@ -2351,7 +2399,7 @@ export class RoutstrClient {
           signal: params.signal,
         });
       } catch (error) {
-        this._log(
+        this._log(params.logger,
           "WARN",
           `[RoutstrClient] _handleErrorResponse: no compatible alternative mint for ${baseUrl}; trying provider failover`,
           error
@@ -2380,7 +2428,7 @@ export class RoutstrClient {
     // A body rejection may be specific to this route. Try another candidate
     // after attempting token recovery above.
     if (requestPayloadTooLarge && !tryNextProvider) {
-      this._log(
+      this._log(params.logger,
         "WARN",
         `[RoutstrClient] _handleErrorResponse: ${baseUrl} rejected the request body as too large; failing over without cooling the provider down`
       );
@@ -2392,7 +2440,7 @@ export class RoutstrClient {
     // non-retryable mint codes (such as fee-exceeds-amount) must not cycle
     // through unrelated mints. Skip refund and proceed to provider failover.
     if (parsedError.type === CoreErrorType.MINT_ERROR && !tryNextProvider) {
-      this._log(
+      this._log(params.logger,
         "WARN",
         `[RoutstrClient] _handleErrorResponse: mint_error detected for ${baseUrl}, code=${parsedError.code ?? "unknown"}; skipping refund and trying provider failover`
       );
@@ -2408,7 +2456,7 @@ export class RoutstrClient {
         parsedError.code === CoreErrorCode.INSUFFICIENT_BALANCE;
 
       if (!isLocalInsufficientBalance) {
-        this._log(
+        this._log(params.logger,
           "WARN",
           `[RoutstrClient] _handleErrorResponse: Skipping topup for unrecognized/provider 402 from ${baseUrl} (type=${parsedError.type ?? "unknown"}, code=${parsedError.code ?? "unknown"})`
         );
@@ -2430,10 +2478,10 @@ export class RoutstrClient {
         try {
           const currentBalanceInfo = await this.balanceManager.getTokenBalance(
             params.token,
-            baseUrl
+            baseUrl, params.mode
           );
           if (currentBalanceInfo.balanceUnknown) {
-            this._log(
+            this._log(params.logger,
               "WARN",
               `[RoutstrClient] _handleErrorResponse: Skipping topup for ${baseUrl}; current API-key balance is unknown`
             );
@@ -2457,22 +2505,22 @@ export class RoutstrClient {
             );
 
             if (shortfall <= 0) {
-              this._log(
+              this._log(params.logger,
                 "WARN",
                 `[RoutstrClient] _handleErrorResponse: Skipping topup for ${baseUrl}; API-key balance is sufficient (required=${params.requiredSats}, available=${availableBalance})`
               );
               balanceSufficient = true;
             } else {
               balanceValidated = true;
-              this._log(
+              this._log(params.logger,
                 "DEBUG",
                 `The shortfall is: ${shortfall}. requiredSats: ${params.requiredSats}. Reserved Balance: ${reservedBalance}. Available Balance: ${availableBalance}`
               );
             }
           }
         } catch (e) {
-          if (e instanceof ProviderPrewriteError) return this._handleErrorResponse(params, token, -1, undefined, undefined, retryCount, undefined, e);
-          this._log(
+          if (isProviderPrewriteError(e)) return this._handleErrorResponse(params, token, -1, undefined, undefined, retryCount, undefined, e);
+          this._log(params.logger,
             "WARN",
             `[RoutstrClient] _handleErrorResponse: Skipping topup for ${baseUrl}; could not validate current API-key balance`,
             e
@@ -2490,10 +2538,10 @@ export class RoutstrClient {
           const pendingReservations = [...(inFlightRequests.get(providerKey(baseUrl, params.token)) ?? [])];
           await params.lifecycle?.event("topup_started", undefined, { baseUrl });
           const topupResult = await this._topUpOnce(
-            providerKey(baseUrl, params.token),
+            JSON.stringify([params.mode, baseUrl, params.token]),
             (signal) =>
               this._ensureProviderBalance({
-                signal, mintUrl, baseUrl, token: params.token,
+                mode: params.mode, signal, mintUrl, baseUrl, token: params.token,
                 requiredSats: params.requiredSats,
                 targetSats: params.requiredSats,
                 shortfallMultiplier: TOPUP_MARGIN,
@@ -2502,13 +2550,13 @@ export class RoutstrClient {
               }),
             params.signal
           ).catch(error => {
-            if (error instanceof ProviderPrewriteError) return error;
+            if (isProviderPrewriteError(error)) return error;
             throw error;
           });
-          if (topupResult instanceof ProviderPrewriteError) {
+          if (isProviderPrewriteError(topupResult)) {
             return this._handleErrorResponse(params, token, -1, undefined, undefined, retryCount, undefined, topupResult);
           }
-          this._log(
+          this._log(params.logger,
             "DEBUG",
             `[RoutstrClient] _handleErrorResponse: Topup result for ${baseUrl}: success=${topupResult.success}, message=${topupResult.message}`
           );
@@ -2524,7 +2572,7 @@ export class RoutstrClient {
               // The wallet is funded, but not on a mint this provider
               // accepts. Fail over to a provider that does; only surface
               // this (as a 402) if every provider is exhausted.
-              this._log(
+              this._log(params.logger,
                 "DEBUG",
                 `[RoutstrClient] _handleErrorResponse: provider-mint shortfall for ${baseUrl}; trying next provider`
               );
@@ -2542,7 +2590,7 @@ export class RoutstrClient {
               reservedBalance > 0 &&
               availableBalance + reservedBalance >= params.requiredSats &&
               (reservationWaitResult = await this._waitForReservedBalance(params, pendingReservations).catch(error => {
-                if (error instanceof ProviderPrewriteError) {
+                if (isProviderPrewriteError(error)) {
                   prewriteError = error;
                   return false as const;
                 }
@@ -2551,7 +2599,7 @@ export class RoutstrClient {
             ) {
               // Only observed settlement earns a retry outside the ordinary cap.
               reservationRetry = reservationWaitResult === "settled";
-              this._log("DEBUG", `[RoutstrClient] Reserved balance became available on ${baseUrl}; retrying`);
+              this._log(params.logger, "DEBUG", `[RoutstrClient] Reserved balance became available on ${baseUrl}; retrying`);
             } else if (nodeBalanceError) {
               insufficientBalance = nodeBalanceError;
               tryNextProvider = true;
@@ -2572,7 +2620,7 @@ export class RoutstrClient {
                 ? parseFloat(maxMintMatch[1])
                 : 0;
               const maxMintUrl = maxMintMatch ? maxMintMatch[2] : "";
-              this._log(
+              this._log(params.logger,
                 "DEBUG",
                 `[RoutstrClient] _handleErrorResponse: Insufficient balance, need=${required}, have=${available}; trying next provider`
               );
@@ -2589,14 +2637,14 @@ export class RoutstrClient {
               insufficientBalance.parsedError = parsedError;
               tryNextProvider = true;
             } else {
-              this._log(
+              this._log(params.logger,
                 "DEBUG",
                 `[RoutstrClient] _handleErrorResponse: Topup failed with non-insufficient-balance error, will try next provider`
               );
               tryNextProvider = true;
             }
           } else {
-            this._log(
+            this._log(params.logger,
               "DEBUG",
               `[RoutstrClient] _handleErrorResponse: Topup successful, will retry with new token`
             );
@@ -2605,7 +2653,7 @@ export class RoutstrClient {
         if (prewriteError) return this._handleErrorResponse(params, token, -1, undefined, undefined, retryCount, undefined, prewriteError);
         if (!tryNextProvider) {
           if (reservationRetry || retryCount < MAX_RETRIES_PER_PROVIDER) {
-            this._log(
+            this._log(params.logger,
               "DEBUG",
               `[RoutstrClient] _handleErrorResponse: Retrying 402 (attempt ${retryCount + 1}/${MAX_RETRIES_PER_PROVIDER})`
             );
@@ -2621,7 +2669,7 @@ export class RoutstrClient {
               retryCount: reservationRetry ? retryCount : retryCount + 1,
             });
           } else {
-            this._log(
+            this._log(params.logger,
               "DEBUG",
               `[RoutstrClient] _handleErrorResponse: 402 retry limit reached (${retryCount}/${MAX_RETRIES_PER_PROVIDER}), failing over to next provider`
             );
@@ -2634,28 +2682,28 @@ export class RoutstrClient {
     let apiKeyRecoveryDeadline: number | undefined;
     let checkedApiKeyBalance: Awaited<ReturnType<BalanceManager["getTokenBalance"]>> | undefined;
     if (status === 401) {
-      this._log(
+      this._log(params.logger,
         "DEBUG",
         `[RoutstrClient] _handleErrorResponse: Checking balance for ${baseUrl}, key=${REDACTED_CREDENTIAL}`
       );
       apiKeyRecoveryDeadline = Date.now() + API_KEY_RECOVERY_WAIT_MS;
       const balance = await awaitUntilDeadline(
-        this.balanceManager.getTokenBalance(token, baseUrl), apiKeyRecoveryDeadline, params.signal
+        this.balanceManager.getTokenBalance(token, baseUrl, params.mode), apiKeyRecoveryDeadline, params.signal
       ).catch(error => {
-        if (error instanceof ProviderPrewriteError) return error;
+        if (isProviderPrewriteError(error)) return error;
         throw error;
       });
-      if (balance instanceof ProviderPrewriteError) {
+      if (isProviderPrewriteError(balance)) {
         return this._handleErrorResponse(params, token, -1, undefined, undefined, retryCount, undefined, balance);
       }
       throwIfFundingAborted(params.signal);
       checkedApiKeyBalance = balance?.value;
       if (!balance || Date.now() >= apiKeyRecoveryDeadline) {
-        this._log("WARN", `[RoutstrClient] API key recovery balance check timed out for ${baseUrl}; continuing failover`);
+        this._log(params.logger, "WARN", `[RoutstrClient] API key recovery balance check timed out for ${baseUrl}; continuing failover`);
         tryNextProvider = true;
       } else if (balance.value.isInvalidApiKey) {
         if (this.storageAdapter.getApiKey(baseUrl)?.key === token) {
-          this._removeApiKeyUnlessRefundPending(baseUrl);
+          this._removeApiKeyUnlessRefundPending(baseUrl, params.logger);
         }
         tryNextProvider = true;
       }
@@ -2682,29 +2730,29 @@ export class RoutstrClient {
       !(upstreamRequestError ||
         upstream?.headers["x-routstr-error-scope"] === "upstream")
     ) {
-      this._log(
+      this._log(params.logger,
         "DEBUG",
         `[RoutstrClient] _handleErrorResponse: Status ${status} (${status === 429 ? "rate limited" : "auth/server error"}), attempting refund for ${baseUrl}`
       );
-      this._log(
+      this._log(params.logger,
         "DEBUG",
         `[RoutstrClient] _handleErrorResponse: Attempting API key refund for ${baseUrl}, key=${REDACTED_CREDENTIAL}`
       );
       throwIfFundingAborted(params.signal);
       const deadline = apiKeyRecoveryDeadline ?? Date.now() + API_KEY_RECOVERY_WAIT_MS;
       const latestBalanceInfo = checkedApiKeyBalance ?? (await awaitUntilDeadline(
-        this.balanceManager.getTokenBalance(token, baseUrl), deadline, params.signal
+        this.balanceManager.getTokenBalance(token, baseUrl, params.mode), deadline, params.signal
       ).then(result => result?.value).catch(error => {
-        if (error instanceof ProviderPrewriteError) return error;
+        if (isProviderPrewriteError(error)) return error;
         throw error;
       }));
-      if (latestBalanceInfo instanceof ProviderPrewriteError) {
+      if (isProviderPrewriteError(latestBalanceInfo)) {
         return this._handleErrorResponse(params, token, -1, undefined, undefined, retryCount, undefined, latestBalanceInfo);
       }
       throwIfFundingAborted(params.signal);
       let refundResult: Awaited<ReturnType<BalanceManager["refundApiKey"]>> | undefined;
       if (latestBalanceInfo && Date.now() < deadline) {
-        this._log(
+        this._log(params.logger,
           "DEBUG",
           `[RoutstrClient] _handleErrorResponse: Initial API key balance: ${latestBalanceInfo.amount}`
         );
@@ -2713,6 +2761,7 @@ export class RoutstrClient {
         // Once started, BalanceManager owns redemption and identity-guarded
         // cleanup. The deadline and abort only stop the caller from awaiting it.
         const refund = this.balanceManager.refundApiKey({
+          mode: params.mode,
           mintUrl,
           baseUrl,
           apiKey: token,
@@ -2722,10 +2771,10 @@ export class RoutstrClient {
           return result;
         });
         const refunded = await awaitUntilDeadline(refund, deadline, params.signal).catch(error => {
-          if (error instanceof ProviderPrewriteError) return error;
+          if (isProviderPrewriteError(error)) return error;
           throw error;
         });
-        if (refunded instanceof ProviderPrewriteError) {
+        if (isProviderPrewriteError(refunded)) {
           return this._handleErrorResponse(params, token, -1, undefined, undefined, retryCount, undefined, refunded);
         }
         refundResult = refunded?.value;
@@ -2733,10 +2782,10 @@ export class RoutstrClient {
       }
       if (!refundResult) {
         tryNextProvider = true;
-        this._log("WARN", `[RoutstrClient] API key recovery wait timed out for ${baseUrl}; continuing failover`);
+        this._log(params.logger, "WARN", `[RoutstrClient] API key recovery wait timed out for ${baseUrl}; continuing failover`);
       } else {
         if (refundResult.success) recoverySucceeded = true;
-        this._log(
+        this._log(params.logger,
           "DEBUG",
           `[RoutstrClient] _handleErrorResponse: API key refund result: success=${refundResult.success}, message=${refundResult.message}`
         );
@@ -2753,7 +2802,7 @@ export class RoutstrClient {
           // provider refusing to refund a key with ongoing requests, is a
           // transient refund skip. Preserve the key for a later sweep and
           // continue provider failover instead of aborting this request.
-          this._log(
+          this._log(params.logger,
             "WARN",
             `[RoutstrClient] _handleErrorResponse: Refund skipped for ${baseUrl} (transient: ${refundResult.message}); failing over to next provider`
           );
@@ -2765,7 +2814,7 @@ export class RoutstrClient {
           // (a timeout or a lost response). The key is quarantined from
           // funding and a later sweep can reclaim the payout, so fail over
           // instead of turning a recoverable refund into a hard error.
-          this._log(
+          this._log(params.logger,
             "WARN",
             `[RoutstrClient] _handleErrorResponse: Refund outcome for ${baseUrl} is unresolved (${refundResult.message ?? "unknown"}); preserving key for sweep and failing over`
           );
@@ -2774,13 +2823,13 @@ export class RoutstrClient {
           // The upstream /v1/wallet/refund endpoint itself returned a server
           // error. The sats are still on the key and will be reclaimed by a
           // later refund sweep, so fail over instead of aborting.
-          this._log(
+          this._log(params.logger,
             "WARN",
             `[RoutstrClient] _handleErrorResponse: Refund endpoint returned ${refundResult.status} for ${baseUrl}; leaving key for sweep and failing over to next provider`
           );
           tryNextProvider = true;
         } else if (handledRedemptionError) {
-          this._log(
+          this._log(params.logger,
             "WARN",
             `[RoutstrClient] _handleErrorResponse: API key recovery failed for structured redemption error; preserving key and trying provider failover`
           );
@@ -2811,14 +2860,14 @@ export class RoutstrClient {
       // key that failed, never a replacement key swapped in meanwhile.
       const storedApiKey = this.storageAdapter.getApiKey(baseUrl);
       if (storedApiKey?.key === params.token) {
-        if (this._removeApiKeyUnlessRefundPending(baseUrl)) {
-          this._log(
+        if (this._removeApiKeyUnlessRefundPending(baseUrl, params.logger)) {
+          this._log(params.logger,
             "WARN",
             `[RoutstrClient] _handleErrorResponse: Removed unusable API key for ${baseUrl} (type=${parsedError.type} code=${parsedError.code})`
           );
         }
       } else if (storedApiKey) {
-        this._log(
+        this._log(params.logger,
           "DEBUG",
           `[RoutstrClient] _handleErrorResponse: preserving replacement API key for ${baseUrl}; unusable response belongs to an older key`
         );
@@ -2861,7 +2910,7 @@ export class RoutstrClient {
         // the provider's HTTP transport is down. Keep the existing cooldown.
         this.providerManager.markFailed(baseUrl, failReason, cooldownScope.modelId, cooldownScope.modelPath);
       }
-      this._log(
+      this._log(params.logger,
         "DEBUG",
         `[RoutstrClient] _handleErrorResponse: Marked ${
           cooldownScope.modelPath
@@ -2877,7 +2926,7 @@ export class RoutstrClient {
     if (unknownPathError && !selectedModel) {
       const response = this._upstreamErrorResponse(upstream, responseBody, baseUrl);
       if (response) {
-        this._log(
+        this._log(params.logger,
           "WARN",
           `[RoutstrClient] _handleErrorResponse: unknown path 404 from ${baseUrl} (${parsedError.message}); not cooling down or failing over`
         );
@@ -2945,14 +2994,14 @@ export class RoutstrClient {
       // another node is exactly what the caller asked us not to do, so a
       // failed request stays put regardless of the error type. (Retries
       // against the same provider — topups, mint fallback — still happen.)
-      this._log(
+      this._log(params.logger,
         "DEBUG",
         `[RoutstrClient] _handleErrorResponse: not failing over, request is pinned to provider ${baseUrl}`
       );
       nextProvider = null;
     } else if (pinnedModelPath) {
       if (!params.autoModelPath) {
-        this._log(
+        this._log(params.logger,
           "DEBUG",
           `[RoutstrClient] _handleErrorResponse: not failing over, request is pinned to a model path (${pinnedModelPath})`
         );
@@ -2981,7 +3030,7 @@ export class RoutstrClient {
               ...((providerWideFailure || providerMintBalance)
                 ? { excludeBaseUrl: baseUrl } : {}),
               acceptableMintUrls: fundedMintUrlsForFailover,
-              ...this._enclavaRankingOptions(params.teeRequired),
+              ...this._enclavaRankingOptions(params.mode),
             }
           );
         const next = ranking[0];
@@ -2989,7 +3038,7 @@ export class RoutstrClient {
         nextModelPathSelector = next?.selector;
         nextModelPathPricing = next?.satsPricing ?? undefined;
         if (nextProvider) {
-          this._log(
+          this._log(params.logger,
             "DEBUG",
             `[RoutstrClient] _handleErrorResponse: auto-pinned request failing over to next model-path route: ${nextProvider} (${nextModelPathSelector})`
           );
@@ -3006,7 +3055,7 @@ export class RoutstrClient {
             baseUrl,
             failures.attemptedProviders,
             fundedMintUrlsForFailover,
-            params.teeRequired
+            params.mode
           );
           if (nextProvider && failures.attemptedProviders.has(nextProvider)) {
             nextProvider = null;
@@ -3015,7 +3064,7 @@ export class RoutstrClient {
           nextModelPathPricing = undefined;
           if (nextProvider) {
             dropModelPathPin = true;
-            this._log(
+            this._log(params.logger,
               "WARN",
               `[RoutstrClient] _handleErrorResponse: no model-path route left for ${failoverModelId}; failing over unpinned to ${nextProvider}`
             );
@@ -3028,7 +3077,7 @@ export class RoutstrClient {
         baseUrl,
         failures.attemptedProviders,
         fundedMintUrlsForFailover,
-        params.teeRequired
+        params.mode
       );
     }
 
@@ -3047,9 +3096,9 @@ export class RoutstrClient {
       let newRequiredSats = params.requiredSats;
 
       while (nextProvider) {
-        this._requireEnclavaProvider(nextProvider, params.teeRequired);
+        this._assertModeAllowsProvider(nextProvider, params.mode);
         throwIfFundingAborted(params.signal);
-        this._log(
+        this._log(params.logger,
           "DEBUG",
           `[RoutstrClient] _handleErrorResponse: Failing over to next provider: ${nextProvider}, model: ${failoverModelId}`
         );
@@ -3088,14 +3137,14 @@ export class RoutstrClient {
           );
 
         if (params.tinfoilEnabled) {
-          this._log(
+          this._log(params.logger,
             "DEBUG",
             `[RoutstrClient] _handleErrorResponse: Attesting Tinfoil failover provider ${nextProvider} before spend`
           );
           await prepareTinfoilClient({ baseUrl: nextProvider });
         }
 
-        this._log(
+        this._log(params.logger,
           "DEBUG",
           `[RoutstrClient] _handleErrorResponse: Creating new token for failover provider ${nextProvider}, required sats: ${newRequiredSats}`
         );
@@ -3103,8 +3152,9 @@ export class RoutstrClient {
         // provider may successfully handle the same mint, so do not carry the
         // previous provider's rejection into cross-provider failover.
         try {
-          await this._assertFundingReady(nextProvider, params.signal);
+          await this._assertFundingReady(nextProvider, params.mode, params.signal);
           spendResult = await this._spendToken({
+            logger: params.logger, mode: params.mode,
             mintUrl,
             signal: params.signal,
             amount: newRequiredSats,
@@ -3113,9 +3163,8 @@ export class RoutstrClient {
           break;
         } catch (error) {
           throwIfFundingAborted(params.signal);
-          if (error instanceof ProviderMintBalanceError || error instanceof RefundPendingKeyError || error instanceof ProviderPrewriteError || error instanceof EnclavaDepositCapError) {
-            if (error instanceof EnclavaDepositCapError) depositCapError ??= error;
-            if (error instanceof ProviderPrewriteError) {
+          if (isProviderMintBalanceError(error) || isRefundPendingKeyError(error) || isProviderPrewriteError(error)) {
+            if (isProviderPrewriteError(error)) {
               prewriteError ??= error;
               this.providerManager.markFailed(nextProvider, error.name);
             }
@@ -3124,11 +3173,11 @@ export class RoutstrClient {
             if (params.pinnedProvider || (pinnedModelPath && !params.autoModelPath)) {
               throw error;
             }
-            this._log(
+            this._log(params.logger,
               "WARN",
               `[RoutstrClient] _handleErrorResponse: ${error.name} on ${nextProvider}; trying another provider`
             );
-            if (error instanceof ProviderMintBalanceError) providerMintBalance ??= error;
+            if (isProviderMintBalanceError(error)) providerMintBalance ??= error;
             attemptedForSpend.add(nextProvider);
             failures.attemptedProviders.add(nextProvider);
             failures.providerWideExclusions.add(nextProvider);
@@ -3143,7 +3192,7 @@ export class RoutstrClient {
                   excludeBaseUrls: attemptedForSpend,
                   excludeModelPaths: tried,
                   acceptableMintUrls: fundedMintUrlsForFailover,
-                  ...this._enclavaRankingOptions(params.teeRequired),
+                  ...this._enclavaRankingOptions(params.mode),
                 }
               );
               nextProvider = next?.baseUrl ?? null;
@@ -3158,7 +3207,7 @@ export class RoutstrClient {
                   baseUrl,
                   attemptedForSpend,
                   fundedMintUrlsForFailover,
-                  params.teeRequired
+                  params.mode
                 );
                 if (nextProvider && attemptedForSpend.has(nextProvider)) {
                   nextProvider = null;
@@ -3176,7 +3225,7 @@ export class RoutstrClient {
               baseUrl,
               attemptedForSpend,
               fundedMintUrlsForFailover,
-              params.teeRequired
+              params.mode
             );
             if (nextProvider && attemptedForSpend.has(nextProvider)) {
               nextProvider = null;
@@ -3296,7 +3345,6 @@ export class RoutstrClient {
     if (prewriteError) throw prewriteError;
 
     if (providerMintBalance) throw providerMintBalance;
-    if (depositCapError) throw depositCapError;
 
     if (insufficientBalance) throw insufficientBalance;
 
@@ -3519,6 +3567,9 @@ export class RoutstrClient {
    * Handle post-response balance update for API-key settlement.
    */
   private async _handlePostResponseBalanceUpdate(params: {
+    sessionId?: string;
+    mode: EnclavaMode;
+    logger?: SdkLogger;
     token: string;
     baseUrl: string;
     response?: Response;
@@ -3527,7 +3578,7 @@ export class RoutstrClient {
     responseBody?: unknown;
     modelId?: string;
     usage?: UsageTrackingData;
-    requestId?: string;
+    lifecycleRequestId?: string;
     clientApiKey?: string;
   }): Promise<number> {
     const {
@@ -3537,7 +3588,7 @@ export class RoutstrClient {
       responseBody,
       modelId,
       usage,
-      requestId,
+      lifecycleRequestId,
       clientApiKey,
     } = params;
 
@@ -3553,9 +3604,9 @@ export class RoutstrClient {
     try {
       const latestBalanceInfo = await this.balanceManager.getTokenBalance(
         token,
-        baseUrl
+        baseUrl, params.mode
       );
-      this._log(
+      this._log(params.logger,
         "DEBUG",
         "LATEST Balance",
         latestBalanceInfo.amount,
@@ -3584,10 +3635,11 @@ export class RoutstrClient {
         this.storageAdapter.touchApiKeyLastUsed(baseUrl);
       }
     } catch (e) {
-      this._log("WARN", "Could not get updated API key balance:", e);
+      this._log(params.logger, "WARN", "Could not get updated API key balance:", e);
     }
 
     await this._trackResponseUsage({
+      sessionId: params.sessionId,
       token,
       baseUrl,
       response,
@@ -3595,7 +3647,7 @@ export class RoutstrClient {
       modelId,
       satsSpent,
       usage,
-      requestId,
+      lifecycleRequestId,
       clientApiKey,
     });
 
@@ -3603,6 +3655,7 @@ export class RoutstrClient {
   }
 
   private async _trackResponseUsage(params: {
+    sessionId?: string;
     token: string;
     baseUrl: string;
     response?: Response;
@@ -3611,7 +3664,7 @@ export class RoutstrClient {
     modelId?: string;
     satsSpent: number;
     usage?: UsageTrackingData;
-    requestId?: string;
+    lifecycleRequestId?: string;
     clientApiKey?: string;
   }): Promise<void> {
     const {
@@ -3622,7 +3675,7 @@ export class RoutstrClient {
       modelId,
       satsSpent,
       usage: providedUsage,
-      requestId: providedRequestId,
+      lifecycleRequestId,
       clientApiKey,
     } = params;
 
@@ -3632,8 +3685,8 @@ export class RoutstrClient {
 
     try {
       let usage = providedUsage;
-      let requestId = providedRequestId;
       let upstreamResponseId = (response as RoutstrResponse).upstreamResponseId;
+      let requestId = lifecycleRequestId ?? upstreamResponseId;
 
       if (!usage || !upstreamResponseId) {
         const contentType = response.headers.get("content-type") || "";
@@ -3709,16 +3762,15 @@ export class RoutstrClient {
         (client) => client.apiKey === matchKey
       );
 
-      const entryId =
-        finalRequestId === "unknown"
-          ? `req-${Date.now()}-${modelId}`
-          : finalRequestId;
+      // Provider IDs are correlation data, not unique keys for local usage.
+      const entryId = lifecycleRequestId ?? globalThis.crypto.randomUUID();
 
       const usageTracking =
         this.usageTrackingDriver ?? getDefaultUsageTrackingDriver();
 
       const entry = {
         id: entryId,
+        ...(params.sessionId ? { sessionId: params.sessionId } : {}),
         timestamp: Date.now(),
         modelId,
         baseUrl,
@@ -3777,6 +3829,8 @@ export class RoutstrClient {
    * typed prewrite appraisal failure or unresolved transfer.
    */
   private async _topUpIfNeeded(snapshot: {
+    mode: EnclavaMode;
+    logger?: SdkLogger;
     token: string;
     baseUrl: string;
     mintUrl: string;
@@ -3807,9 +3861,9 @@ export class RoutstrClient {
     const targetSats = snapshot.requiredSats * TOPUP_MARGIN;
     if (snapshotAvailableSats >= targetSats) return;
 
-    const key = providerKey(snapshot.baseUrl, snapshot.token);
-    const mustWait = this.isEnclavaProvider(snapshot.baseUrl) || snapshotAvailableSats < snapshot.requiredSats;
-    this._log(
+    const key = JSON.stringify([snapshot.mode, snapshot.baseUrl, snapshot.token]);
+    const mustWait = this.treatAsTee(snapshot.baseUrl, snapshot.mode) || snapshotAvailableSats < snapshot.requiredSats;
+    this._log(snapshot.logger,
       "DEBUG",
       `[RoutstrClient] _topUpIfNeeded: snapshot available=${snapshotAvailableSats} sat, reserved=${snapshotReservedSats} sat < target=${targetSats} sat (required=${snapshot.requiredSats} x ${TOPUP_MARGIN}) for ${snapshot.baseUrl}; ${mustWait ? "awaiting topup" : "spinning off background topup"}`
     );
@@ -3822,8 +3876,8 @@ export class RoutstrClient {
       try {
         await topup;
       } catch (e) {
-        if (e instanceof ProviderPrewriteError || e instanceof ProviderTopUpUnresolvedError) throw e;
-        this._log(
+        if (isProviderPrewriteError(e) || isProviderTopUpUnresolvedError(e)) throw e;
+        this._log(snapshot.logger,
           "WARN",
           `[RoutstrClient] _topUpIfNeeded: topup crashed for ${snapshot.baseUrl}`,
           e
@@ -3831,7 +3885,7 @@ export class RoutstrClient {
       }
     } else {
       void topup.catch((e: unknown) => {
-        this._log(
+        this._log(snapshot.logger,
           "WARN",
           `[RoutstrClient] _topUpIfNeeded: background topup crashed for ${snapshot.baseUrl}`,
           e
@@ -3847,6 +3901,8 @@ export class RoutstrClient {
    * Typed prewrite/cancellation and unresolved financial state must surface.
    */
   private async _runProactiveTopup(snapshot: {
+    mode: EnclavaMode;
+    logger?: SdkLogger;
     token: string;
     baseUrl: string;
     mintUrl: string;
@@ -3859,7 +3915,7 @@ export class RoutstrClient {
     throwIfFundingAborted(snapshot.signal);
     try {
       return await this._ensureProviderBalance({
-        signal: snapshot.signal,
+        mode: snapshot.mode, signal: snapshot.signal,
         mintUrl: snapshot.mintUrl,
         baseUrl: snapshot.baseUrl,
         token: snapshot.token,
@@ -3871,8 +3927,8 @@ export class RoutstrClient {
     } catch (e) {
       // Preserve explicit pre-send cancellation for _topUpOnce's live-newcomer
       // retry. Financial work that started reports its settlement result instead.
-      if (e instanceof ProviderPrewriteError || e instanceof ProviderTopUpUnresolvedError || (e as Error)?.name === "AbortError") throw e;
-      this._log(
+      if (isProviderPrewriteError(e) || isProviderTopUpUnresolvedError(e) || (e as Error)?.name === "AbortError") throw e;
+      this._log(snapshot.logger,
         "WARN",
         `[RoutstrClient] _runProactiveTopup: failed for ${snapshot.baseUrl}`,
         e
@@ -3884,10 +3940,9 @@ export class RoutstrClient {
     }
   }
 
-  private async _ensureProviderBalance(options: Parameters<BalanceManager["ensureBalance"]>[0]): Promise<TopUpResult> {
-    await this._assertFundingReady(options.baseUrl, options.signal);
-    const maxDepositSats = this._maxProviderDeposit(options.baseUrl);
-    return this.balanceManager.ensureBalance(maxDepositSats === undefined ? options : { ...options, maxDepositSats });
+  private async _ensureProviderBalance(options: Parameters<BalanceManager["ensureBalance"]>[0] & { mode: EnclavaMode }): Promise<TopUpResult> {
+    await this._assertFundingReady(options.baseUrl, options.mode, options.signal);
+    return this.balanceManager.ensureBalance(options);
   }
 
   /**
@@ -3926,19 +3981,16 @@ export class RoutstrClient {
     return awaitWithAbort(entry.promise, signal);
   }
 
-  private _bootstrapDepositAmount(baseUrl: string, requiredSats: number): number {
-    const amount = Math.max(Math.ceil(requiredSats * TOPUP_MARGIN), MIN_DEPOSIT_SATS);
-    const maxDeposit = this._maxProviderDeposit(baseUrl);
-    if (maxDeposit !== undefined && (!Number.isFinite(amount) || amount > maxDeposit)) {
-      throw new EnclavaDepositCapError(maxDeposit);
-    }
-    return amount;
+  private _bootstrapDepositAmount(requiredSats: number): number {
+    return Math.max(Math.ceil(requiredSats * TOPUP_MARGIN), MIN_DEPOSIT_SATS);
   }
 
   /**
    * Spend a token using CashuSpender with standardized error handling
    */
   private async _spendToken(params: {
+    mode: EnclavaMode;
+    logger?: SdkLogger;
     mintUrl: string;
     amount: number;
     baseUrl: string;
@@ -3955,7 +4007,7 @@ export class RoutstrClient {
     throwIfFundingAborted(params.signal);
     const { mintUrl, amount, baseUrl, excludeMints = [] } = params;
 
-    this._log(
+    this._log(params.logger,
       "DEBUG",
       `[RoutstrClient] _spendToken: amount=${amount}, baseUrl=${baseUrl}, mintUrl=${mintUrl}`
     );
@@ -3977,12 +4029,12 @@ export class RoutstrClient {
       const probedKey = parentApiKey.key;
       let invalid = false;
       try {
-        const balanceInfo = await this.balanceManager.getTokenBalance(probedKey, baseUrl);
+        const balanceInfo = await this.balanceManager.getTokenBalance(probedKey, baseUrl, params.mode);
         invalid = balanceInfo.isInvalidApiKey === true;
       } catch (e) {
         throwIfFundingAborted(params.signal);
-        if (e instanceof ProviderPrewriteError) throw e;
-        this._log(
+        if (isProviderPrewriteError(e)) throw e;
+        this._log(params.logger,
           "WARN",
           "Could not validate existing API key before reuse, keeping it:",
           e
@@ -3995,7 +4047,7 @@ export class RoutstrClient {
           if (this.balanceManager.isApiKeyRefundPending(baseUrl, probedKey)) {
             throw new RefundPendingKeyError(baseUrl);
           }
-          this._log(
+          this._log(params.logger,
             "DEBUG",
             `[RoutstrClient] _spendToken: Stored bootstrap API key for ${baseUrl} is dead (proofs already spent), removing and recreating`
           );
@@ -4008,12 +4060,13 @@ export class RoutstrClient {
     throwIfFundingAborted(params.signal);
     if (!parentApiKey) {
       this.balanceManager.assertNoUnresolvedTopUp(baseUrl);
-      this._log(
+      this._log(params.logger,
         "DEBUG",
         `[RoutstrClient] _spendToken: No existing API key for ${baseUrl}, creating new one via Cashu`
       );
-      const initialAmount = this._bootstrapDepositAmount(baseUrl, amount);
+      const initialAmount = this._bootstrapDepositAmount(amount);
       const spendResult = await this.cashuSpender.spend({
+        enclavaMode: params.mode,
         mintUrl: mintUrl,
         amount: initialAmount,
         baseUrl,
@@ -4024,7 +4077,7 @@ export class RoutstrClient {
       selectedMintUrl = spendResult.selectedMintUrl;
 
       if (!spendResult.token) {
-        this._log(
+        this._log(params.logger,
           "ERROR",
           `[RoutstrClient] _spendToken: Failed to create Cashu token for API key creation, error:`,
           spendResult.error
@@ -4033,13 +4086,13 @@ export class RoutstrClient {
           `[RoutstrClient] _spendToken: Failed to create Cashu token for API key creation, error: ${spendResult.error}`
         );
       } else {
-        this._log(
+        this._log(params.logger,
           "DEBUG",
           `[RoutstrClient] _spendToken: Cashu token created, token=${REDACTED_CREDENTIAL}`
         );
       }
 
-      this._log(
+      this._log(params.logger,
         "DEBUG",
         `[RoutstrClient] _spendToken: Created API key for ${baseUrl}, key=${REDACTED_CREDENTIAL}, balance: ${spendResult.balance}`
       );
@@ -4060,17 +4113,17 @@ export class RoutstrClient {
           );
           if (receiveResult.success) {
             this.storageAdapter.removeXcashuToken(baseUrl, spendResult.token);
-            this._log(
+            this._log(params.logger,
               "DEBUG",
               `[RoutstrClient] _handleErrorResponse: Token restored successfully, amount=${receiveResult.amount}`
             );
           } else {
-            this._log(
+            this._log(params.logger,
               "DEBUG",
               `[RoutstrClient] _handleErrorResponse: Token restore failed: ${receiveResult.message}`
             );
           }
-          this._log(
+          this._log(params.logger,
             "DEBUG",
             `[RoutstrClient] _spendToken: API key already exists for ${baseUrl}, using existing key`
           );
@@ -4105,7 +4158,7 @@ export class RoutstrClient {
         this.storageAdapter.removeXcashuToken(baseUrl, spendResult.token);
       }
     } else {
-      this._log(
+      this._log(params.logger,
         "DEBUG",
         `[RoutstrClient] _spendToken: Using existing API key for ${baseUrl}, key=${REDACTED_CREDENTIAL}`
       );
@@ -4137,7 +4190,7 @@ export class RoutstrClient {
       try {
         const balanceInfo = await this.balanceManager.getTokenBalance(
           parentApiKey.key,
-          baseUrl
+          baseUrl, params.mode
         );
         tokenBalance = balanceInfo.amount;
         tokenReserved = balanceInfo.reserved;
@@ -4154,12 +4207,12 @@ export class RoutstrClient {
         );
       } catch (e) {
         throwIfFundingAborted(params.signal);
-        if (e instanceof ProviderPrewriteError) throw e;
-        this._log("WARN", "Could not get initial API key balance:", e);
+        if (isProviderPrewriteError(e)) throw e;
+        this._log(params.logger, "WARN", "Could not get initial API key balance:", e);
       }
     }
 
-    this._log(
+    this._log(params.logger,
       "DEBUG",
       `[RoutstrClient] _spendToken: Returning token with balance=${tokenBalance}, reserved=${tokenReserved} ${tokenBalanceUnit}`
     );
@@ -4204,13 +4257,13 @@ export class RoutstrClient {
    *
    * Returns true when the key was removed.
    */
-  private _removeApiKeyUnlessRefundPending(baseUrl: string): boolean {
+  private _removeApiKeyUnlessRefundPending(baseUrl: string, logger?: SdkLogger): boolean {
     const stored = this.storageAdapter.getApiKey(baseUrl);
     if (
       stored &&
       this.balanceManager.isApiKeyRefundPending(baseUrl, stored.key)
     ) {
-      this._log(
+      this._log(logger,
         "WARN",
         `[RoutstrClient] Keeping API key for ${baseUrl}: a refund for it is unresolved; removing it would strand the payout`
       );

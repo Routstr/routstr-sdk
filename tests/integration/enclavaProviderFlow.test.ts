@@ -8,7 +8,7 @@ import { of } from "rxjs";
 import { afterEach, expect, it, vi } from "vitest";
 import { ENCLAVA_PROOF_BUNDLE_MEDIA_TYPE, ENCLAVA_PROOF_BUNDLE_PATH, type EnclavaAppraiseInput } from "../../client/EnclavaAttest";
 import { noopLogger } from "../../core/types";
-import { ModelManager, NodeRoutstrClient } from "../../node";
+import { createEnclavaTransport, ModelManager, RoutstrClient } from "../../node";
 import { createDiscoveryAdapterFromStore, createMemoryDriver, createSdkStore, createStorageAdapterFromStore } from "../../storage";
 import { createMemoryUsageTrackingDriver } from "../../storage/usageTracking/memory";
 import type { WalletAdapter } from "../../wallet/interfaces";
@@ -155,14 +155,18 @@ async function setup(failProof?: number, refreshOnProof?: number, ttlMs = 30_000
     return proofs.length === failProof ? { ...outcome, verdict: "FAIL" as const } : outcome;
   };
   const usage = createMemoryUsageTrackingDriver();
-  const client = new NodeRoutstrClient(wallet, storage, discovery, "min", "apikeys", {
-    modelManager, logger: noopLogger, sdkStore: store, usageTrackingDriver: usage, enclavaMaxDepositSats: 30,
-    enclava: [{ coordinate, origin, releasePubkey: getPublicKey(releaseKey), imageRepository, policy, appraiser, ca: cert, ttlMs }],
+  const transport = createEnclavaTransport({
+    pins: [{ coordinate, origin, releasePubkey: getPublicKey(releaseKey), imageRepository, policy, appraiser, ca: cert, ttlMs }],
+    modelManager, discoveryAdapter: discovery,
+  });
+  const client = new RoutstrClient(wallet, storage, discovery, "min", "apikeys", {
+    logger: noopLogger, sdkStore: store, usageTrackingDriver: usage,
+    enclava: { mode: "required", transport },
   });
   const ambient = vi.fn(async () => { throw new Error("Unexpected ambient HTTP in loopback flow"); });
   vi.stubGlobal("fetch", ambient);
   const route = () => client.routeRequest({ baseUrl, mintUrl, path: inferencePath, method: "POST", modelId,
-    pinnedProvider: true, teeRequired: true, body: { model: modelId, messages: [{ role: "user", content: prompt }] } });
+    pinnedProvider: true, body: { model: modelId, messages: [{ role: "user", content: prompt }] } });
   return { setInferenceReply: (reply: (res: ServerResponse) => void) => { inferenceReply = reply; },
     client, storage, baseUrl, usage, paid, proofs, appraised, httpBytes, certBySocket, ambient, route, sendToken, receiveToken, eventStore, modelManager, withdrawal, coordinate, origin };
 }
@@ -264,7 +268,7 @@ it.each(["idle", "caller"] as const)("preserves a pinned SSE %s abort and only r
   const markFailed = vi.spyOn(t.client.getProviderManager(), "markFailed");
   const controller = new AbortController();
   const response = await t.client.routeRequest({ baseUrl: t.baseUrl, mintUrl, modelId, path: inferencePath, method: "POST",
-    body: { model: modelId, stream: true }, teeRequired: true, pinnedProvider: true,
+    body: { model: modelId, stream: true }, pinnedProvider: true,
     signal: controller.signal, deadlines: { idleMs: 150 } });
   const reader = response.body!.getReader();
   expect(new TextDecoder().decode((await reader.read()).value)).toBe("data: {}\n\n");

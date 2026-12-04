@@ -593,7 +593,7 @@ describe("reserved-balance inference waits", () => {
     responses.push(result);
     expect(result).toBe(response);
     expect(routeRequest).toHaveBeenCalledOnce();
-    expect(routeRequest).toHaveBeenCalledWith(expect.objectContaining({ reservedBalanceWaitMs }));
+    expect(routeRequest).toHaveBeenCalledWith(expect.objectContaining({ reservedBalanceWaitMs }), undefined);
   });
 
   it("keeps one absolute deadline across multiple reservation retry races", async () => {

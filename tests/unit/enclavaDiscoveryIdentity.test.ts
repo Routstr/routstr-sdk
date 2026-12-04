@@ -3,8 +3,9 @@ import { EventStore } from "applesauce-core";
 import { finalizeEvent, getPublicKey, type Filter, type NostrEvent } from "applesauce-core/helpers";
 import { of } from "rxjs";
 import { RoutstrClient } from "../../client/RoutstrClient";
+import { isProviderPrewriteError } from "../../client/ProviderFetch";
 import { noopLogger } from "../../core/types";
-import { NodeRoutstrClient, ModelManager, type EnclavaProviderPin } from "../../node";
+import { checkEnclavaPinIdentity, createEnclavaTransport, ModelManager, type EnclavaProviderPin } from "../../node";
 import { createDiscoveryAdapterFromStore, createMemoryDriver, createSdkStore, createStorageAdapterFromStore } from "../../storage";
 import type { WalletAdapter } from "../../wallet/interfaces";
 
@@ -58,11 +59,6 @@ const pin: EnclavaProviderPin = {
   appraiser: async () => { throw new Error("Tests must not connect to the provider"); },
 };
 
-class TestClient extends NodeRoutstrClient {
-  fetchFor(baseUrl: string) { return this.providerFetch(baseUrl); }
-  ready(baseUrl: string) { return this.assertEnclavaReady(baseUrl); }
-}
-
 async function setup(inStore: NostrEvent[] = [], register = true) {
   const { store, hydrate } = createSdkStore({ driver: createMemoryDriver() });
   await hydrate;
@@ -79,18 +75,45 @@ async function setup(inStore: NostrEvent[] = [], register = true) {
     getMintUnits: () => ({ "https://mint.invalid": "sat" }), getActiveMintUrl: () => "https://mint.invalid",
     sendToken, receiveToken: async () => ({ success: false, amount: 0, unit: "sat" }),
   };
-  const options = { enclava: [pin], modelManager: manager, logger: noopLogger };
-  const client = new TestClient(wallet, storage, discovery, "min", "apikeys", options);
-  return { discovery, eventStore, manager, client, wallet, storage, options, config, sendToken };
+  const transport = createEnclavaTransport({ pins: [pin], modelManager: manager, discoveryAdapter: discovery });
+  const client = new RoutstrClient(wallet, storage, discovery, "min", "apikeys", { logger: noopLogger, enclava: { transport } });
+  return { discovery, eventStore, manager, client, transport, wallet, storage, sendToken };
 }
 
 afterEach(() => { relay.queries.length = 0; relay.events.length = 0; });
 
 describe("Enclava discovery/client identity", () => {
+  it("checks a pin using only stored signed evidence", async () => {
+    const good = release();
+    const wrongSigner = release(digest, other);
+    const wrongDigest = release(`sha256:${"a".repeat(64)}`);
+    const cases = [
+      [undefined, "ENCLAVA_IDENTITY_UNAVAILABLE"],
+      [wrongSigner, "ENCLAVA_IDENTITY_MISMATCH"],
+      [wrongDigest, "ENCLAVA_POLICY_MISMATCH"],
+      [good, undefined],
+    ] as const;
+    for (const [signedRelease, code] of cases) {
+      const { manager } = await setup(signedRelease ? [signedRelease, announce(signedRelease), review(author)] : []);
+      expect(checkEnclavaPinIdentity(manager, pin)).toEqual(code
+        ? { ok: false, origin, code, reason: expect.stringContaining(origin) }
+        : { ok: true, origin, imageDigest: digest });
+    }
+    expect(relay.queries).toEqual([]);
+  });
+
+  it("returns a reason instead of throwing for a malformed policy", async () => {
+    const { manager } = await setup();
+    expect(checkEnclavaPinIdentity(manager, { ...pin, policy: "not JSON" })).toMatchObject({
+      ok: false, origin, code: "ENCLAVA_IDENTITY_UNAVAILABLE", reason: expect.stringMatching(/JSON/i),
+    });
+    expect(relay.queries).toEqual([]);
+  });
+
   it("fails closed before funding when cold, then permits a warm identity without relays", async () => {
-    const { client, manager, sendToken } = await setup();
+    const { client, manager, sendToken, transport } = await setup();
     await expect(client.routeRequest({ baseUrl: origin, path: "/v1/chat/completions", method: "POST",
-      mintUrl: "https://mint.invalid", body: {}, teeRequired: true, pinnedProvider: true,
+      mintUrl: "https://mint.invalid", body: {}, pinnedProvider: true,
     })).rejects.toThrow(/identity is not ready/i);
     expect(sendToken).not.toHaveBeenCalled();
     expect(relay.queries).toEqual([]);
@@ -102,33 +125,33 @@ describe("Enclava discovery/client identity", () => {
     relay.queries.length = 0;
     relay.events.length = 0;
     expect(manager.readEnclavaIdentity(coordinate, origin).release.id).toBe(signedRelease.id);
-    await client.ready(`${origin}/some-prefix/`);
-    expect(client.supportsEnclavaProvider(`${origin}/some-prefix/`)).toBe(true);
-    expect(client.fetchFor(origin)).toBe(client.fetchFor(`${origin}/some-prefix/`));
+    await transport.assertReady(`${origin}/some-prefix/`, "auto");
+    expect(client.isEnclavaPinned(`${origin}/some-prefix/`)).toBe(true);
+    expect(transport.fetch(origin, "auto")).toBe(transport.fetch(`${origin}/some-prefix/`, "auto"));
     expect(relay.queries).toEqual([]);
   });
 
   it("uses preloaded shared state and rejects a newly referenced release until it is loaded", async () => {
     const initial = release();
     const next = release(`sha256:${"a".repeat(64)}`);
-    const { client, eventStore } = await setup([initial, announce(initial), review(author)]);
-    await expect(client.ready(origin)).resolves.toBeUndefined();
+    const { client, eventStore, transport } = await setup([initial, announce(initial), review(author)]);
+    await expect(transport.assertReady(origin, "auto")).resolves.toBeUndefined();
     eventStore.add(announce(next, now + 1));
-    await expect(client.ready(origin)).rejects.toMatchObject({ code: "ENCLAVA_IDENTITY_UNAVAILABLE" });
+    await expect(transport.assertReady(origin, "auto")).rejects.toMatchObject({ code: "ENCLAVA_IDENTITY_UNAVAILABLE" });
     expect(relay.queries).toEqual([]);
     relay.events.push(announce(next, now + 1), next, review(author));
     expect((await client.primeEnclavaProviders()).get(origin)).toMatchObject({
       status: "rejected", reason: { code: "ENCLAVA_POLICY_MISMATCH" },
     });
-    await expect(client.ready(origin)).rejects.toMatchObject({ code: "ENCLAVA_POLICY_MISMATCH" });
+    await expect(transport.assertReady(origin, "auto")).rejects.toMatchObject({ code: "ENCLAVA_POLICY_MISMATCH" });
   });
 
   it("lets an explicit manual enable stand in for a missing review, but not a negative one", async () => {
     const signedRelease = release();
-    const { manager, client, eventStore, discovery } = await setup([signedRelease, announce(signedRelease), review(other)]);
+    const { manager, transport, eventStore, discovery } = await setup([signedRelease, announce(signedRelease), review(other)]);
     expect(() => manager.readEnclavaIdentity(coordinate, origin)).toThrow(/missing an enabled review/);
     discovery.setManuallyEnabledProviders?.([`${origin}/`]);
-    await expect(client.ready(origin)).resolves.toBeUndefined();
+    await expect(transport.assertReady(origin, "auto")).resolves.toBeUndefined();
     eventStore.add(review(author, "avoid", now + 1));
     expect(() => manager.readEnclavaIdentity(coordinate, origin)).toThrow(/negative review/);
     expect(relay.queries).toEqual([]);
@@ -136,12 +159,12 @@ describe("Enclava discovery/client identity", () => {
 
   it("does not substitute a stale valid tuple for a newer signed withdrawal", async () => {
     const signedRelease = release();
-    const { client, eventStore, manager } = await setup([signedRelease, announce(signedRelease), review(author)]);
+    const { transport, eventStore, manager } = await setup([signedRelease, announce(signedRelease), review(author)]);
     const withdrawn = finalizeEvent({ kind: 38421, created_at: now + 1, tags: [["d", "test-node"]], content: "" }, author);
     eventStore.add(withdrawn);
     await manager.pruneSupersededDiscoveryEvents();
     expect(eventStore.getTimeline({ ids: [withdrawn.id] })).toHaveLength(1);
-    await expect(client.ready(origin)).rejects.toMatchObject({ code: "ENCLAVA_IDENTITY_UNAVAILABLE" });
+    await expect(transport.assertReady(origin, "auto")).rejects.toMatchObject({ code: "ENCLAVA_IDENTITY_UNAVAILABLE" });
     expect(relay.queries).toEqual([]);
   });
 
@@ -152,48 +175,51 @@ describe("Enclava discovery/client identity", () => {
     const listed = announce(signedRelease, timestamp);
     const withdrawn = finalizeEvent({ kind: 38421, created_at: timestamp, tags: [["d", "test-node"]], content: "" }, author);
     expect(withdrawn.id < listed.id).toBe(true);
-    const { manager, eventStore, client } = await setup([signedRelease, review(author)]);
+    const { manager, eventStore, transport } = await setup([signedRelease, review(author)]);
     relay.events.push(...(order === "listing first" ? [listed, withdrawn] : [withdrawn, listed]));
 
     await expect(manager.primeEnclavaIdentity(coordinate, origin, true)).rejects.toThrow(/announcement does not match/i);
     await manager.pruneSupersededDiscoveryEvents();
     expect(eventStore.getTimeline({ kinds: [38421] }).map(event => event.id)).toEqual([withdrawn.id]);
-    await expect(client.ready(origin)).rejects.toMatchObject({ code: "ENCLAVA_IDENTITY_UNAVAILABLE" });
+    await expect(transport.assertReady(origin, "auto")).rejects.toMatchObject({ code: "ENCLAVA_IDENTITY_UNAVAILABLE" });
   });
 
   it("rejects an exact-ID release from an unpinned signer even when it advertises the pinned digest", async () => {
     const untrusted = release(digest, other);
-    const { client } = await setup([untrusted, announce(untrusted), review(author)]);
-    await expect(client.ready(origin)).rejects.toMatchObject({ code: "ENCLAVA_IDENTITY_MISMATCH" });
+    const { transport } = await setup([untrusted, announce(untrusted), review(author)]);
+    await expect(transport.assertReady(origin, "auto")).rejects.toMatchObject({ code: "ENCLAVA_IDENTITY_MISMATCH" });
     expect(relay.queries).toEqual([]);
   });
 
   it("primes independently per origin and does not register configured pins as discovered providers", async () => {
     const signedRelease = release();
-    const { options, wallet, storage, discovery } = await setup([signedRelease, announce(signedRelease), review(author)]);
+    const { manager, discovery } = await setup([signedRelease, announce(signedRelease), review(author)]);
     const second = { ...pin, origin: "https://second.invalid", coordinate: `38421:${getPublicKey(other)}:other-node` };
-    const client = new TestClient(wallet, storage, discovery, "min", "apikeys", { ...options, enclava: [pin, second] });
-    const primed = await client.primeEnclavaProviders();
+    const transport = createEnclavaTransport({ modelManager: manager, discoveryAdapter: discovery, pins: [pin, second] });
+    const primed = await transport.prime(false);
     expect(primed.get(origin)?.status).toBe("fulfilled");
     expect(primed.get(second.origin)?.status).toBe("rejected");
-    expect(client.fetchFor(origin)).not.toBe(client.fetchFor(second.origin));
+    expect(transport.fetch(origin, "auto")).not.toBe(transport.fetch(second.origin, "auto"));
     expect(discovery.getBaseUrlsList()).toEqual([`${origin}/`]);
   });
 
   it("requires normal provider registration for routing and rejects duplicate or browser pins", async () => {
     const signedRelease = release();
-    const { client, discovery, options, wallet, storage } = await setup([signedRelease, announce(signedRelease), review(author)], false);
-    await expect(client.ready(origin)).rejects.toThrow(/No TEE provider discovered/);
-    expect(client.supportsEnclavaProvider(origin)).toBe(true); // config never downgrades to ambient
+    const { client, discovery, manager, transport, wallet, storage } = await setup([signedRelease, announce(signedRelease), review(author)], false);
+    const unregistered = await transport.assertReady(origin, "auto").catch(error => error);
+    expect(isProviderPrewriteError(unregistered)).toBe(true);
+    expect(client.isEnclavaPinned(origin)).toBe(true); // config never downgrades to ambient
     discovery.setBaseUrlsList([origin]);
-    await expect(client.ready(`${origin}/some-prefix/`)).resolves.toBeUndefined();
+    await expect(transport.assertReady(`${origin}/some-prefix/`, "auto")).resolves.toBeUndefined();
     discovery.setBaseUrlsList([`${origin}/some-prefix/`]);
-    await expect(client.ready(origin)).resolves.toBeUndefined();
-    expect(() => new NodeRoutstrClient(wallet, storage, discovery, "min", "apikeys", { ...options, enclava: [pin, pin] }))
+    await expect(transport.assertReady(origin, "auto")).resolves.toBeUndefined();
+    expect(() => createEnclavaTransport({ pins: [pin, pin], modelManager: manager, discoveryAdapter: discovery }))
       .toThrow(/Duplicate Enclava/);
     const otherClient = await setup();
-    expect(() => new NodeRoutstrClient(wallet, storage, discovery, "min", "apikeys", { ...options, modelManager: otherClient.manager }))
+    expect(() => createEnclavaTransport({ pins: [pin], modelManager: otherClient.manager, discoveryAdapter: discovery }))
       .toThrow(/requires the shared ModelManager/);
-    expect(() => new RoutstrClient(wallet, storage, discovery, "min", "apikeys", options)).toThrow(/requires NodeRoutstrClient/);
+    // Required mode cannot run on a browser-safe client without an injected transport.
+    expect(() => new RoutstrClient(wallet, storage, discovery, "min", "apikeys", { enclava: { mode: "required" }, logger: noopLogger }))
+      .toThrow(TypeError);
   });
 });

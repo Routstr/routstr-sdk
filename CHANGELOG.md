@@ -1,21 +1,49 @@
 # Changelog
 
-## Unreleased
+## 0.6.0
 
-### Enclava transport on Bun
+### New: client-configured Enclava attestation
 
-- `createEnclavaProviderFetch` refuses a runtime by capability instead of by
-  name. It requires `process.release.name === "node"` (set by Node and Bun) and
-  the `node:tls`/`node:https` surface the transport binds to:
+- Configure `RoutstrClient` with `enclava: { mode, transport }`. The Node and Bun
+  entrypoints export `createEnclavaTransport`, `validateEnclavaTrustSpec`, and
+  `loadEnclavaTrust` for host-pinned verifier artifacts and policies.
+- Set `off`, `auto`, `required`, or `exclude` on the client.
+  `setEnclavaMode()` changes only new operations; in-flight requests and
+  queued funding keep their original mode. Use `isEnclavaPinned()` to check for
+  an origin pin. Direct routing and failover honor the same eligibility policy.
+- Failover can bootstrap a key on an eligible second provider.
+
+### SDK errors and per-request accounting
+
+- `EnclavaNotEligibleError` and `isEnclavaNotEligibleError` distinguish routing
+  eligibility failures from attestation failures. Use the SDK's branded error
+  predicates across independently bundled entrypoints, rather than
+  `instanceof`. `isEnclavaPrewriteError` matches attestation pre-write errors
+  only, not generic `ProviderPrewriteError` failures.
+- `routeRequest`, `routeRequests`, and `fetchAIResponse` accept per-request
+  `sessionId` for the usage row and an optional `logger` override. Requests
+  on the same client can be tracked and logged separately without changing
+  client defaults.
+
+### Enclava transport on Node and Bun
+
+- The transport checks runtime capabilities before building a paid request:
+  it requires `process.release.name === "node"` (set by Node and Bun),
   `TLSSocket.prototype.getPeerX509Certificate`,
-  `TLSSocket.prototype.disableRenegotiation` and `Agent.prototype.createConnection`.
-  Bun 1.4 satisfies all three, so `NodeRoutstrClient` with Enclava pins and
-  `teeRequired` now work in Bun as well as Node. Deno, browsers and workers are
-  still rejected at construction, before any request is built.
-- `tests/bun/enclavaTransport.test.ts` pins that surface on the runtime running
-  the suite: data-URL WASM appraisal, SPKI extraction from the appraised socket,
-  request pinning to that socket, zero paid bytes on rejection, and an
-  env-gated replay of the real `enclava-verifier-web` artifact.
+  `TLSSocket.prototype.disableRenegotiation`, and
+  `Agent.prototype.createConnection`. Bun 1.4 satisfies these requirements;
+  Deno, browsers, and workers are not supported.
+- Share a `ModelManager` with normal discovery and prime the signed provider
+  identity before routing. In `auto` and `required`, each sensitive call to a
+  pinned origin (including wallet info, top-up, and refund) uses the TLS
+  connection that passed appraisal. Redirects are not followed.
+- A `PASS` is reused briefly (default 30 s) only when the same verifier also
+  passes at the end of the window; concurrent same-peer work is shared.
+  Proof-endpoint 429s get bounded retry/backoff and are never negatively cached.
+  Responses and usage rows can carry locally recorded appraisal hashes.
+- A manual provider enable can stand in for a missing review label on a pinned
+  origin, but a negative review still blocks admission. Public catalog and
+  mint-discovery reads remain unattested.
 
 ### Provider review sync
 
@@ -66,25 +94,14 @@
   never leaves the accepted future-dated window: at that edge the call fails
   before signing, with the second to retry at.
 
-### Node-only Enclava provider attestation
+### Unresolved top-ups block further deposits in every mode
 
-- `NodeRoutstrClient` gates pinned origins for inference and wallet info,
-  top-up, and refund. `teeRequired: true` restricts routing and failover to
-  pinned origins. Each sensitive request is bound to the TLS connection used
-  to send it; redirects are not followed.
-- Share a `ModelManager` with normal discovery and prime the signed provider
-  identity before routing. A `PASS` is reused briefly (default 30 s) only when
-  the same verifier also passes at the end of the window; concurrent same-peer
-  work is shared. Proof-endpoint 429s get bounded retry/backoff and are never
-  negatively cached. Responses and usage rows can carry
-  locally recorded appraisal hashes.
-- A manual provider enable is an explicit operator override: it can stand in
-  for a missing review label on a pinned origin, but a negative review still
-  blocks admission.
-- Public catalog and mint-discovery reads remain unattested. The client caps
-  individual automatic deposits to pinned origins (default: no new deposits),
-  not cumulative spending. API-key bootstrap and recovery remain after the
-  removal of per-request X-Cashu.
+- If a provider may have received a top-up and the wallet cannot reclaim its
+  proofs, `ProviderTopUpUnresolvedError` blocks another deposit to that provider,
+  pinned or not. The built-in store retains this guard across restarts. Retry mint
+  recovery with `client.getCashuSpender().refundXcashuTokens(mintUrl)`. If the
+  provider credited the deposit, independently confirm settlement of that exact
+  token before calling `client.getBalanceManager().reconcileSettledTopUp(baseUrl, token)`.
 
 ### Unresolved refunds quarantine their API key
 
@@ -111,7 +128,7 @@
   with `ProviderError`; it fails over, since the key is preserved and a later sweep
   can reclaim the payout.
 
-### Removed the per-request `X-Cashu` payment mode
+### Breaking: removed the per-request `X-Cashu` payment mode
 
 - `RoutstrClient` no longer spends a fresh Cashu token per request or sends the
   `X-Cashu` header. Requests always settle with the provider's API key.
