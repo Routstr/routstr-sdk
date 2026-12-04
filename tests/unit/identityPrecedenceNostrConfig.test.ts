@@ -629,6 +629,41 @@ describe("per-model opt-out", () => {
     expect(manager.getLocalModelPathDocument()["model-b"]).toBeUndefined();
   });
 
+  it("refuses remove without merge instead of clearing the whole document", async () => {
+    // A replace (POST in the daemon) that names a removal has no meaning: the
+    // call would sign an empty document and drop model-a too, while the caller
+    // is told only model-b was removed.
+    const { manager } = await withAdvertiser();
+    await manager.setModelPathWhitelistFromIdentity({
+      "model-a": policy("https://mine-a.example/v1"),
+      "model-b": unpinned,
+    });
+    tick();
+    await expect(manager.setModelPathWhitelistFromIdentity({}, { remove: ["model-b"] }))
+      .rejects.toThrow(/`remove` requires `merge: true`/);
+    // The refusal precedes the write: neither entry is signed away.
+    expect(manager.getLocalModelPathDocument()["model-a"])
+      .toEqual(policy("https://mine-a.example/v1"));
+    expect(manager.getLocalModelPathDocument()["model-b"]).toEqual({ unpinned: true });
+  });
+
+  it("still replaces the document when remove is empty", async () => {
+    // An empty remove names nothing, so the replace is unambiguous.
+    const { manager } = await withAdvertiser();
+    await manager.setModelPathWhitelistFromIdentity({
+      "model-a": policy("https://mine-a.example/v1"),
+      "model-b": unpinned,
+    });
+    tick();
+    await manager.setModelPathWhitelistFromIdentity(
+      { "model-b": policy("https://mine-b.example/v1") },
+      { remove: [] },
+    );
+    expect(manager.getLocalModelPathDocument()["model-a"]).toBeUndefined();
+    expect(manager.getLocalModelPathDocument()["model-b"])
+      .toEqual(policy("https://mine-b.example/v1"));
+  });
+
   it("keeps the opt-out across a restart", async () => {
     const first = await withAdvertiser();
     await first.manager.setModelPathWhitelistFromIdentity({ "model-b": unpinned });

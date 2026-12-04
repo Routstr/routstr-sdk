@@ -84,7 +84,11 @@
   `getModelPathPolicySource` in agreement: the opt-out wins.
 - `setModelPathWhitelistFromIdentity` accepts `{ merge, remove }`, so editing
   one model cannot drop another model's policy or opt-out, and
-  `getModelPathPolicySource` reports which tier supplied a model.
+  `getModelPathPolicySource` reports which tier supplied a model. `remove`
+  without `merge: true` is rejected: the entries a removal preserves are the
+  ones only a merge keeps, so without one the call replaced the whole document
+  and an operator dropping a single model lost every entry while being told the
+  edit was applied.
 - Both bundled discovery adapters persist the two signed documents separately
   so the same policy and its source survive an offline restart.
 - A local policy edit with a timestamp that cannot supersede the existing local
