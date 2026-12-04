@@ -13,7 +13,7 @@ const wasm = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0);
 const sha256 = (bytes: string | Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 const verifier = `
 let wasm;
-export default ({ module_or_path }) => { wasm = Array.from(module_or_path); };
+export default ({ module_or_path }) => { wasm ??= Array.from(module_or_path); };
 export function verify_bundle(bundle, policy, context) {
   return {
     verdict: "PASS",
@@ -100,6 +100,26 @@ describe("Enclava trust loader", () => {
   ])("rejects a hash-approved module missing %s", async (missing, js) => {
     await writeArtifacts(js);
     await expect(loadEnclavaTrust(specFor(js))).rejects.toThrow(new RegExp(missing));
+  });
+
+  it("initializes a fresh verifier when only the approved WASM bytes change", async () => {
+    // Like wasm-bindgen, the fixture's loader keeps its first initialized module.
+    const spec = specFor();
+    await writeArtifacts();
+    const input: EnclavaAppraiseInput = {
+      bundle: Uint8Array.of(1), policy: new TextEncoder().encode(policy), policyJson: policy,
+      context: { challenge_nonce: "0".repeat(64), expected_target_origin: origin,
+        now_unix_seconds: 0, observed_channel_spki_sha256: "1".repeat(64) },
+    };
+    const [first] = await loadEnclavaTrust(spec);
+    expect(await first.appraiser(input)).toMatchObject({ wasm: Array.from(wasm) });
+
+    const rotated = Uint8Array.of(...wasm, 0, 2, 1, 120); // custom section named "x"
+    await writeFile(join(home, "verifier.wasm"), rotated);
+    spec.verifier.wasmSha256 = sha256(rotated);
+    const [second] = await loadEnclavaTrust(spec);
+    expect(await second.appraiser(input)).toMatchObject({ wasm: Array.from(rotated) });
+    expect(await first.appraiser(input)).toMatchObject({ wasm: Array.from(wasm) });
   });
 
   it("expands ~/ and appraises with the checked JS, WASM and policy snapshots", async () => {

@@ -188,12 +188,13 @@ export async function fetchAIResponse(
   } = options;
 
   const logger = options.logger ?? deps.logger;
-  let operation: EnclavaOperation | undefined;
-  if (options.selectedModel && options.baseUrl && options.mintUrl) operation = deps.client?.beginEnclavaOperation?.();
+  const routingClient = deps.client;
+  const discoveryClient = routingClient?.getProviderManager && routingClient.setDebugLevel
+    ? routingClient as RoutstrClient : undefined;
+  let operation = routingClient?.beginEnclavaOperation?.();
   const lifecycle = options.lifecycle ?? (options.trackLifecycle !== false ? await beginRequestLifecycle({ driver: options.requestLifecycleDriver ?? deps.client?.getRequestLifecycleDriver?.(), method: "POST", path: "/v1/chat/completions", modelId: options.modelId ?? options.selectedModel?.id, stream: true, mode: options.mode, logger }) : undefined);
   try {
     await lifecycle?.updateRequest({ modelId: options.modelId ?? options.selectedModel?.id, stream: true });
-    const routingClient = deps.client;
     // ── Resolve selectedModel / baseUrl / mintUrl / client ────────────
     let selectedModel: Model;
     let baseUrl: string;
@@ -207,12 +208,12 @@ export async function fetchAIResponse(
     // client derives it from the selected model).
     let requestedModelId: string | undefined;
 
-    if (options.selectedModel && options.baseUrl && options.mintUrl && deps.client) {
+    if (options.selectedModel && options.baseUrl && options.mintUrl && routingClient) {
       // Pre-resolved path (backward-compatible)
       selectedModel = options.selectedModel;
       baseUrl = options.baseUrl;
       mintUrl = options.mintUrl;
-      client = deps.client;
+      client = routingClient;
     } else if (options.modelId) {
       // Auto-discovery path
       if (!logger) {
@@ -254,11 +255,10 @@ export async function fetchAIResponse(
         logger,
         modelManager: options.modelManager,
         providerManager: options.providerManager,
-        client: routingClient?.getProviderManager && routingClient.setDebugLevel
-          ? routingClient as RoutstrClient : undefined,
+        client: discoveryClient,
         usageTrackingDriver: options.usageTrackingDriver,
         sdkStore: options.sdkStore,
-      }), options.abortSignal);
+      }, discoveryClient ? operation : undefined), options.abortSignal);
 
       selectedModel = resolved.selectedModel;
       baseUrl = resolved.baseUrl;

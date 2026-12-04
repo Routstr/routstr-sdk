@@ -26,7 +26,7 @@ const logger: SdkLogger = { log() {}, error() {}, warn() {}, debug() {}, child()
 const model = (price: number) => ({ id: MODEL, sats_pricing: { prompt: price, completion: price, max_cost: 100, max_completion_cost: 50 } }) as Model;
 
 function harness(options: { pins?: string[]; balance?: number; noKeys?: boolean; noModels?: boolean; emptyWallet?: boolean } = {}) {
-  const pins = new Set(options.pins ?? [A, B]);
+  const pins = new Set((options.pins ?? [A, B]).map(base => new URL(base).origin));
   const choices = options.noModels ? {} : { [OPEN]: [model(1)], [A]: [model(2)], [B]: [model(3)] };
   const getCachedModels = vi.fn(() => choices);
   const discovery = {
@@ -61,14 +61,16 @@ function harness(options: { pins?: string[]; balance?: number; noKeys?: boolean;
   });
   const usage = createMemoryUsageTrackingDriver();
   const writeUsage = vi.spyOn(usage, "append");
-  const pinned = (baseUrl: string) => pins.has(new URL(baseUrl).origin + "/");
+  // Implement the public interface literally: keys are origins, not base URLs.
+  const pinned = (origin: string) => pins.has(origin);
   const transport: EnclavaTransport = {
-    pinnedOrigins: () => [...pins].map(base => new URL(base).origin),
+    pinnedOrigins: () => [...pins],
     isPinned: pinned,
     fetch: (baseUrl, mode) => (mode === "auto" || mode === "required") && pinned(baseUrl)
       ? wire
       : ambientProviderFetch(baseUrl),
     async assertReady(baseUrl, mode) {
+      expect(pins.has(baseUrl)).toBe(true);
       if (mode === "auto" || mode === "required") await onReady(baseUrl);
     },
     async prime() { return new Map(); },
@@ -91,6 +93,18 @@ function harness(options: { pins?: string[]; balance?: number; noKeys?: boolean;
 afterEach(() => vi.unstubAllGlobals());
 
 describe("Enclava client routing on the API-key flow", () => {
+  it("snapshots required at routeRequests entry, before the first await", async () => {
+    const h = harness({ pins: [A] });
+    const ambient = vi.fn(async () => Response.json(PASS));
+    vi.stubGlobal("fetch", ambient);
+    const pending = h.routedRequest();
+    h.client.setEnclavaMode("off");
+    const response = await pending;
+    await response.finalize?.();
+    expect(h.names()).toContain(`${A}v1/responses`);
+    expect(ambient).not.toHaveBeenCalled();
+  });
+
   it("keeps usage rows and logs attributed to concurrent calls on one client", async () => {
     const h = harness();
     h.client.setDebugLevel("DEBUG");
@@ -363,13 +377,15 @@ describe("Enclava client routing on the API-key flow", () => {
     });
     const run = vi.spyOn(h.client, "routeRequest");
     const onMessageAppend = vi.fn();
-    await fetchAIResponse({ modelId: MODEL, messageHistory: [{ role: "user", content: "secret" }],
+    const pending = fetchAIResponse({ modelId: MODEL, messageHistory: [{ role: "user", content: "secret" }],
       trackLifecycle: false, modelManager: h.modelManager,
       walletAdapter: h.wallet, storageAdapter: h.storage, discoveryAdapter: h.discovery,
     }, {
       onMessageAppend, onStreamingUpdate: vi.fn(), onThinkingUpdate: vi.fn(),
       onBalanceUpdate: vi.fn(), onTransactionUpdate: vi.fn(),
     }, { client: h.client, alertLevel: "min", logger });
+    h.client.setEnclavaMode("off");
+    await pending;
     expect(run).toHaveBeenCalledOnce();
     expect(run).toHaveBeenCalledWith(expect.objectContaining({ baseUrl: A }), expect.objectContaining({ mode: "required" }));
     expect(run.mock.calls[0][0]).not.toHaveProperty("mode");

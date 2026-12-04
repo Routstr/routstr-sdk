@@ -669,7 +669,7 @@ export class RoutstrClient {
   }
 
   protected providerFetch(baseUrl: string, mode: EnclavaMode): ProviderFetch {
-    return mode === "off" || !this.transport ? ambientProviderFetch(baseUrl) : this.transport.fetch(baseUrl, mode);
+    return mode === "off" || !this.transport ? ambientProviderFetch(baseUrl) : this.transport.fetch(new URL(baseUrl).origin, mode);
   }
 
   private treatAsTee(baseUrl: string, mode: EnclavaMode): boolean {
@@ -682,7 +682,7 @@ export class RoutstrClient {
   }
 
   protected async _assertFundingReady(baseUrl: string, mode: EnclavaMode, signal?: AbortSignal): Promise<void> {
-    if (this.treatAsTee(baseUrl, mode)) await this.transport!.assertReady(baseUrl, mode, signal);
+    if (this.treatAsTee(baseUrl, mode)) await this.transport!.assertReady(new URL(baseUrl).origin, mode, signal);
     throwIfFundingAborted(signal);
   }
 
@@ -990,7 +990,7 @@ export class RoutstrClient {
           responseBody: jsonBody,
           modelId: prepared.modelId,
           usage,
-          requestId,
+          lifecycleRequestId: params.lifecycle?.requestId,
           clientApiKey: prepared.clientApiKey,
         });
         (prepared.response as any).satsSpent = satsSpent;
@@ -3578,7 +3578,7 @@ export class RoutstrClient {
     responseBody?: unknown;
     modelId?: string;
     usage?: UsageTrackingData;
-    requestId?: string;
+    lifecycleRequestId?: string;
     clientApiKey?: string;
   }): Promise<number> {
     const {
@@ -3588,7 +3588,7 @@ export class RoutstrClient {
       responseBody,
       modelId,
       usage,
-      requestId,
+      lifecycleRequestId,
       clientApiKey,
     } = params;
 
@@ -3647,7 +3647,7 @@ export class RoutstrClient {
       modelId,
       satsSpent,
       usage,
-      requestId,
+      lifecycleRequestId,
       clientApiKey,
     });
 
@@ -3664,7 +3664,7 @@ export class RoutstrClient {
     modelId?: string;
     satsSpent: number;
     usage?: UsageTrackingData;
-    requestId?: string;
+    lifecycleRequestId?: string;
     clientApiKey?: string;
   }): Promise<void> {
     const {
@@ -3675,7 +3675,7 @@ export class RoutstrClient {
       modelId,
       satsSpent,
       usage: providedUsage,
-      requestId: providedRequestId,
+      lifecycleRequestId,
       clientApiKey,
     } = params;
 
@@ -3685,8 +3685,8 @@ export class RoutstrClient {
 
     try {
       let usage = providedUsage;
-      let requestId = providedRequestId;
       let upstreamResponseId = (response as RoutstrResponse).upstreamResponseId;
+      let requestId = lifecycleRequestId ?? upstreamResponseId;
 
       if (!usage || !upstreamResponseId) {
         const contentType = response.headers.get("content-type") || "";
@@ -3762,10 +3762,8 @@ export class RoutstrClient {
         (client) => client.apiKey === matchKey
       );
 
-      const entryId =
-        finalRequestId === "unknown"
-          ? `req-${Date.now()}-${modelId}`
-          : finalRequestId;
+      // Provider IDs are correlation data, not unique keys for local usage.
+      const entryId = lifecycleRequestId ?? globalThis.crypto.randomUUID();
 
       const usageTracking =
         this.usageTrackingDriver ?? getDefaultUsageTrackingDriver();

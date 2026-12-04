@@ -2,22 +2,16 @@
 
 ## 0.6.0
 
-### Breaking: Enclava is client configuration
+### New: client-configured Enclava attestation
 
-- Removed `NodeRoutstrClient` and `NodeRoutstrClientConfig`. Configure
-  `RoutstrClient` with `enclava: { mode, transport }` instead. The Node and Bun
+- Configure `RoutstrClient` with `enclava: { mode, transport }`. The Node and Bun
   entrypoints export `createEnclavaTransport`, `validateEnclavaTrustSpec`, and
   `loadEnclavaTrust` for host-pinned verifier artifacts and policies.
-- Removed the `teeRequired` request flag without a compatibility shim. Set
-  `off`, `auto`, `required`, or `exclude` on the client.
+- Set `off`, `auto`, `required`, or `exclude` on the client.
   `setEnclavaMode()` changes only new operations; in-flight requests and
-  queued funding keep their original mode. Use `isEnclavaPinned()` instead
-  of `supportsEnclavaProvider()` to check for an origin pin. Direct routing
-  and failover honor the same eligibility policy.
-- Removed the unreleased Enclava-only deposit cap (`enclavaMaxDepositSats`,
-  `EnclavaDepositCapError`, and the wallet's `maxDepositSats` option). Failover
-  can now bootstrap a key on an eligible second provider. Unresolved top-up
-  blocking, refund quarantine, and token recovery remain in place.
+  queued funding keep their original mode. Use `isEnclavaPinned()` to check for
+  an origin pin. Direct routing and failover honor the same eligibility policy.
+- Failover can bootstrap a key on an eligible second provider.
 
 ### SDK errors and per-request accounting
 
@@ -100,6 +94,15 @@
   never leaves the accepted future-dated window: at that edge the call fails
   before signing, with the second to retry at.
 
+### Unresolved top-ups block further deposits in every mode
+
+- If a provider may have received a top-up and the wallet cannot reclaim its
+  proofs, `ProviderTopUpUnresolvedError` blocks another deposit to that provider,
+  pinned or not. The built-in store retains this guard across restarts. Retry mint
+  recovery with `client.getCashuSpender().refundXcashuTokens(mintUrl)`. If the
+  provider credited the deposit, independently confirm settlement of that exact
+  token before calling `client.getBalanceManager().reconcileSettledTopUp(baseUrl, token)`.
+
 ### Unresolved refunds quarantine their API key
 
 - A refund that fails without a definitive answer (the 30 s timeout, a lost
@@ -125,7 +128,7 @@
   with `ProviderError`; it fails over, since the key is preserved and a later sweep
   can reclaim the payout.
 
-### Removed the per-request `X-Cashu` payment mode
+### Breaking: removed the per-request `X-Cashu` payment mode
 
 - `RoutstrClient` no longer spends a fresh Cashu token per request or sends the
   `X-Cashu` header. Requests always settle with the provider's API key.

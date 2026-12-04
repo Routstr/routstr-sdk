@@ -137,9 +137,9 @@ export interface ResolvedContext {
  * This is the shared pipeline used by both routeRequests and fetchAIResponse.
  */
 export async function resolveRequestContext(
-  input: ResolveContextInput
+  input: ResolveContextInput,
+  operation = input.client?.beginEnclavaOperation?.(),
 ): Promise<ResolvedContext> {
-  const operation = input.client?.beginEnclavaOperation?.();
   const enclavaMode = operation?.mode ?? "off";
   const {
     modelId,

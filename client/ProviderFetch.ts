@@ -1,4 +1,4 @@
-import { markError, matchesError } from "../core/errorBrand";
+import { hasBrand, markError } from "../core/errorBrand";
 
 /** Transport for a provider request that can carry prompt, credential or payment bytes. */
 export type ProviderFetch = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
@@ -59,9 +59,10 @@ export const ambientProviderFetch: ProviderFetchResolver = baseUrl =>
 
 /** Do not match arbitrary TimeoutError names: only an SDK deadline carries this brand. */
 export function isProviderDeadlineError(error: unknown): error is ProviderDeadlineError {
-  return matchesError(error, "ProviderDeadlineError");
+  return hasBrand(error, "ProviderDeadlineError");
 }
 
+/** Only a branded transport error is evidence that a paid request was not sent. */
 export function isProviderPrewriteError(error: unknown): error is ProviderPrewriteError {
-  return matchesError(error, "ProviderPrewriteError");
+  return hasBrand(error, "ProviderPrewriteError");
 }

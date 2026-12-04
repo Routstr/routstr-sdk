@@ -424,7 +424,7 @@ describe("preflight and usage lifecycle", () => {
       response,
       modelId: "model",
       satsSpent: 2,
-      requestId,
+      lifecycleRequestId: requestId,
     });
     expect(entries[0]).toMatchObject({
       id: requestId,

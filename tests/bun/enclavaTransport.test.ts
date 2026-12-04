@@ -22,6 +22,8 @@ import {
   noopLogger,
   type RoutstrResponse,
 } from "@routstr/sdk/bun";
+import { RoutstrClient, createStorageAdapterFromStore, createMemoryUsageTrackingDriver } from "@routstr/sdk";
+import { createEnclavaTransport as createNodeTransport } from "@routstr/sdk/node";
 import { createNodeEnclavaAppraiser, type EnclavaProviderConfig } from "../../client/NodeEnclavaTransport";
 import { enclavaTestPolicy, passEnclavaTestAppraisal as pass } from "../fixtures/enclavaAppraisal";
 import { ENCLAVA_TEST_TLS_CERT as cert, ENCLAVA_TEST_TLS_KEY as key } from "../fixtures/enclavaTls";
@@ -135,7 +137,10 @@ describe("Enclava attested transport on Bun", () => {
     await new Promise<void>(resolve => server.close(() => resolve()));
   });
 
-  async function paidTransport(appraiser: EnclavaProviderConfig["appraiser"] = input => (appraiseHook ?? pass)(input)) {
+  async function paidTransport(
+    appraiser: EnclavaProviderConfig["appraiser"] = input => (appraiseHook ?? pass)(input),
+    createTransport = createEnclavaTransport,
+  ) {
     const { store, hydrate } = createSdkStore({ driver: createMemoryDriver() });
     await hydrate;
     const discoveryAdapter = createDiscoveryAdapterFromStore(store);
@@ -153,12 +158,12 @@ describe("Enclava attested transport on Bun", () => {
     ] }, reviewerKey);
     for (const event of [release, announcement, review]) eventStore.add(event);
     const modelManager = new ModelManager(discoveryAdapter, { eventStore, routstrPubkey: getPublicKey(reviewerKey), logger: noopLogger });
-    const transport = createEnclavaTransport({
+    const transport = createTransport({
       pins: [{ coordinate, origin, imageRepository, policy, releasePubkey: getPublicKey(teamKey), ca: cert, appraiser }],
       modelManager, discoveryAdapter,
     });
     await transport.assertReady(origin, "required");
-    return transport.fetch(origin, "required");
+    return { transport, store, discoveryAdapter };
   }
 
   test("accepts this runtime: the pinned bytes are appraised from a data: URL import", async () => {
@@ -203,7 +208,8 @@ describe("Enclava attested transport on Bun", () => {
       return pass(input);
     };
 
-    const providerFetch = await paidTransport();
+    const { transport } = await paidTransport();
+    const providerFetch = transport.fetch(origin, "required");
     const response = await providerFetch(`${origin}/v1/chat/completions`, paid);
 
     expect(response.status).toBe(200);
@@ -221,14 +227,52 @@ describe("Enclava attested transport on Bun", () => {
     });
   });
 
+  test("a root client preserves its Node transport's proof on the response and usage row", async () => {
+    const { transport, store, discoveryAdapter } = await paidTransport(undefined, createNodeTransport);
+    const baseUrl = `${origin}/`;
+    const modelId = "loopback";
+    discoveryAdapter.setCachedModels({ [baseUrl]: [{ id: modelId, name: modelId, sats_pricing: {
+      prompt: 0, completion: 0, request: 1, image: 0, web_search: 0, internal_reasoning: 0,
+      max_cost: 1, max_prompt_cost: 0, max_completion_cost: 0,
+    } }] });
+    const storage = createStorageAdapterFromStore(store);
+    storage.setApiKey(baseUrl, "sk-test");
+    storage.updateApiKeyBalance(baseUrl, 100);
+    const usage = createMemoryUsageTrackingDriver();
+    const mintUrl = "https://mint.invalid";
+    const client = new RoutstrClient({
+      getBalances: async () => ({}), getMintUnits: () => ({}), getActiveMintUrl: () => mintUrl,
+      sendToken: async () => { throw new Error("unexpected spend"); },
+      receiveToken: async () => { throw new Error("unexpected refund"); },
+    }, storage, discoveryAdapter, "min", "apikeys", {
+      logger: noopLogger, sdkStore: store, usageTrackingDriver: usage, enclava: { mode: "required", transport },
+    });
+    reply = res => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(res.req.url === "/v1/wallet/info" ? { balance: 100_000, api_key: "sk-test" }
+        : { id: "test", usage: { prompt_tokens: 1, completion_tokens: 1, cost_sats: 0.25 } }));
+    };
+    const response = await client.routeRequest({ baseUrl, mintUrl, modelId, method: "POST",
+      path: "/v1/chat/completions", body: { model: modelId }, pinnedProvider: true });
+    await response.text();
+    await response.finalize?.();
+    const expected = {
+      channel_spki_sha256: await spkiSha256FromPeerCertificate(new X509Certificate(cert)),
+      bundle_sha256: await enclavaSha256Hex(new TextEncoder().encode("proof fixture")),
+      policy_sha256: await enclavaSha256Hex(new TextEncoder().encode(policy)),
+    };
+    expect(response.attestation).toEqual(expected);
+    expect(await usage.list()).toMatchObject([{ attestation: expected }]);
+  });
+
   test("writes zero paid bytes when the appraisal rejects", async () => {
-    const providerFetch = await paidTransport(async input => {
+    const { transport } = await paidTransport(async input => {
       const appraisal = await pass(input);
       appraisal.checks.at(-1)!.observed = "f".repeat(64);
       return appraisal;
     });
 
-    const error = await providerFetch(`${origin}/v1/wallet/topup`, paid).catch(error => error);
+    const error = await transport.fetch(origin, "required")(`${origin}/v1/wallet/topup`, paid).catch(error => error);
     expect(isEnclavaPrewriteError(error)).toBe(true);
     expect(bytes.get(connections[0])).toBeUndefined();
     expect(requests).toHaveLength(0);

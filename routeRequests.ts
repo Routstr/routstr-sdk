@@ -140,7 +140,10 @@ export interface RouteRequestResult {
   };
 }
 
-async function resolveRouteRequestContext(options: RouteRequestOptions): Promise<{
+async function resolveRouteRequestContext(
+  options: RouteRequestOptions,
+  startedOperation?: ResolvedContext["operation"],
+): Promise<{
   client: RoutstrClient;
   operation: ResolvedContext["operation"];
   baseUrl: string;
@@ -209,7 +212,7 @@ async function resolveRouteRequestContext(options: RouteRequestOptions): Promise
       logger,
       requestResponseLogSink,
       client: options.client,
-    });
+    }, startedOperation);
 
   const client = resolvedClient;
 
@@ -263,6 +266,7 @@ async function resolveRouteRequestContext(options: RouteRequestOptions): Promise
 export async function routeRequests(
   options: RouteRequestOptions
 ): Promise<RoutstrResponse> {
+  const startedOperation = options.client?.beginEnclavaOperation?.();
   const lifecycle = options.lifecycle ?? (options.trackLifecycle !== false && shouldTrackRequestLifecycle("POST", options.path ?? "/v1/chat/completions")
     ? await beginRequestLifecycle({ driver: options.requestLifecycleDriver ?? options.client?.getRequestLifecycleDriver(), method: "POST", path: options.path ?? "/v1/chat/completions", modelId: options.modelId, stream: extractStream(options.requestBody), mode: options.mode, logger: options.logger })
     : undefined);
@@ -278,7 +282,7 @@ export async function routeRequests(
       proxiedBody,
       modelPath,
       pinnedProvider,
-    } = await awaitWithAbort(resolveRouteRequestContext(options), options.signal);
+    } = await awaitWithAbort(resolveRouteRequestContext(options, startedOperation), options.signal);
 
     const response = await client.routeRequest({
       sessionId: options.sessionId, logger: options.logger,

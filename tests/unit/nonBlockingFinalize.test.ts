@@ -10,6 +10,8 @@
 
 import { describe, expect, it, vi } from "vitest";
 import { RoutstrClient } from "../../client/RoutstrClient";
+import { createMemoryUsageTrackingDriver } from "../../storage/usageTracking/memory";
+import { createMemoryRequestLifecycleDriver } from "../../storage/requestLifecycle";
 import type { StorageAdapter } from "../../wallet/interfaces";
 
 const baseUrl = "https://provider.example.com/";
@@ -80,6 +82,25 @@ const params = {
 };
 
 describe("non-streaming accounting is not on the response path", () => {
+  it.each([false, true])("keeps both sessions when upstream reuses an ID (lifecycle: %s)", async trackLifecycle => {
+    const { client, read } = makeClient();
+    const usage = createMemoryUsageTrackingDriver();
+    client.usageTrackingDriver = usage;
+    client.requestLifecycleDriver = createMemoryRequestLifecycleDriver();
+    read.resolve({ amount: 150_000, reserved: 0, unit: "msat", apiKey: KEY, readSeq: 1 });
+
+    for (const sessionId of ["one", "two"]) {
+      const response = await client.routeRequest({ ...params, sessionId, trackLifecycle });
+      await response.finalize();
+      const [row] = await usage.list({ sessionId });
+      expect(row).toMatchObject({ upstreamResponseId: "gen-1", requestId: response.requestId });
+      if (trackLifecycle) expect(row.id).toBe(response.requestId);
+    }
+    const rows = await usage.list();
+    expect(rows.map(row => row.sessionId).sort()).toEqual(["one", "two"]);
+    expect(new Set(rows.map(row => row.id)).size).toBe(2);
+  });
+
   it("returns the answer while the provider balance read is still pending", async () => {
     const { client, read } = makeClient();
 
@@ -145,7 +166,7 @@ describe("non-streaming accounting is not on the response path", () => {
 
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({
-      id: "gen-1",
+      upstreamResponseId: "gen-1",
       requestId: "gen-1",
       modelId: "some-model",
       baseUrl,
@@ -212,7 +233,7 @@ describe("out-of-order accounting", () => {
     expect(await older.finalize()).toBe(0.25);
     expect(older.satsSpent).toBe(0.25);
     expect(rows).toHaveLength(2);
-    expect(rows.find((row) => row.id === "gen-older")).toMatchObject({ satsCost: 0.25 });
+    expect(rows.find((row) => row.upstreamResponseId === "gen-older")).toMatchObject({ satsCost: 0.25 });
     expect(storage.updateApiKeyBalance).toHaveBeenCalledTimes(1);
     expect(storage.updateApiKeyBalance).toHaveBeenCalledWith(baseUrl, 150, 0);
   });

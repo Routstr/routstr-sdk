@@ -196,7 +196,7 @@ describe("wallet provider transport", () => {
     expect(attested).toHaveBeenCalledOnce();
   });
 
-  it("durably blocks a second deposit while an ambiguous top-up is unrecovered", async () => {
+  it.each(["Error", "ProviderPrewriteError"])("durably blocks a second deposit after an ambiguous, unbranded %s", async name => {
     let notify!: () => void;
     let release!: () => void;
     const posted = new Promise<void>(resolve => { notify = resolve; });
@@ -204,7 +204,7 @@ describe("wallet provider transport", () => {
     const provider = vi.fn(async () => {
       notify();
       await wait;
-      throw new Error("lost reply after possible settlement");
+      throw Object.assign(new Error("lost reply after possible settlement"), { name });
     });
     const { manager, wallet, storage, viewOnDisk } = await fixture(provider, false);
     const first = manager.topUp(TOPUP_OPTIONS);

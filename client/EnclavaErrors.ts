@@ -1,4 +1,4 @@
-import { markError, matchesError } from "../core/errorBrand";
+import { hasBrand, markError, matchesError } from "../core/errorBrand";
 
 import { ProviderPrewriteError } from "./ProviderFetch";
 import type { EnclavaMode } from "./EnclavaTrust";
@@ -28,7 +28,7 @@ export class EnclavaNotEligibleError extends Error {
 
 /** Check this narrower predicate before isProviderPrewriteError when mapping appraisal failures. */
 export function isEnclavaPrewriteError(error: unknown): error is EnclavaProviderPrewriteError {
-  return matchesError(error, "EnclavaProviderPrewriteError");
+  return hasBrand(error, "EnclavaProviderPrewriteError");
 }
 
 export function isEnclavaNotEligibleError(error: unknown): error is EnclavaNotEligibleError {

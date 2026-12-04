@@ -50,7 +50,9 @@ export async function loadEnclavaTrust(input: EnclavaTrustSpec): Promise<Enclava
     verifiedFile(verifier.jsPath, verifier.jsSha256), verifiedFile(verifier.wasmPath, verifier.wasmSha256),
     Promise.all(pins.map(pin => verifiedFile(pin.policyPath, pin.policySha256))),
   ]);
-  const module = await import(`data:text/javascript;base64,${js.toString("base64")}`);
+  // wasm-bindgen caches its initialized binary inside the JS module. Give a
+  // rotated binary its own module even when its loader bytes are unchanged.
+  const module = await import(`data:text/javascript;wasm-sha256=${verifier.wasmSha256};base64,${js.toString("base64")}`);
   if (typeof module.default !== "function" || typeof module.verify_bundle !== "function") {
     throw new TypeError("Verified Enclava loader must export default and verify_bundle functions");
   }

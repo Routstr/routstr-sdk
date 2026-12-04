@@ -2,6 +2,7 @@ export type EnclavaMode = "off" | "auto" | "required" | "exclude";
 
 import type { ProviderFetch } from "./ProviderFetch";
 
+/** Pin lookup, readiness and fetch selection receive canonical URL origins (no path or trailing slash). */
 export interface EnclavaTransport {
   pinnedOrigins(): readonly string[];
   isPinned(origin: string): boolean;

@@ -45,6 +45,8 @@ for (const [direction, from, to] of [["root → bun", root, bun], ["bun → root
       expect(to.isProviderPrewriteError(appraisal)).toBe(true);
       expect(to.isInsufficientBalanceError(mint)).toBe(true);
       expect(to.isEnclavaPrewriteError(new from.ProviderPrewriteError("invalid URL"))).toBe(false);
+      expect(to.isEnclavaPrewriteError({ name: "EnclavaProviderPrewriteError" })).toBe(false);
+      expect(to.isProviderPrewriteError({ name: "ProviderPrewriteError" })).toBe(false);
     });
   });
 }
