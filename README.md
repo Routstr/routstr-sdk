@@ -510,7 +510,10 @@ manager.getModelPathPolicySource(id);  // "local" | "unpinned" | "nostr" | "none
 `setModelPathWhitelistFromIdentity` signs with `identitySigner`, validates the
 document with the same parser the advertiser's event goes through, and rejects a
 signer whose event does not verify against `identityPubkey` before anything
-reaches the store.
+reaches the store. `remove` is only meaningful together with `merge` — the
+entries it preserves are the ones a replacement would drop — so a call that
+passes `remove` without `merge: true` is rejected instead of clearing every
+local entry.
 
 **Kinds `38423` (curated models) and `38426` (model-id mappings) are not
 identity-widened.** `identitySigner` only signs 38427, so no local document of

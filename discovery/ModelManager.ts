@@ -2222,14 +2222,25 @@ export class ModelManager {
    *
    * `merge` keeps every local entry not named in `entries`, so editing one
    * model cannot drop another model's policy or opt-out. `remove` drops the
-   * named models (canonical keys, so aliases match). With neither option the
-   * call replaces the whole local document, and an empty result clears it,
-   * returning every model to the configured author's policy.
+   * named models (canonical keys, so aliases match) and requires `merge`,
+   * because the entries it would preserve are read only by a merge. With
+   * neither option the call replaces the whole local document, and an empty
+   * result clears it, returning every model to the configured author's policy.
    */
   async setModelPathWhitelistFromIdentity(
     entries: ModelPathDocument,
     options: { merge?: boolean; remove?: readonly string[] } = {},
   ): Promise<ModelPathWhitelist> {
+    // `remove` names entries only a merge could have preserved. Without one the
+    // call replaces the whole local document, so a caller asking to drop a
+    // single model would clear every entry and still be told the edit applied.
+    // Reject it before anything is read, signed or stored.
+    if (options.remove?.length && !options.merge) {
+      throw new Error(
+        "Model-path policy not updated: `remove` requires `merge: true`. Without a merge the call " +
+        "replaces the whole local document, so the named entries would take every other entry with them.",
+      );
+    }
     const pubkey = this.identityPubkey;
     const signer = this.identitySigner;
     if (!pubkey || !signer) {
