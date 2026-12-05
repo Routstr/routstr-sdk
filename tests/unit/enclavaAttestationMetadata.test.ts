@@ -14,6 +14,7 @@ const attestation = {
   policy_sha256: "b".repeat(64),
   channel_spki_sha256: "c".repeat(64),
 };
+const releaseId = "d".repeat(64);
 const fakeAttestation = {
   bundle_sha256: "1".repeat(64),
   policy_sha256: "2".repeat(64),
@@ -139,5 +140,21 @@ describe("trusted attestation response and usage metadata", () => {
     const [row] = await usage.list();
     expect(row).toMatchObject({ promptTokens: 7 });
     expect(row).not.toHaveProperty("attestation");
+  });
+});
+
+describe("authorizing release id", () => {
+  it("travels with the appraisal metadata and its usage row", async () => {
+    const response = new Response("{}");
+    setAttestationMetadata(response, { ...attestation, release_id: releaseId });
+    expect(getAttestationMetadata(response)).toEqual({ ...attestation, release_id: releaseId });
+    expect(usageAttestationMetadata(response)).toEqual({ attestation: { ...attestation, release_id: releaseId } });
+  });
+
+  it("omits the field when the transport did not record one", () => {
+    const response = new Response("{}");
+    setAttestationMetadata(response, attestation);
+    expect(getAttestationMetadata(response)).toEqual(attestation);
+    expect(usageAttestationMetadata(response).attestation).not.toHaveProperty("release_id");
   });
 });

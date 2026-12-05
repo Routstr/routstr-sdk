@@ -86,14 +86,14 @@ describe("Enclava attested fetch over loopback TLS", () => {
     vi.unstubAllGlobals();
   });
 
-  function options(imageDigest = digest, signer = teamKey, policyDigest = imageDigest): EnclavaProviderConfig {
+  function options(imageDigest = digest, signer = teamKey, policyDigest = imageDigest): EnclavaProviderConfig & { releaseId: string } {
     const release = finalizeEvent({ kind: 8428, created_at: 1, tags: [],
       content: enclavaReleaseContent(`${imageRepository}@${imageDigest}`, imageDigest, enclavaTestPolicy(policyDigest)),
     }, signer);
     const announcement = finalizeEvent({ kind: 38421, created_at: 1, content: "", tags: [
       ["d", "test"], ["u", origin], ["attestation", "enclava-tee", origin, release.id],
     ] }, nodeKey);
-    return { coordinate, origin, imageRepository, releasePubkey: getPublicKey(teamKey), ca: cert,
+    return { coordinate, origin, imageRepository, releasePubkey: getPublicKey(teamKey), ca: cert, releaseId: release.id,
       appraiser: input => (appraiseHook ?? pass)(input), resolveIdentity: () => ({ announcement, release }) };
   }
 
@@ -109,7 +109,8 @@ describe("Enclava attested fetch over loopback TLS", () => {
       expect(bytes.get(connections[0])).toBeUndefined();
       return pass(input);
     };
-    const response = await createEnclavaProviderFetch(options())(`${origin}/custom?contains=query`, paid);
+    const config = options();
+    const response = await createEnclavaProviderFetch(config)(`${origin}/custom?contains=query`, paid);
     expect(response.status).toBe(200);
     expect(response.statusText).toBe("provider status");
     expect(await response.text()).toBe("provider response");
@@ -119,7 +120,7 @@ describe("Enclava attested fetch over loopback TLS", () => {
     expect(response.headers.get("x-routstr-request-id")).toBe("wallet-id");
     expect(getAttestationMetadata(response)).toEqual({
       channel_spki_sha256: spki, bundle_sha256: await enclavaSha256Hex(new TextEncoder().encode("proof fixture")),
-      policy_sha256: await enclavaSha256Hex(new TextEncoder().encode(policy)),
+      policy_sha256: await enclavaSha256Hex(new TextEncoder().encode(policy)), release_id: config.releaseId,
     });
     expect(fetch).not.toHaveBeenCalled();
   });

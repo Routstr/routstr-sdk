@@ -446,7 +446,7 @@ export function createEnclavaProviderFetch(config: EnclavaProviderConfig): Provi
         },
       }, signal);
       setAttestationMetadata(response, { bundle_sha256: result.bundleSha256, policy_sha256: result.policySha256,
-        channel_spki_sha256: spki });
+        channel_spki_sha256: spki, release_id: identity.claim.releaseId });
       socket = undefined; // The response body now owns cleanup.
       return response;
     } catch (error) {

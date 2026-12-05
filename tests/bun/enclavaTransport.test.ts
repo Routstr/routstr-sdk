@@ -161,7 +161,7 @@ describe("Enclava attested transport on Bun", () => {
       modelManager, discoveryAdapter,
     });
     await transport.assertReady(origin, "required");
-    return { transport, store, discoveryAdapter };
+    return { transport, store, discoveryAdapter, releaseId: release.id };
   }
 
   test("accepts this runtime: the pinned bytes are appraised from a data: URL import", async () => {
@@ -206,7 +206,7 @@ describe("Enclava attested transport on Bun", () => {
       return pass(input);
     };
 
-    const { transport } = await paidTransport();
+    const { transport, releaseId } = await paidTransport();
     const providerFetch = transport.fetch(origin, "required");
     const response = await providerFetch(`${origin}/v1/chat/completions`, paid);
 
@@ -222,11 +222,12 @@ describe("Enclava attested transport on Bun", () => {
       channel_spki_sha256: expectedSpki,
       bundle_sha256: await enclavaSha256Hex(new TextEncoder().encode("proof fixture")),
       policy_sha256: await enclavaSha256Hex(new TextEncoder().encode(policy)),
+      release_id: releaseId,
     });
   });
 
   test("a root client preserves its Node transport's proof on the response and usage row", async () => {
-    const { transport, store, discoveryAdapter } = await paidTransport(undefined, createNodeTransport);
+    const { transport, store, discoveryAdapter, releaseId } = await paidTransport(undefined, createNodeTransport);
     const baseUrl = `${origin}/`;
     const modelId = "loopback";
     discoveryAdapter.setCachedModels({ [baseUrl]: [{ id: modelId, name: modelId, sats_pricing: {
@@ -258,6 +259,7 @@ describe("Enclava attested transport on Bun", () => {
       channel_spki_sha256: await spkiSha256FromPeerCertificate(new X509Certificate(cert)),
       bundle_sha256: await enclavaSha256Hex(new TextEncoder().encode("proof fixture")),
       policy_sha256: await enclavaSha256Hex(new TextEncoder().encode(policy)),
+      release_id: releaseId,
     };
     expect(response.attestation).toEqual(expected);
     expect(await usage.list()).toMatchObject([{ attestation: expected }]);
