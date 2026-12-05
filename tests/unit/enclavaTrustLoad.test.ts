@@ -37,8 +37,6 @@ function specFor(js = verifier) {
       coordinate: `38421:${"b".repeat(64)}:primary`,
       releasePubkey: "c".repeat(64),
       imageRepository: "ghcr.io/routstr/core",
-      policyPath: "~/policy.json",
-      policySha256: sha256(policy),
       ttlMs: 0,
     }],
   };
@@ -62,7 +60,6 @@ describe("Enclava trust loader", () => {
     await Promise.all([
       writeFile(join(home, "verifier.js"), js),
       writeFile(join(home, "verifier.wasm"), wasm),
-      writeFile(join(home, "policy.json"), policy),
     ]);
   }
 
@@ -72,32 +69,24 @@ describe("Enclava trust loader", () => {
     expect(validateEnclavaTrustSpec(spec)).toEqual(spec);
   });
 
-  it("uses the packaged appraiser with a verified policy when no verifier override is supplied", async () => {
+  it("uses the packaged appraiser when a pin carries no verifier override", async () => {
     const { pins } = specFor();
-    await writeFile(join(home, "policy.json"), policy);
     expect(validateEnclavaTrustSpec({ pins })).toEqual({ pins });
     // The pinned-trust API must not pick up a custom module implicitly.
     vi.stubEnv("ROUTSTR_ENCLAVA_VERIFIER_MODULE", "untrusted-ambient-module");
     const [pin] = await loadEnclavaTrust({ pins });
-    const policyBytes = pin.policy as Uint8Array;
-    expect(new TextDecoder().decode(policyBytes)).toBe(policy);
+    expect(pin).not.toHaveProperty("policy");
     // Real appraisal, not a module-import smoke test: no override is present
     // in the temp HOME and the packaged verifier identifies malformed evidence.
     const bundle = Uint8Array.of(1);
     expect(await pin.appraiser({
-      bundle, policy: policyBytes, policyJson: policy,
+      bundle, policy: new TextEncoder().encode(policy), policyJson: policy,
       context: { challenge_nonce: "0".repeat(64), expected_target_origin: origin,
         now_unix_seconds: 0, observed_channel_spki_sha256: "1".repeat(64) },
     })).toMatchObject({
       verdict: "FAIL", bundle_sha256: sha256(bundle), policy_sha256: sha256(policy),
       checks: expect.arrayContaining([expect.objectContaining({ id: "bundle.structure", outcome: "FAIL" })]),
     });
-  });
-
-  it("still rejects a modified policy with the packaged verifier", async () => {
-    const { pins } = specFor();
-    await writeFile(join(home, "policy.json"), policy + " ");
-    await expect(loadEnclavaTrust({ pins })).rejects.toThrow(/SHA-256 mismatch/);
   });
 
   it.each([null, false, {}, { jsPath: "~/verifier.js" }])("rejects malformed verifier overrides rather than falling back", override => {
@@ -117,9 +106,9 @@ describe("Enclava trust loader", () => {
     await expect(loadEnclavaTrust(spec)).rejects.toThrow(/duplicate/i);
   });
 
-  it.each(["verifier.js", "verifier.wasm", "policy.json"])("rejects a hash mismatch for %s", async file => {
+  it.each(["verifier.js", "verifier.wasm"])("rejects a hash mismatch for %s", async file => {
     // Module evaluation must not happen if either verifier file failed its hash check.
-    const js = file === "policy.json" ? verifier : 'throw new Error("unverified module executed");';
+    const js = 'throw new Error("unverified module executed");';
     const spec = specFor(js);
     await writeArtifacts(js);
     await writeFile(join(home, file), 'throw new Error("unverified module executed"); // modified');
@@ -154,7 +143,7 @@ describe("Enclava trust loader", () => {
     expect(await first.appraiser(input)).toMatchObject({ wasm: Array.from(wasm) });
   });
 
-  it("expands ~/ and appraises with the checked JS, WASM and policy snapshots", async () => {
+  it("expands ~/ and appraises with the checked JS and WASM snapshots", async () => {
     const spec = specFor();
     await writeArtifacts();
     const pins = await loadEnclavaTrust(spec);
@@ -165,11 +154,10 @@ describe("Enclava trust loader", () => {
     });
 
     // Lazy WASM initialization must not reopen an artifact after verification.
-    await Promise.all(["verifier.js", "verifier.wasm", "policy.json"].map(file =>
+    await Promise.all(["verifier.js", "verifier.wasm"].map(file =>
       writeFile(join(home, file), "replaced after verification")
     ));
-    const policyBytes = typeof pins[0].policy === "string" ? new TextEncoder().encode(pins[0].policy) : pins[0].policy;
-    expect(new TextDecoder().decode(policyBytes)).toBe(policy);
+    const policyBytes = new TextEncoder().encode(policy);
     const input: EnclavaAppraiseInput = {
       bundle: Uint8Array.of(1, 2, 3),
       policy: policyBytes,

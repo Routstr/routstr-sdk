@@ -25,7 +25,7 @@ import {
 import { RoutstrClient, createStorageAdapterFromStore, createMemoryUsageTrackingDriver } from "@routstr/sdk";
 import { createEnclavaTransport as createNodeTransport } from "@routstr/sdk/node";
 import { createNodeEnclavaAppraiser, type EnclavaProviderConfig } from "../../client/NodeEnclavaTransport";
-import { enclavaTestPolicy, passEnclavaTestAppraisal as pass } from "../fixtures/enclavaAppraisal";
+import { enclavaReleaseContent, enclavaTestPolicy, passEnclavaTestAppraisal as pass } from "../fixtures/enclavaAppraisal";
 import { ENCLAVA_TEST_TLS_CERT as cert, ENCLAVA_TEST_TLS_KEY as key } from "../fixtures/enclavaTls";
 
 /**
@@ -144,9 +144,9 @@ describe("Enclava attested transport on Bun", () => {
     const discoveryAdapter = createDiscoveryAdapterFromStore(store);
     discoveryAdapter.setBaseUrlsList([origin]);
     const eventStore = new EventStore();
-    const release = finalizeEvent({ kind: 8428, created_at: 1, tags: [], content: JSON.stringify({
-      schema: "routstr.enclava-image-release.v1", scheme: "enclava-tee", image: `${imageRepository}@${digest}`, image_digest: digest,
-    }) }, teamKey);
+    const release = finalizeEvent({ kind: 8428, created_at: 1, tags: [],
+      content: enclavaReleaseContent(`${imageRepository}@${digest}`, digest, policy),
+    }, teamKey);
     const announcement = finalizeEvent({ kind: 38421, created_at: 1, content: "", tags: [
       ["d", "test"], ["u", origin], ["attestation", "enclava-tee", origin, release.id],
     ] }, nodeKey);
@@ -157,7 +157,7 @@ describe("Enclava attested transport on Bun", () => {
     for (const event of [release, announcement, review]) eventStore.add(event);
     const modelManager = new ModelManager(discoveryAdapter, { eventStore, routstrPubkey: getPublicKey(reviewerKey), logger: noopLogger });
     const transport = createTransport({
-      pins: [{ coordinate, origin, imageRepository, policy, releasePubkey: getPublicKey(teamKey), ca: cert, appraiser }],
+      pins: [{ coordinate, origin, imageRepository, releasePubkey: getPublicKey(teamKey), ca: cert, appraiser }],
       modelManager, discoveryAdapter,
     });
     await transport.assertReady(origin, "required");

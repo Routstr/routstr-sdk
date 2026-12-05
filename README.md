@@ -90,9 +90,11 @@ const client = new RoutstrClient(
 ## Enclava routing modes (Node.js and Bun)
 
 Enclava is configured on `RoutstrClient`, not on individual requests. The host
-chooses the mode and supplies the trusted provider pins and policy. By default
-the verifier comes from the SDK package, not the provider. Neither provider
-metadata nor request input may select executable verifier code.
+chooses the mode and supplies the trusted provider pins: origin, listing
+coordinate, release signer and image repository. The expected measurements,
+deployment identity and required checks travel inside the signed kind `8428`
+release. By default the verifier comes from the SDK package, not the provider.
+Neither provider metadata nor request input may select executable verifier code.
 
 | Mode | Eligible origins | Enclava attestation |
 | --- | --- | --- |
@@ -133,21 +135,21 @@ Deno, or workers. Browsers cannot inspect the TLS peer key.
 
 1. Pin the canonical HTTPS origin (no path or trailing slash), the full
    `38421:<hex node pubkey>:<d>` coordinate, the kind `8428` release signer's
-   hex pubkey, the GHCR image repository, and a local policy with one expected
-   image digest and mandatory TLS channel binding. Configure the trusted review
+   hex pubkey and the GHCR image repository. There is no local policy file: the
+   release carries it. The SDK refuses a signed policy that does not name the
+   released digest, requires TLS channel binding, and include every baseline
+   check, so a signer can add requirements but never remove them. Configure the trusted review
    signer on the shared manager if not using the default. An enabled review
    must match the pinned node's pubkey; another node's review at that URL is
    not enough. An explicit manual enable (`setManuallyEnabledProviders`) is the
    operator's own trust decision and can stand in for a missing or disabled
    review label; a later negative review still blocks.
-2. Pass `{ pins }` to `loadEnclavaTrust` to use the bundled verifier. Each
-   pin still needs its policy path and hash: the verifier checks evidence, it
-   does not choose which deployment to trust. For a custom verifier, supply
-   `verifier: { jsPath, jsSha256, wasmPath, wasmSha256 }` as before.
+2. Pass `{ pins }` to `loadEnclavaTrust` to use the bundled verifier. For a
+   custom verifier, supply `verifier: { jsPath, jsSha256, wasmPath, wasmSha256 }`.
    `validateEnclavaTrustSpec` validates configuration without I/O;
-   `loadEnclavaTrust` checks the configured files and returns transport pins.
-   Paths starting with `~/` resolve from the home directory; other relative
-   paths resolve from `process.cwd()`.
+   `loadEnclavaTrust` checks those files and returns transport pins. Paths
+   starting with `~/` resolve from the home directory; other relative paths
+   resolve from `process.cwd()`.
 3. Bootstrap providers and fetch models normally. Trust pins are **not** a
    provider registry. Use the **same** `ModelManager` and discovery adapter for
    the transport and the routing helpers. Prime the signed identities before
@@ -289,21 +291,21 @@ entrypoint.
   expected deployment identity, measurement, runtime and platform release out
   of band. Verify the kind `8428` release is signed by the expected key, names
   the exact repository and digest, and is referenced by the pinned `38421`
-  listing for that origin. Rebuild the policy using the verified values and
-  re-appraise with a fresh challenge. Do not adopt a policy skeleton, origin,
-  new coordinate, or signer merely because the live node advertises it.
+  listing for that origin. Review the policy embedded in that release: the SDK
+  enforces its baseline, but the measurement and deployment identity it names
+  must be the ones you verified. Do not adopt an origin, new coordinate, or
+  signer merely because the live node advertises it.
 - Treat an unexpected coordinate or signer change as an identity incident.
-  A known redeploy or platform upgrade may require a reviewed policy re-pin
-  even if the coordinate is unchanged. Replace the policy and reconstruct the
-  client, refresh discovery, and prime again; never disable verification to
-  restore service. The `EnclavaProviderPrewriteError` code can distinguish
+  A known redeploy or platform upgrade arrives as a new signed release. Refresh
+  discovery, review the new release and its policy, and prime again; never
+  disable verification to restore service. The `EnclavaProviderPrewriteError` code can distinguish
   identity unavailable/mismatch, release-policy mismatch, and unverified
   channels. Inspect the cause before choosing a recovery action.
 
 A live SDK check requires the canonical origin to serve
 `/.well-known/confidential/proof-bundle`, the signed kind `38421` attestation
 tuple and exact `8428` release on reachable relays, an enabled kind `38425`
-review, a catalog entry for an available model, and a verified local policy. The example's optional paid smoke also needs a configured mint. Use
+review, a catalog entry for an available model, and a signed release whose policy passes the client baseline. The example's optional paid smoke also needs a configured mint. Use
 an isolated wallet: the SDK can bootstrap or top up a provider key. To avoid
 funding during the check, use a pre-funded key with enough balance for the
 request and its proactive top-up margin.

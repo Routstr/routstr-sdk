@@ -6,6 +6,7 @@ import { RoutstrClient } from "../../client/RoutstrClient";
 import { isProviderPrewriteError } from "../../client/ProviderFetch";
 import { noopLogger } from "../../core/types";
 import { checkEnclavaPinIdentity, createEnclavaTransport, ModelManager, type EnclavaProviderPin } from "../../node";
+import { enclavaReleaseContent, enclavaTestPolicy } from "../fixtures/enclavaAppraisal";
 import { createDiscoveryAdapterFromStore, createMemoryDriver, createSdkStore, createStorageAdapterFromStore } from "../../storage";
 import type { WalletAdapter } from "../../wallet/interfaces";
 
@@ -29,11 +30,9 @@ const coordinate = `38421:${getPublicKey(author)}:test-node`;
 const origin = "https://enclave.invalid";
 const imageRepository = "ghcr.io/routstr/core";
 const digest = `sha256:${"e".repeat(64)}`;
-const release = (imageDigest = digest, signer = releaseSigner, created_at = now) => finalizeEvent({
-  kind: 8428, created_at, tags: [], content: JSON.stringify({
-    schema: "routstr.enclava-image-release.v1", scheme: "enclava-tee", image_digest: imageDigest,
-    image: `${imageRepository}@${imageDigest}`,
-  }),
+const release = (imageDigest = digest, signer = releaseSigner, created_at = now, policyDigest = imageDigest) => finalizeEvent({
+  kind: 8428, created_at, tags: [],
+  content: enclavaReleaseContent(`${imageRepository}@${imageDigest}`, imageDigest, enclavaTestPolicy(policyDigest)),
 }, signer);
 const announce = (reference: NostrEvent, created_at = now) => finalizeEvent({
   kind: 38421, created_at, tags: [["d", "test-node"], ["u", origin], ["attestation", "enclava-tee", origin, reference.id]],
@@ -44,18 +43,6 @@ const review = (node: Uint8Array, label = "lgtm", created_at = now) => finalizeE
 }, reviewer);
 const pin: EnclavaProviderPin = {
   origin, coordinate, releasePubkey: getPublicKey(releaseSigner), imageRepository,
-  policy: JSON.stringify({
-    schema_version: "enclava-trust-policy-v1",
-    target: { image_digests: [digest] },
-    transport: { require_tls_channel_spki: true },
-    required_checks: [
-      "binding.challenge_nonce", "binding.target_origin", "binding.tls_leaf_certificate", "binding.report_data",
-      "amd.certificate_chain", "amd.report_signature", "amd.vcek_binding", "amd.revocation.freshness",
-      "amd.measurement", "amd.tcb", "amd.guest_policy", "artifacts.signatures", "artifacts.relationships",
-      "artifacts.descriptor_measurement", "supply_chain.image_policy", "supply_chain.portable_integrity",
-      "supply_chain.signatures", "platform.runtime_class", "platform.sidecars", "platform.release", "deployment.identity",
-    ],
-  }),
   appraiser: async () => { throw new Error("Tests must not connect to the provider"); },
 };
 
@@ -86,11 +73,13 @@ describe("Enclava discovery/client identity", () => {
   it("checks a pin using only stored signed evidence", async () => {
     const good = release();
     const wrongSigner = release(digest, other);
-    const wrongDigest = release(`sha256:${"a".repeat(64)}`);
+    // The release signs its own digest; a policy naming a different image is the
+    // mismatch, not a different (still self-consistent) release.
+    const wrongPolicy = release(digest, releaseSigner, now, `sha256:${"a".repeat(64)}`);
     const cases = [
       [undefined, "ENCLAVA_IDENTITY_UNAVAILABLE"],
       [wrongSigner, "ENCLAVA_IDENTITY_MISMATCH"],
-      [wrongDigest, "ENCLAVA_POLICY_MISMATCH"],
+      [wrongPolicy, "ENCLAVA_POLICY_MISMATCH"],
       [good, undefined],
     ] as const;
     for (const [signedRelease, code] of cases) {
@@ -102,10 +91,14 @@ describe("Enclava discovery/client identity", () => {
     expect(relay.queries).toEqual([]);
   });
 
-  it("returns a reason instead of throwing for a malformed policy", async () => {
-    const { manager } = await setup();
-    expect(checkEnclavaPinIdentity(manager, { ...pin, policy: "not JSON" })).toMatchObject({
-      ok: false, origin, code: "ENCLAVA_IDENTITY_UNAVAILABLE", reason: expect.stringMatching(/JSON/i),
+  it("returns a policy reason instead of throwing for a malformed release policy", async () => {
+    const malformed = finalizeEvent({ kind: 8428, created_at: now, tags: [], content: JSON.stringify({
+      schema: "routstr.enclava-image-release.v1", scheme: "enclava-tee",
+      image: `${imageRepository}@${digest}`, image_digest: digest, policy: "not a policy",
+    }) }, releaseSigner);
+    const { manager } = await setup([malformed, announce(malformed), review(author)]);
+    expect(checkEnclavaPinIdentity(manager, pin)).toMatchObject({
+      ok: false, origin, code: "ENCLAVA_POLICY_MISMATCH", reason: expect.stringMatching(/policy/i),
     });
     expect(relay.queries).toEqual([]);
   });
@@ -140,10 +133,10 @@ describe("Enclava discovery/client identity", () => {
     await expect(transport.assertReady(origin, "auto")).rejects.toMatchObject({ code: "ENCLAVA_IDENTITY_UNAVAILABLE" });
     expect(relay.queries).toEqual([]);
     relay.events.push(announce(next, now + 1), next, review(author));
-    expect((await client.primeEnclavaProviders()).get(origin)).toMatchObject({
-      status: "rejected", reason: { code: "ENCLAVA_POLICY_MISMATCH" },
-    });
-    await expect(transport.assertReady(origin, "auto")).rejects.toMatchObject({ code: "ENCLAVA_POLICY_MISMATCH" });
+    // Releasing a new image is not a policy change: its signed policy names its
+    // own digest, so loading it admits it without a local re-pin.
+    expect((await client.primeEnclavaProviders()).get(origin)).toMatchObject({ status: "fulfilled" });
+    await expect(transport.assertReady(origin, "auto")).resolves.toBeUndefined();
   });
 
   it("lets an explicit manual enable stand in for a missing review, but not a negative one", async () => {

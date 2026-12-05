@@ -12,7 +12,7 @@ import { createDeadlineHandle } from "../../client/deadlines";
 import { ProviderDeadlineError, ProviderPrewriteError } from "../../client/ProviderFetch";
 import { ENCLAVA_TEST_TLS_CERT as cert, ENCLAVA_TEST_TLS_KEY as key } from "../fixtures/enclavaTls";
 
-import { enclavaTestPolicy, passEnclavaTestAppraisal as pass } from "../fixtures/enclavaAppraisal";
+import { enclavaReleaseContent, enclavaTestPolicy, passEnclavaTestAppraisal as pass } from "../fixtures/enclavaAppraisal";
 
 const nodeKey = new Uint8Array(32).fill(1);
 const teamKey = new Uint8Array(32).fill(2);
@@ -86,14 +86,14 @@ describe("Enclava attested fetch over loopback TLS", () => {
     vi.unstubAllGlobals();
   });
 
-  function options(imageDigest = digest, signer = teamKey): EnclavaProviderConfig {
-    const release = finalizeEvent({ kind: 8428, created_at: 1, tags: [], content: JSON.stringify({
-      schema: "routstr.enclava-image-release.v1", scheme: "enclava-tee", image: `${imageRepository}@${imageDigest}`, image_digest: imageDigest,
-    }) }, signer);
+  function options(imageDigest = digest, signer = teamKey, policyDigest = imageDigest): EnclavaProviderConfig {
+    const release = finalizeEvent({ kind: 8428, created_at: 1, tags: [],
+      content: enclavaReleaseContent(`${imageRepository}@${imageDigest}`, imageDigest, enclavaTestPolicy(policyDigest)),
+    }, signer);
     const announcement = finalizeEvent({ kind: 38421, created_at: 1, content: "", tags: [
       ["d", "test"], ["u", origin], ["attestation", "enclava-tee", origin, release.id],
     ] }, nodeKey);
-    return { coordinate, origin, imageRepository, policy, releasePubkey: getPublicKey(teamKey), ca: cert,
+    return { coordinate, origin, imageRepository, releasePubkey: getPublicKey(teamKey), ca: cert,
       appraiser: input => (appraiseHook ?? pass)(input), resolveIdentity: () => ({ announcement, release }) };
   }
 
@@ -140,15 +140,30 @@ describe("Enclava attested fetch over loopback TLS", () => {
 
   it("checks final origin, policy and release signer before opening TLS", async () => {
     await expect(createEnclavaProviderFetch(options())("https://elsewhere.example/", paid)).rejects.toBeInstanceOf(ProviderPrewriteError);
-    await expect(createEnclavaProviderFetch(options(`sha256:${"b".repeat(64)}`))(`${origin}/v1/wallet/info`))
+    // The signed policy must name the released digest; a policy for another
+    // image is refused before any socket is opened.
+    await expect(createEnclavaProviderFetch(options(digest, teamKey, `sha256:${"b".repeat(64)}`))(`${origin}/v1/wallet/info`))
       .rejects.toMatchObject({ code: "ENCLAVA_POLICY_MISMATCH" });
     await expect(createEnclavaProviderFetch(options(digest, nodeKey))(`${origin}/v1/wallet/info`))
       .rejects.toMatchObject({ code: "ENCLAVA_IDENTITY_MISMATCH" });
     expect(connections).toHaveLength(0);
   });
 
-  it("rejects a BOM-prefixed byte policy at configuration time", () => {
-    expect(() => createEnclavaProviderFetch({ ...options(), policy: new TextEncoder().encode(`\uFEFF${policy}`) })).toThrow();
+  it("refuses a signed policy that drops a baseline check", async () => {
+    const weak = JSON.parse(enclavaTestPolicy(digest));
+    weak.required_checks = weak.required_checks.filter((check: string) => check !== "amd.measurement");
+    const config = { ...options(), resolveIdentity: () => {
+      const release = finalizeEvent({ kind: 8428, created_at: 1, tags: [],
+        content: enclavaReleaseContent(`${imageRepository}@${digest}`, digest, JSON.stringify(weak)),
+      }, teamKey);
+      const announcement = finalizeEvent({ kind: 38421, created_at: 1, content: "", tags: [
+        ["d", "test"], ["u", origin], ["attestation", "enclava-tee", origin, release.id],
+      ] }, nodeKey);
+      return { announcement, release };
+    } };
+    await expect(createEnclavaProviderFetch(config)(`${origin}/v1/wallet/info`))
+      .rejects.toMatchObject({ code: "ENCLAVA_POLICY_MISMATCH" });
+    expect(connections).toHaveLength(0);
   });
 
   it("refuses a runtime that cannot expose the TLS peer certificate", () => {

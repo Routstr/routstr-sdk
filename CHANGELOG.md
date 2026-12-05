@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- The Enclava trust policy is read from the signed kind `8428` release instead
+  of a local file. Pins now carry identity only (origin, coordinate, release
+  signer, image repository). The SDK refuses a release policy that names a
+  different image digest, omits TLS channel binding, or drops any baseline
+  check, so a signer can add requirements but never weaken the appraisal.
+
 - Ship the Enclava JS/WASM verifier with the SDK. `loadEnclavaTrust({ pins })`
   no longer requires separately installed verifier files. Explicit hash-pinned
   verifier overrides remain supported; provider identity, policy, and TLS
