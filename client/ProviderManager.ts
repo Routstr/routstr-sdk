@@ -885,10 +885,60 @@ function pictureHoldSats(
       return undefined;
     }
   }
-  return (
-    Math.max(1, Number(body.n) || 1, Number(body.variants) || 1) * perPicture +
-    inputs
+  return pictureCount(body) * perPicture + inputs;
+}
+
+function pictureCount(body: Record<string, unknown>): number {
+  return Math.max(1, Number(body.n) || 1, Number(body.variants) || 1);
+}
+
+/** A pinned route prices itself: its sats pricing replaces the model's. */
+function withRoutePricing(model: Model, pathPricing?: ModelPathSatsPricing): Model {
+  if (!pathPricing) return model;
+  const routePricing = Object.fromEntries(
+    Object.entries(pathPricing).filter(([, value]) => value !== undefined)
   );
+  return {
+    ...model,
+    sats_pricing: {
+      ...((model.sats_pricing ?? {}) as unknown as Record<string, unknown>),
+      ...routePricing,
+    },
+  } as unknown as Model;
+}
+
+// The node scales a hold for Anthropic fast mode and US-only inference by the
+// larger of the published rate and the model's own
+// (`routstr/payment/usage_multipliers.py`).
+const PUBLISHED_USAGE_MULTIPLIERS: Record<string, Record<string, number>> = {
+  speed: { fast: 2 },
+  inference_geo: { us: 1.1 },
+};
+
+function usageMultiplier(model: Model, body: Record<string, unknown>): number {
+  const own = (model as any).usage_multipliers ?? {};
+  let factor = 1;
+  for (const [field, published] of Object.entries(PUBLISHED_USAGE_MULTIPLIERS)) {
+    const value = typeof body[field] === "string" ? body[field].toLowerCase() : "";
+    const rates = [published[value], own[field]?.[value]].filter(
+      (rate): rate is number => typeof rate === "number"
+    );
+    if (rates.length > 0) factor *= Math.max(...rates);
+  }
+  return factor;
+}
+
+// Searches the node reserves for, per `reserved_web_searches`: a tool's
+// `max_uses`, else the node's default of 8.
+function reservedWebSearches(body: Record<string, unknown>): number {
+  if (!Array.isArray(body.tools)) return 0;
+  let total = 0;
+  for (const tool of body.tools) {
+    const type = tool?.type;
+    if (!(typeof type === "string" && type.startsWith("web_search")) && tool?.name !== "web_search") continue;
+    total += Number.isInteger(tool.max_uses) && tool.max_uses > 0 ? tool.max_uses : 8;
+  }
+  return total;
 }
 
 /** Core only checks the `n` descriptor for a default, single-picture request. */
@@ -2191,21 +2241,7 @@ export class ProviderManager {
       // allowances mis-sizes the deposit in both directions (e.g. one live
       // node: 537 sats reserved against an 804-sat gate without max_tokens,
       // 243 sats against a ~4-sat true cost with max_tokens=4000).
-      if (pathPricing) {
-        const routePricing = Object.fromEntries(
-          Object.entries(pathPricing).filter(([, value]) => value !== undefined)
-        );
-        model = {
-          ...model,
-          sats_pricing: {
-            ...((model.sats_pricing ?? {}) as unknown as Record<
-              string,
-              unknown
-            >),
-            ...routePricing,
-          },
-        } as unknown as Model;
-      }
+      model = withRoutePricing(model, pathPricing);
       const body = requestBody ?? {};
 
       const pictureSats = pictureHoldSats(model, body);
@@ -2336,5 +2372,31 @@ export class ProviderManager {
       const sp = (model as Model)?.sats_pricing as any;
       return sp?.max_cost ?? 50;
     }
+  }
+
+  /**
+   * The most a node's own listing lets it ask for this request, in sats, with
+   * the hold's 5% drift room: every picture at its top price, otherwise the
+   * full `max_cost` envelope scaled for fast/US inference plus the web
+   * searches the node reserves. Undefined when the listing cannot bound it.
+   */
+  getNodeCeilingSats(
+    model: Model,
+    requestBody: Record<string, unknown> = {},
+    pathPricing?: ModelPathSatsPricing
+  ): number | undefined {
+    model = withRoutePricing(model, pathPricing);
+    const sp: any = model.sats_pricing;
+    if (isPictureOnly(model)) {
+      const hold = pictureHoldSats(model, requestBody);
+      if (hold === undefined) return undefined;
+      return Math.max(hold, pictureCount(requestBody) * sp.image_output) * 1.05;
+    }
+    // A route priced without its own envelope cannot be bounded.
+    if (!(sp?.max_cost > 0) || (pathPricing && pathPricing.max_cost === undefined)) {
+      return undefined;
+    }
+    const searches = reservedWebSearches(requestBody) * (sp.web_search || 0);
+    return (sp.max_cost * usageMultiplier(model, requestBody) + searches) * 1.05;
   }
 }
