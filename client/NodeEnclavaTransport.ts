@@ -11,12 +11,11 @@ import {
   MAX_ENCLAVA_PROOF_BUNDLE_BYTES,
   spkiSha256FromPeerCertificate,
   type EnclavaAppraiser,
-  type EnclavaPolicy,
   type EnclavaWasmVerifier,
 } from "./EnclavaAttest";
 import { DEFAULT_TTFB_TIMEOUT_MS } from "./deadlines";
 import { isEventStreamContentType } from "./sse";
-import { assertCanonicalOrigin, verifyEnclavaListing, verifyEnclavaRelease } from "./EnclavaRelease";
+import { assertCanonicalOrigin, isEnclavaPolicyError, verifyEnclavaListing, verifyEnclavaRelease } from "./EnclavaRelease";
 import { setAttestationMetadata } from "./attestationMetadata";
 import { EnclavaProviderPrewriteError } from "./EnclavaErrors";
 export { EnclavaProviderPrewriteError } from "./EnclavaErrors";
@@ -32,13 +31,6 @@ export function createNodeEnclavaAppraiser(verifier: EnclavaWasmVerifier, wasmFi
   });
 }
 
-const REQUIRED_CHECKS = [
-  "binding.challenge_nonce", "binding.target_origin", "binding.tls_leaf_certificate", "binding.report_data",
-  "amd.certificate_chain", "amd.report_signature", "amd.vcek_binding", "amd.revocation.freshness",
-  "amd.measurement", "amd.tcb", "amd.guest_policy", "artifacts.signatures", "artifacts.relationships",
-  "artifacts.descriptor_measurement", "supply_chain.image_policy", "supply_chain.portable_integrity",
-  "supply_chain.signatures", "platform.runtime_class", "platform.sidecars", "platform.release", "deployment.identity",
-];
 const BUFFER_LIMIT = 16 * 1024 * 1024;
 // https.request has no equivalent of fetch/undici's default non-streaming body inactivity limit.
 const BODY_READ_TIMEOUT_MS = 300_000;
@@ -48,7 +40,6 @@ export interface EnclavaProviderConfig {
   origin: string;
   releasePubkey: string;
   imageRepository: string;
-  policy: EnclavaPolicy;
   appraiser: EnclavaAppraiser;
   /** Synchronously read current, already-loaded, review-admitted identity; throw if not admitted. */
   resolveIdentity(): { announcement: NostrEvent; release: NostrEvent };
@@ -304,17 +295,6 @@ export function createEnclavaProviderFetch(config: EnclavaProviderConfig): Provi
   const resolveIdentity = config.resolveIdentity.bind(config);
   assertCanonicalOrigin(origin);
   if (typeof appraiser !== "function") throw new Error("A trusted Enclava appraiser is required");
-  const policy = typeof config.policy === "string" ? config.policy : new Uint8Array(config.policy);
-  const parsed = JSON.parse(typeof policy === "string" ? policy : new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(policy));
-  const checks = parsed?.required_checks;
-  const digests = parsed?.target?.image_digests;
-  if (parsed?.schema_version !== "enclava-trust-policy-v1" || parsed?.transport?.require_tls_channel_spki !== true ||
-      !Array.isArray(digests) || digests.length !== 1 || !/^sha256:[0-9a-f]{64}$/.test(digests[0]) || !Array.isArray(checks) ||
-      checks.some(check => typeof check !== "string") || REQUIRED_CHECKS.some(check => !checks.includes(check))) {
-    throw new Error("Pinned Enclava policy must require TLS binding, one image digest, and all baseline checks");
-  }
-  const expectedDigest = digests[0];
-  const required = new Set<string>([...checks, "transport.tls_channel_spki"]);
   const explicitTimeoutMs = config.timeoutMs === undefined ? undefined : duration(config.timeoutMs, "request timeout", 1);
   const proofTimeoutMs = duration(config.proofTimeoutMs ?? DEFAULT_ENCLAVA_FETCH_TIMEOUT_MS, "proof timeout", 1);
   const failureTtlMs = duration(config.failureTtlMs ?? 5_000, "failure TTL", 0);
@@ -330,17 +310,21 @@ export function createEnclavaProviderFetch(config: EnclavaProviderConfig): Provi
       throw new EnclavaProviderPrewriteError("ENCLAVA_IDENTITY_UNAVAILABLE", "No admitted Enclava identity in discovery", error);
     }
     let claim: ReturnType<typeof verifyEnclavaListing>;
-    let imageDigest: string;
+    let release: ReturnType<typeof verifyEnclavaRelease>;
     try {
       claim = verifyEnclavaListing(identity.announcement, coordinate, origin);
-      ({ imageDigest } = verifyEnclavaRelease(identity.release, claim.releaseId, releasePubkey, imageRepository));
+      release = verifyEnclavaRelease(identity.release, claim.releaseId, releasePubkey, imageRepository);
     } catch (error) {
-      throw new EnclavaProviderPrewriteError("ENCLAVA_IDENTITY_MISMATCH", "Enclava identity does not match the configured pins", error);
+      throw new EnclavaProviderPrewriteError(
+        isEnclavaPolicyError(error) ? "ENCLAVA_POLICY_MISMATCH" : "ENCLAVA_IDENTITY_MISMATCH",
+        isEnclavaPolicyError(error)
+          ? "Signed Enclava release policy is not acceptable"
+          : "Enclava identity does not match the configured pins",
+        error,
+      );
     }
-    if (imageDigest !== expectedDigest) {
-      throw new EnclavaProviderPrewriteError("ENCLAVA_POLICY_MISMATCH", "Release image digest does not match pinned policy");
-    }
-    return claim;
+    return { claim, policy: release.policy,
+      required: new Set<string>([...release.requiredChecks, "transport.tls_channel_spki"]) };
   };
 
   // These functions must be stable for the attestation cache/deduplication key.
@@ -419,7 +403,7 @@ export function createEnclavaProviderFetch(config: EnclavaProviderConfig): Provi
       const cert = socket.getPeerX509Certificate();
       if (!cert) throw new Error("TLS peer has no certificate");
       const spki = await inTime(spkiSha256FromPeerCertificate(cert), signal);
-      const result = await inTime(attestEnclavaProvider({ origin, policy, channelSpkiSha256: spki,
+      const result = await inTime(attestEnclavaProvider({ origin, policy: identity.policy, channelSpkiSha256: spki,
         appraiser: boundedAppraiser, fetchImpl: fetchProof, timeoutMs: proofTimeoutMs,
         // Cache only after the local oracle probe at the end of the window
         // also passes; the cache key includes this socket's SPKI.
@@ -428,7 +412,7 @@ export function createEnclavaProviderFetch(config: EnclavaProviderConfig): Provi
       const appraisal = result.appraisal;
       if (appraisal.challenge_nonce !== result.challengeNonce || appraisal.target_origin !== origin ||
           appraisal.bundle_sha256 !== result.bundleSha256 || appraisal.policy_sha256 !== result.policySha256 ||
-          !appraisal.checks || [...required].some(id => {
+          !appraisal.checks || [...identity.required].some(id => {
             const found = appraisal.checks!.filter(check => check?.id === id);
             return found.length !== 1 || found[0].outcome !== "PASS" ||
               (id === "transport.tls_channel_spki" && (found[0].observed !== spki || found[0].expected !== spki));
@@ -454,7 +438,7 @@ export function createEnclavaProviderFetch(config: EnclavaProviderConfig): Provi
           // Admission may have changed while waiting for appraisal. Read the
           // current local state on the same stack as req.end(), without yielding.
           const current = readVerifiedIdentity();
-          if (current.announcementId !== identity.announcementId || current.releaseId !== identity.releaseId) {
+          if (current.claim.announcementId !== identity.claim.announcementId || current.claim.releaseId !== identity.claim.releaseId) {
             throw new EnclavaProviderPrewriteError("ENCLAVA_IDENTITY_MISMATCH", "Enclava identity changed during appraisal");
           }
           checkBudget();

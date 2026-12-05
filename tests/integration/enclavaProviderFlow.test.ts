@@ -12,7 +12,7 @@ import { createEnclavaTransport, ModelManager, RoutstrClient } from "../../node"
 import { createDiscoveryAdapterFromStore, createMemoryDriver, createSdkStore, createStorageAdapterFromStore } from "../../storage";
 import { createMemoryUsageTrackingDriver } from "../../storage/usageTracking/memory";
 import type { WalletAdapter } from "../../wallet/interfaces";
-import { enclavaTestPolicy, passEnclavaTestAppraisal } from "../fixtures/enclavaAppraisal";
+import { enclavaReleaseContent, enclavaTestPolicy, passEnclavaTestAppraisal } from "../fixtures/enclavaAppraisal";
 import { ENCLAVA_TEST_TLS_CERT as cert, ENCLAVA_TEST_TLS_KEY as key } from "../fixtures/enclavaTls";
 
 const relay = vi.hoisted(() => ({ events: [] as NostrEvent[], filters: [] as Filter[] }));
@@ -112,10 +112,9 @@ async function setup(failProof?: number, refreshOnProof?: number, ttlMs = 30_000
   const pubkey = getPublicKey(providerKey);
   const coordinate = `38421:${pubkey}:loopback`;
   const created_at = Math.floor(Date.now() / 1000);
-  const release = finalizeEvent({ kind: 8428, created_at, tags: [], content: JSON.stringify({
-    schema: "routstr.enclava-image-release.v1", scheme: "enclava-tee", image_digest: digest,
-    image: `${imageRepository}@${digest}`,
-  }) }, releaseKey);
+  const release = finalizeEvent({ kind: 8428, created_at, tags: [],
+    content: enclavaReleaseContent(`${imageRepository}@${digest}`, digest, policy),
+  }, releaseKey);
   eventStore.add(release);
   eventStore.add(finalizeEvent({ kind: 38421, created_at, content: "", tags: [
     ["d", "loopback"], ["u", origin], ["attestation", "enclava-tee", origin, release.id],
@@ -156,7 +155,7 @@ async function setup(failProof?: number, refreshOnProof?: number, ttlMs = 30_000
   };
   const usage = createMemoryUsageTrackingDriver();
   const transport = createEnclavaTransport({
-    pins: [{ coordinate, origin, releasePubkey: getPublicKey(releaseKey), imageRepository, policy, appraiser, ca: cert, ttlMs }],
+    pins: [{ coordinate, origin, releasePubkey: getPublicKey(releaseKey), imageRepository, appraiser, ca: cert, ttlMs }],
     modelManager, discoveryAdapter: discovery,
   });
   const client = new RoutstrClient(wallet, storage, discovery, "min", "apikeys", {

@@ -107,7 +107,7 @@ export interface EnclavaAppraiseContext {
 export interface EnclavaAppraiseInput {
   /** Raw CE-v1 proof-bundle bytes, exactly as served. */
   bundle: Uint8Array;
-  /** Raw pinned policy bytes. */
+  /** Raw policy bytes to appraise against (from the signed release). */
   policy: Uint8Array;
   /** The same policy as UTF-8 JSON text. */
   policyJson: string;
@@ -651,7 +651,7 @@ async function readProofBody(
 }
 
 /**
- * Attest an Enclava provider against a pinned policy.
+ * Attest an Enclava provider against a policy supplied by its signed release.
  *
  * Resolves only on `PASS`. Reuse is scoped to the origin, pinned policy,
  * observed channel SPKI, appraiser and fetch implementation. Caller-managed

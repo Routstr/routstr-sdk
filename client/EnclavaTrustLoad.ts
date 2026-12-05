@@ -10,9 +10,8 @@ import { createNodeEnclavaAppraiser } from "./NodeEnclavaTransport";
 export interface EnclavaTrustSpec {
   /** Omit to use the SDK's packaged verifier; overrides must pin both files. */
   verifier?: { jsPath: string; jsSha256: string; wasmPath: string; wasmSha256: string };
-  pins: Array<Pick<EnclavaProviderPin, "origin" | "coordinate" | "releasePubkey" | "imageRepository" | "ttlMs"> & {
-    policyPath: string; policySha256: string;
-  }>;
+  /** Pins carry identity only: the signed release supplies the policy. */
+  pins: Array<Pick<EnclavaProviderPin, "origin" | "coordinate" | "releasePubkey" | "imageRepository" | "ttlMs">>;
 }
 
 function checkFile(path: string, hash: string): void {
@@ -32,14 +31,13 @@ export function validateEnclavaTrustSpec(spec: EnclavaTrustSpec): EnclavaTrustSp
     verifier = { jsPath, jsSha256, wasmPath, wasmSha256 };
   }
   const origins = new Set<string>();
-  const pins = spec.pins.map(({ origin, coordinate, releasePubkey, imageRepository, ttlMs, policyPath, policySha256 }) => {
+  const pins = spec.pins.map(({ origin, coordinate, releasePubkey, imageRepository, ttlMs }) => {
     const identity = { origin, coordinate, releasePubkey, imageRepository };
     validatePinIdentity(identity);
     if (origins.has(origin)) throw new TypeError(`Duplicate Enclava provider pin: ${origin}`);
     origins.add(origin);
     if (ttlMs !== undefined && (!Number.isSafeInteger(ttlMs) || ttlMs < 0)) throw new TypeError("Expected nonnegative ttlMs");
-    checkFile(policyPath, policySha256);
-    return { ...identity, ...(ttlMs === undefined ? {} : { ttlMs }), policyPath, policySha256 };
+    return { ...identity, ...(ttlMs === undefined ? {} : { ttlMs }) };
   });
   return { ...(verifier && { verifier }), pins };
 }
@@ -63,11 +61,14 @@ async function loadVerifierOverride(verifier: NonNullable<EnclavaTrustSpec["veri
   return createNodeEnclavaAppraiser(module, wasm);
 }
 
-/** Read verified snapshots. A leading ~/ uses the home directory; other relative paths use process.cwd(). */
+/**
+ * Resolve the verifier and return transport pins. Policies are not loaded here:
+ * each pin's policy is read from the signed kind-8428 release at request time.
+ * A leading ~/ in a verifier override uses the home directory; other relative
+ * paths use process.cwd().
+ */
 export async function loadEnclavaTrust(input: EnclavaTrustSpec): Promise<EnclavaProviderPin[]> {
   const { verifier, pins } = validateEnclavaTrustSpec(input);
-  // Check all policies before evaluating any verifier override.
-  const policies = await Promise.all(pins.map(pin => verifiedFile(pin.policyPath, pin.policySha256)));
   const appraiser = verifier ? await loadVerifierOverride(verifier) : createBundledEnclavaAppraiser();
-  return pins.map(({ policyPath, policySha256, ...identity }, i) => ({ ...identity, policy: policies[i], appraiser }));
+  return pins.map(identity => ({ ...identity, appraiser }));
 }

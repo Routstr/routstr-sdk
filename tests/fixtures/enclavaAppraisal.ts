@@ -10,6 +10,12 @@ const checks = [
 export const enclavaTestPolicy = (digest: string) => JSON.stringify({ schema_version: "enclava-trust-policy-v1", required_checks: checks,
   target: { image_digests: [digest] }, transport: { require_tls_channel_spki: true } });
 
+/** Signed content for a kind-8428 release: the policy travels inside the event. */
+export const enclavaReleaseContent = (image: string, imageDigest: string, policy: string = enclavaTestPolicy(imageDigest)) => JSON.stringify({
+  schema: "routstr.enclava-image-release.v1", scheme: "enclava-tee", image, image_digest: imageDigest,
+  policy: JSON.parse(policy),
+});
+
 export async function passEnclavaTestAppraisal({ bundle, policy, context }: EnclavaAppraiseInput) {
   const spki = context.observed_channel_spki_sha256;
   return {
