@@ -146,6 +146,17 @@ describe("automatic ensure-balance funding", () => {
     expect(ctx.sendToken).toHaveBeenCalledTimes(3);
   });
 
+  it("does not fund a key a refund dropped while the top-up waited", async () => {
+    const ctx = await setup(); const manager = ctx.manager(); const blocker = await blockedWallet(ctx);
+    ctx.storage.setApiKey(baseUrl, "key");
+    vi.spyOn(manager, "getTokenBalance").mockResolvedValue(balance(0));
+    const post = vi.spyOn(manager as any, "_postTopUp").mockResolvedValue({ success: true });
+    const waiting = manager.ensureBalance(ensure());
+    ctx.storage.removeApiKey(baseUrl); blocker.release(); await blocker.pending;
+    expect(await waiting).toMatchObject({ success: false, message: expect.stringContaining("no longer stored") });
+    expect(post).not.toHaveBeenCalled();
+  });
+
   it("keeps explicit manual deposits additive", async () => {
     const ctx = await setup(); const manager = ctx.manager();
     vi.spyOn(manager as any, "_postTopUp").mockResolvedValue({ success: true });
