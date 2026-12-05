@@ -24,7 +24,7 @@ export async function packEnclavaVerifier() {
   const bytes = `Uint8Array.from(atob("${wasm.toString("base64")}"), c => c.charCodeAt(0))`;
   await mkdir(dest, { recursive: true });
   await writeFile(`${dest}/index.mjs`, glue.replace(lookup, bytes));
-  for (const file of ["LICENSE", "README.md", "THIRD-PARTY-NOTICES.txt"]) {
+  for (const file of ["LICENSE", "THIRD-PARTY-NOTICES.txt"]) {
     await copyFile(`${source}/${file}`, `${dest}/${file}`);
   }
 }

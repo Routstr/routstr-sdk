@@ -28,7 +28,8 @@ test("the packed SDK lazily ships a standalone verifier for JS hosts", async () 
     const [pack] = JSON.parse(run("npm", ["pack", "--offline", "--json", "--pack-destination", dir], join(import.meta.dir, "../..")));
     await mkdir(pkg, { recursive: true });
     run("tar", ["-xzf", join(dir, pack.filename), "-C", pkg, "--strip-components=1"]);
-    for (const file of ["LICENSE", "THIRD-PARTY-NOTICES.txt", "README.md"]) {
+    expect(pack.files.map((file: { path: string }) => file.path)).not.toContain("dist/enclava-verifier/README.md");
+    for (const file of ["LICENSE", "THIRD-PARTY-NOTICES.txt"]) {
       expect((await readFile(join(pkg, "dist/enclava-verifier", file))).length).toBeGreaterThan(0);
     }
     await writeFile(join(dir, "probe.mjs"), probe);
