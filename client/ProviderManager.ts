@@ -1094,6 +1094,12 @@ export class ProviderManager {
   private failedProviders = new Set<string>();
   /** Track when each scope (provider URL or baseUrl::modelId) last failed */
   private lastFailed = new Map<string, number>();
+  /**
+   * Transport-failure strikes per provider, kept out of `lastFailed` so a
+   * reset never counts toward the hard two-strike cooldown. In-memory only:
+   * the hold a second strike earns is what gets persisted.
+   */
+  private transportStrikes = new Map<string, number>();
   /** Cooldown entries keyed by cooldownKey(baseUrl, modelId) */
   private failureStreaks = new Map<string, FailureStreak>();
   /** Discovery snapshot the streak map was last re-keyed against */
@@ -1103,7 +1109,7 @@ export class ProviderManager {
   private providersOnCoolDown = new Map<string, CooldownEntry>();
   /** Cooldown duration in milliseconds (210 seconds) */
   private static readonly COOLDOWN_DURATION_MS = 210 * 1000;
-  /** Keep an unreachable node out of normal routing through one discovery pass. */
+  /** Hold a node that struck out on transport out of normal routing. */
   private static readonly TRANSPORT_COOLDOWN_MS = 25 * 60_000;
   /**
    * A scope that has not failed for this long is forgotten and starts over at
@@ -1299,6 +1305,14 @@ export class ProviderManager {
         this.lastFailed.delete(key);
       }
     }
+    // Same window for transport strikes: a failure older than it can no
+    // longer pair with a fresh one, so the next reset starts over at one
+    // strike and the map stays bounded.
+    for (const [key, ts] of this.transportStrikes) {
+      if (now - ts >= ProviderManager.COOLDOWN_DURATION_MS) {
+        this.transportStrikes.delete(key);
+      }
+    }
 
     this.sweepFailureStreaks(now);
 
@@ -1413,8 +1427,13 @@ export class ProviderManager {
    *   provider (the canonical path identity, see canonicalModelPath).
    * - With `modelId` only: only that model is cooled down on the provider.
    * - Without either: the whole provider is cooled down (legacy behavior),
-   *   unless explicitly classified as a transport failure, which starts a
-   *   longer hold immediately. That hold is a last-resort routing candidate.
+   *   unless explicitly classified as a transport failure, which strikes
+   *   against the hard policy's window and starts a longer hold on the
+   *   second strike. That hold is a last-resort routing candidate.
+   *
+   * A single transport failure deliberately leaves the provider unheld and at
+   * its normal rank: one reset is a blip that the next attempt can disprove,
+   * so the second strike comes from a real retry rather than a timer.
    */
   markFailed(
     baseUrl: string,
@@ -1463,6 +1482,17 @@ export class ProviderManager {
       // A transport failure must not downgrade an existing hard cooldown.
       const existing = this.providersOnCoolDown.get(key);
       if (existing && !existing.transportFailure) return;
+      // Two strikes, like the hard policy: while unheld the provider keeps
+      // its normal rank, so the retry that earns the second strike is the
+      // next request that would have used it.
+      const previous = this.transportStrikes.get(key);
+      this.transportStrikes.set(key, now);
+      if (
+        previous === undefined ||
+        now - previous >= ProviderManager.COOLDOWN_DURATION_MS
+      ) {
+        return;
+      }
       const cooldownUntil = now + ProviderManager.TRANSPORT_COOLDOWN_MS;
       this.providersOnCoolDown.set(key, { baseUrl, timestamp: now, cooldownUntil, transportFailure: true });
       this.store?.getState().addProviderOnCooldown(baseUrl, now, undefined, undefined, cooldownUntil, true);
@@ -1506,6 +1536,7 @@ export class ProviderManager {
     this.cleanupExpiredCooldowns();
     if (modelId !== undefined) modelId = this.canonicalizeModelId(modelId);
     if (modelId === undefined && modelPath === undefined) {
+      this.transportStrikes.delete(cooldownKey(baseUrl));
       for (const [key, entry] of [...this.providersOnCoolDown]) {
         if (entry.baseUrl === baseUrl) {
           this.providersOnCoolDown.delete(key);
@@ -1587,6 +1618,9 @@ export class ProviderManager {
     const hadStreak = this.failureStreaks.delete(key);
     this.lastFailed.delete(key);
     const transportKey = cooldownKey(baseUrl);
+    // A served request proves the transport recovered, so the next reset
+    // starts the strike count over regardless of the scope that succeeded.
+    this.transportStrikes.delete(transportKey);
     const hasTransportHold = this.providersOnCoolDown.get(transportKey)?.transportFailure;
     const hadCooldown = !(key === transportKey && hasTransportHold) && this.providersOnCoolDown.delete(key);
     if (key !== transportKey && hasTransportHold) {
@@ -1617,6 +1651,7 @@ export class ProviderManager {
    */
   clearCooldowns(): void {
     this.providersOnCoolDown.clear();
+    this.transportStrikes.clear();
     // Persist to store
     if (this.store) {
       this.store.getState().clearProvidersOnCooldown();
@@ -1629,6 +1664,7 @@ export class ProviderManager {
    */
   clearFailureHistory(): void {
     this.lastFailed.clear();
+    this.transportStrikes.clear();
     this.failureStreaks.clear();
     this.persistFailureStreaks();
     // Persist to store

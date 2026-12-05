@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- A transport failure no longer holds a provider on its own. The first one
+  leaves the provider at its normal rank, so the retry that would have used it
+  is what earns the second strike; two inside the 210-second failure window put
+  the node on the same persisted 25-minute hold as before. Any successful
+  request or newer model discovery clears the strike count along with the hold.
 - Ship the Enclava JS/WASM verifier with the SDK. `loadEnclavaTrust({ pins })`
   no longer requires separately installed verifier files. Explicit hash-pinned
   verifier overrides remain supported; provider identity, policy, and TLS
