@@ -72,6 +72,38 @@ describe("Enclava trust loader", () => {
     expect(validateEnclavaTrustSpec(spec)).toEqual(spec);
   });
 
+  it("uses the packaged appraiser with a verified policy when no verifier override is supplied", async () => {
+    const { pins } = specFor();
+    await writeFile(join(home, "policy.json"), policy);
+    expect(validateEnclavaTrustSpec({ pins })).toEqual({ pins });
+    // The pinned-trust API must not pick up a custom module implicitly.
+    vi.stubEnv("ROUTSTR_ENCLAVA_VERIFIER_MODULE", "untrusted-ambient-module");
+    const [pin] = await loadEnclavaTrust({ pins });
+    const policyBytes = pin.policy as Uint8Array;
+    expect(new TextDecoder().decode(policyBytes)).toBe(policy);
+    // Real appraisal, not a module-import smoke test: no override is present
+    // in the temp HOME and the packaged verifier identifies malformed evidence.
+    const bundle = Uint8Array.of(1);
+    expect(await pin.appraiser({
+      bundle, policy: policyBytes, policyJson: policy,
+      context: { challenge_nonce: "0".repeat(64), expected_target_origin: origin,
+        now_unix_seconds: 0, observed_channel_spki_sha256: "1".repeat(64) },
+    })).toMatchObject({
+      verdict: "FAIL", bundle_sha256: sha256(bundle), policy_sha256: sha256(policy),
+      checks: expect.arrayContaining([expect.objectContaining({ id: "bundle.structure", outcome: "FAIL" })]),
+    });
+  });
+
+  it("still rejects a modified policy with the packaged verifier", async () => {
+    const { pins } = specFor();
+    await writeFile(join(home, "policy.json"), policy + " ");
+    await expect(loadEnclavaTrust({ pins })).rejects.toThrow(/SHA-256 mismatch/);
+  });
+
+  it.each([null, false, {}, { jsPath: "~/verifier.js" }])("rejects malformed verifier overrides rather than falling back", override => {
+    expect(() => validateEnclavaTrustSpec({ ...specFor(), verifier: override } as never)).toThrow(TypeError);
+  });
+
   it.each([-1, 0.5, Infinity, NaN, Number.MAX_SAFE_INTEGER + 1])("rejects invalid ttlMs %s", ttlMs => {
     const spec = specFor();
     spec.pins[0].ttlMs = ttlMs;

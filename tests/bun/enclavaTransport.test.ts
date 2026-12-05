@@ -77,9 +77,7 @@ export function verify_bundle(bundle, policy, contextJson) {
 }
 `;
 
-// A valid, empty WebAssembly module: enough to prove the pinned bytes are the
-// bytes that get compiled and instantiated, without vendoring the 1.2 MB
-// `enclava-verifier-web` artifact into the repository.
+// A valid, empty WebAssembly module for testing explicit verifier overrides.
 const EMPTY_WASM = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
 
 describe("Enclava attested transport on Bun", () => {
@@ -280,9 +278,8 @@ describe("Enclava attested transport on Bun", () => {
 });
 
 /**
- * The real `enclava-verifier-web` artifact cannot live in this repository.
- * Point these at a verified copy (see the SDK README, "Operate and re-pin") to
- * replay a retained bundle through the pinned WASM verifier on Bun:
+ * Optional override-path replay. Point these at independently verified files
+ * (or the pair in vendor/enclava) and retained evidence for the same deployment:
  *
  *   ENCLAVA_VERIFIER_JS=/path/pkg/enclava_verifier_wasm.js \
  *   ENCLAVA_VERIFIER_WASM=/path/pkg/enclava_verifier_wasm_bg.wasm \

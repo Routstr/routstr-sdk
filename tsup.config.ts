@@ -1,8 +1,10 @@
 import { defineConfig } from "tsup";
+import { packEnclavaVerifier } from "./scripts/pack-enclava-verifier";
 
 export default defineConfig({
   entry: [
     "index.ts",
+    "client/EnclavaAttest.ts",
     "browser.ts",
     "node.ts",
     "bun.ts",
@@ -18,6 +20,7 @@ export default defineConfig({
   splitting: false,
   sourcemap: true,
   clean: true,
-  external: ["better-sqlite3", "bun:sqlite", "applesauce-sqlite"],
+  onSuccess: packEnclavaVerifier,
+  external: ["#enclava-verifier", "better-sqlite3", "bun:sqlite", "applesauce-sqlite"],
   treeshake: true,
 });

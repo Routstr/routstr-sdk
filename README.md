@@ -90,9 +90,9 @@ const client = new RoutstrClient(
 ## Enclava routing modes (Node.js and Bun)
 
 Enclava is configured on `RoutstrClient`, not on individual requests. The host
-chooses the mode independently of the approved trust material: pins, policies,
-and executable verifier artifacts come from trusted deployment configuration,
-not provider metadata or request input.
+chooses the mode and supplies the trusted provider pins and policy. By default
+the verifier comes from the SDK package, not the provider. Neither provider
+metadata nor request input may select executable verifier code.
 
 | Mode | Eligible origins | Enclava attestation |
 | --- | --- | --- |
@@ -140,12 +140,14 @@ Deno, or workers. Browsers cannot inspect the TLS peer key.
    not enough. An explicit manual enable (`setManuallyEnabledProviders`) is the
    operator's own trust decision and can stand in for a missing or disabled
    review label; a later negative review still blocks.
-2. Supply these pins, policy paths and hashes, and the verifier JS/WASM paths
-   and hashes in an `EnclavaTrustSpec`. `validateEnclavaTrustSpec` validates the
-   configuration without I/O. `loadEnclavaTrust` checks the hashes, imports the
-   verified JS bytes, and returns pins that include the verified policy and an
-   appraiser. Paths starting with `~/` resolve from the home directory; other
-   relative paths resolve from `process.cwd()`.
+2. Pass `{ pins }` to `loadEnclavaTrust` to use the bundled verifier. Each
+   pin still needs its policy path and hash: the verifier checks evidence, it
+   does not choose which deployment to trust. For a custom verifier, supply
+   `verifier: { jsPath, jsSha256, wasmPath, wasmSha256 }` as before.
+   `validateEnclavaTrustSpec` validates configuration without I/O;
+   `loadEnclavaTrust` checks the configured files and returns transport pins.
+   Paths starting with `~/` resolve from the home directory; other relative
+   paths resolve from `process.cwd()`.
 3. Bootstrap providers and fetch models normally. Trust pins are **not** a
    provider registry. Use the **same** `ModelManager` and discovery adapter for
    the transport and the routing helpers. Prime the signed identities before
@@ -261,9 +263,22 @@ A per-call `logger` does not replace the client's default logger: requests
 without an override use the client logger, or `deps.logger` for the
 `fetchAIResponse` helper. These options do not change Enclava policy.
 
+### Verifier distribution and browser support
+
+The SDK ships the [Enclava v0.1.22 verifier](vendor/enclava/README.md).
+It is loaded on demand, not downloaded from the provider. The verifier
+implementation is independent of the approved image version: an image update
+can require a new release and policy without changing verifier code.
+
+Browser applications can use the proof helpers from `@routstr/sdk/enclava`.
+Running the verifier in a browser does not attest a browser `fetch`: ordinary
+browser JavaScript cannot observe the peer TLS key to satisfy a channel-bound
+policy. The Node/Bun attested transport is not exported by this proof-only
+entrypoint.
+
 ### Operate and re-pin
 
-- Obtain the Enclava web verifier loader and matching WASM binary from the
+- Only for a **custom verifier**: obtain the Enclava web verifier loader and matching WASM binary from the
   **same pinned** [`enclava-labs/cap` release](https://github.com/enclava-labs/cap/releases)
   (`enclava-verifier-web`), or build both from a reviewed revision. Verify
   provenance and independently approved hashes of both files before loading
@@ -288,8 +303,7 @@ without an override use the client logger, or `deps.logger` for the
 A live SDK check requires the canonical origin to serve
 `/.well-known/confidential/proof-bundle`, the signed kind `38421` attestation
 tuple and exact `8428` release on reachable relays, an enabled kind `38425`
-review, a catalog entry for an available model, and a verified local policy and
-verifier. The example's optional paid smoke also needs a configured mint. Use
+review, a catalog entry for an available model, and a verified local policy. The example's optional paid smoke also needs a configured mint. Use
 an isolated wallet: the SDK can bootstrap or top up a provider key. To avoid
 funding during the check, use a pre-funded key with enough balance for the
 request and its proactive top-up margin.
