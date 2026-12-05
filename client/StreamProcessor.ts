@@ -72,6 +72,7 @@ export class StreamProcessor {
     let citations: string[] | undefined;
     let annotations: AnnotationData[] | undefined;
     let responseId: string | undefined;
+    let error: string | undefined;
 
     try {
       while (true) {
@@ -126,6 +127,9 @@ export class StreamProcessor {
           if (parsed.responseId) {
             responseId = parsed.responseId;
           }
+          if (parsed.error) {
+            error = parsed.error;
+          }
           if (parsed.citations) {
             citations = parsed.citations;
           }
@@ -153,6 +157,7 @@ export class StreamProcessor {
       finish_reason,
       citations,
       annotations,
+      error,
     };
   }
 
@@ -169,6 +174,7 @@ export class StreamProcessor {
     annotations?: AnnotationData[];
     images?: ImageData[];
     responseId?: string;
+    error?: string;
   } | null {
     if (!line.trim()) return null;
 
@@ -232,6 +238,12 @@ export class StreamProcessor {
       // Extract annotations
       if (parsed.annotations) {
         result.annotations = parsed.annotations;
+      }
+
+      // The upstream failed, or core ended a stalled stream, after it began.
+      if (parsed.error) {
+        result.error =
+          typeof parsed.error === "string" ? parsed.error : parsed.error.message || "The provider stopped with an error.";
       }
 
       // Extract finish reason
