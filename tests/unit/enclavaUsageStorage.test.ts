@@ -12,6 +12,7 @@ const attestation = {
   policy_sha256: "b".repeat(64),
   channel_spki_sha256: "c".repeat(64),
 };
+const releasedAttestation = { ...attestation, release_id: "d".repeat(64) };
 const entry: UsageTrackingEntry = {
   id: "entry",
   timestamp: 100,
@@ -29,6 +30,13 @@ const entry: UsageTrackingEntry = {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("usage attestation storage", () => {
+  it("round-trips the authorizing release id beside the appraisal hashes", async () => {
+    const usage = createMemoryUsageTrackingDriver();
+    const withRelease = { ...entry, attestation: releasedAttestation };
+    await usage.append(withRelease);
+    expect(await usage.list()).toEqual([withRelease]);
+  });
+
   it("round-trips attestation through the memory usage driver", async () => {
     const usage = createMemoryUsageTrackingDriver();
     await usage.append(entry);

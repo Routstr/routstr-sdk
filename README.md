@@ -278,6 +278,50 @@ browser JavaScript cannot observe the peer TLS key to satisfy a channel-bound
 policy. The Node/Bun attested transport is not exported by this proof-only
 entrypoint.
 
+### Trust model: who decides what
+
+The signed kind-8428 release is the authority for **which deployment and which
+hardware it runs on**: the accepted measurement, minimum TCB, deployment and
+supply-chain identities, and the image digest. That is what makes an ordinary
+deployment update possible without an SDK release.
+
+The SDK independently pins the parts a release signer must not be able to lower:
+
+- **AMD roots.** `ENCLAVA_TRUSTED_AMD_ARK_SHA256` lists the ARKs this SDK
+  accepts. A policy must anchor every root it names to that list. Adding or
+  rotating an AMD root (Milan, Turin, a new ARK) requires an SDK release; that
+  cost is deliberate, since it is the one anchor the signer does not control.
+- **No debug guests.** The policy must force the SEV-SNP guest-policy DEBUG bit
+  (bit 19) off: the mask must cover it and the value must clear it. A policy
+  that leaves it unconstrained or requires it set is refused.
+- **Shape.** `enclava-trust-policy-v1`, TLS channel binding required, exactly
+  the released image digest, and every baseline check present (adds are allowed).
+
+`policy_sha256` is the SHA-256 of that exact signed policy text, so an auditor
+can reproduce it from the event. When publishing, embed the policy object as
+its JSON text; whitespace outside the value (such as a file's trailing newline)
+is not part of the hashed bytes.
+
+The SDK does **not** hardcode a TCB floor. Microcode and SNP firmware revision
+numbers move routinely, and a fixed floor would break honest deployments
+between SDK releases; the TCB minimum is the signer's assertion. Review it as
+part of re-pinning if you need a specific floor.
+
+Replacing a kind-8428 release is **not** revocation. A client that already
+holds a listing keeps accepting fresh proofs under the retired release and its
+policy until it refreshes discovery: the old release id is still signed and the
+new one does not retract it. Signed expiry and a minimum-release-epoch rule
+would fix that and are **not implemented**; until they are, treat a compromised
+release as requiring a client-side re-pin or a new pinned signer.
+
+`checkEnclavaPinIdentity` (used by daemon readiness surfaces) proves only that
+the stored listing resolves to a release signed by the pinned key, that the
+release names the pinned repository/digest, and that its policy passes the
+baseline above — including the AMD-root and debug-off constraints. It does not
+run the verifier over a real proof and does not validate every verifier-side
+schema field, so a policy that is malformed in some other way fails closed at
+the first request, not at readiness.
+
 ### Operate and re-pin
 
 - Only for a **custom verifier**: obtain the Enclava web verifier loader and matching WASM binary from the

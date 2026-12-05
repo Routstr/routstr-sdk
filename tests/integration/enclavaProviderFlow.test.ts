@@ -167,7 +167,7 @@ async function setup(failProof?: number, refreshOnProof?: number, ttlMs = 30_000
   const route = () => client.routeRequest({ baseUrl, mintUrl, path: inferencePath, method: "POST", modelId,
     pinnedProvider: true, body: { model: modelId, messages: [{ role: "user", content: prompt }] } });
   return { setInferenceReply: (reply: (res: ServerResponse) => void) => { inferenceReply = reply; },
-    client, storage, baseUrl, usage, paid, proofs, appraised, httpBytes, certBySocket, ambient, route, sendToken, receiveToken, eventStore, modelManager, withdrawal, coordinate, origin };
+    client, storage, baseUrl, usage, paid, proofs, appraised, httpBytes, certBySocket, ambient, route, sendToken, receiveToken, eventStore, modelManager, withdrawal, coordinate, origin, releaseId: release.id };
 }
 
 it("exchanges a bootstrap token, routes inference, and tops up on appraised HTTPS sockets", async () => {
@@ -184,7 +184,7 @@ it("exchanges a bootstrap token, routes inference, and tops up on appraised HTTP
   expect(JSON.parse(inference.body)).toMatchObject({ messages: [{ content: prompt }] });
   const spki = new X509Certificate(t.certBySocket.get(inference.socket)!).publicKey.export({ type: "spki", format: "der" });
   const expectedAudit = { bundle_sha256: sha256(t.proofs[0].bundle), policy_sha256: sha256(policy),
-    channel_spki_sha256: sha256(spki) };
+    channel_spki_sha256: sha256(spki), release_id: t.releaseId };
   expect(t.appraised[0].observedSpki).toBe(expectedAudit.channel_spki_sha256);
   expect(response.headers.get("x-routstr-bundle-sha256")).toBe(fakeDigest);
   expect(response.attestation).toEqual(expectedAudit);

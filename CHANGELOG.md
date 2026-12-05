@@ -8,6 +8,20 @@
   different image digest, omits TLS channel binding, or drops any baseline
   check, so a signer can add requirements but never weaken the appraisal.
 
+- The signed policy reaches the verifier as its exact signed JSON text.
+  `JSON.parse`/`JSON.stringify` rounded u64 members (the guest-policy mask is
+  2^64-1), which the verifier rejects as malformed; the SDK now extracts the
+  `policy` member's raw text and hashes that for `policy_sha256`.
+
+- The SDK independently pins the AMD ARK allowlist and requires the release
+  policy to force the SEV-SNP guest-policy DEBUG bit off, so a release signer
+  cannot lower the hardware anchor or admit a debug guest. No TCB floor is
+  hardcoded; the release signer's minimum is used.
+
+- Attestation metadata (`response.attestation`, usage rows) carries the
+  authorizing `release_id` next to `policy_sha256` when the transport recorded
+  it. The field is optional and old rows still parse.
+
 - Ship the Enclava JS/WASM verifier with the SDK. `loadEnclavaTrust({ pins })`
   no longer requires separately installed verifier files. Explicit hash-pinned
   verifier overrides remain supported; provider identity, policy, and TLS
