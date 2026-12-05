@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Ship the Enclava JS/WASM verifier with the SDK. `loadEnclavaTrust({ pins })`
+  no longer requires separately installed verifier files. Explicit hash-pinned
+  verifier overrides remain supported; provider identity, policy, and TLS
+  channel-binding requirements are unchanged.
+
 ## 0.6.0
 
 ### New: client-configured Enclava attestation

@@ -10,11 +10,10 @@
  * This module owns the protocol half: challenge nonce, bundle fetch, appraisal
  * caching, and fail-closed verdict handling. The cryptographic appraisal is
  * delegated to an {@link EnclavaAppraiser} so the SDK stays browser-safe and
- * dependency-free. Two appraisers ship here:
+ * free of platform-specific dependencies:
  *
- * - {@link createWasmEnclavaAppraiser} drives Enclava's own verifier
- *   (`enclava-verifier-wasm`, published as the `enclava-verifier-web` release
- *   asset of `enclava-labs/cap`). It is imported lazily and never hard-required.
+ * - {@link createBundledEnclavaAppraiser} lazily loads the SDK-pinned verifier.
+ * - {@link createWasmEnclavaAppraiser} also supports a host-supplied module.
  * - {@link createModuleEnclavaAppraiser} takes an already-loaded verifier module,
  *   for bundlers that refuse runtime imports.
  *
@@ -51,7 +50,6 @@ export const DEFAULT_ENCLAVA_FETCH_TIMEOUT_MS = 15_000;
 const DEFAULT_FAILURE_TTL_MS = 5_000;
 const MAX_CACHE_ENTRIES = 64;
 
-const NATIVE_VERIFIER_MODULE = "enclava-verifier-wasm";
 const ENCLAVA_VERIFIER_MODULE_ENV = "ROUTSTR_ENCLAVA_VERIFIER_MODULE";
 
 /** Policy bytes, or the same JSON as a string. */
@@ -1016,28 +1014,34 @@ export function createModuleEnclavaAppraiser(
   };
 }
 
-/**
- * Appraise with Enclava's wasm verifier, imported lazily so the SDK stays
- * dependency-free. The module is resolved at call time from `specifier` (or
- * `ROUTSTR_ENCLAVA_VERIFIER_MODULE`), never at import time, so bundlers that do
- * not have it installed are unaffected.
- *
- * The verifier is not on npm: take `enclava-verifier-web.tar.gz` from the
- * `enclava-labs/cap` release you trust, verify it, and expose its `pkg/` on the
- * module resolution path (or alias it).
- */
+/** Lazy and shared: one initialization even if several SDK callers use the default. */
+let bundled: Promise<EnclavaAppraiser> | undefined;
+
+/** Use only the SDK's pinned verifier; never consult environment or provider input. */
+export function createBundledEnclavaAppraiser(): EnclavaAppraiser {
+  return async input => {
+    bundled ??= import("#enclava-verifier").then(createModuleEnclavaAppraiser).catch(cause => {
+      bundled = undefined;
+      throw new EnclavaAttestationError("ENCLAVA_VERIFIER_UNAVAILABLE",
+        "Could not load the SDK's bundled Enclava verifier", { cause });
+    });
+    return (await bundled)(input);
+  };
+}
+
+/** Use an explicit module, then the host environment override, otherwise the bundled verifier. */
 export function createWasmEnclavaAppraiser(
   specifier?: string
 ): EnclavaAppraiser {
-  const resolvedSpecifier =
-    specifier ?? readEnv(ENCLAVA_VERIFIER_MODULE_ENV) ?? NATIVE_VERIFIER_MODULE;
+  const resolvedSpecifier = specifier ?? readEnv(ENCLAVA_VERIFIER_MODULE_ENV);
+  if (resolvedSpecifier === undefined) return createBundledEnclavaAppraiser();
   let appraiseWithModule: Promise<EnclavaAppraiser> | undefined;
 
   const load = async (): Promise<EnclavaAppraiser> => {
     appraiseWithModule ??= (async () => {
       let imported: EnclavaWasmVerifier;
       try {
-        // The ignore comments are load-bearing: they keep bundlers from
+        // The ignore comments apply only to explicit overrides: keep bundlers from
         // statically resolving an optional dependency.
         imported = (await import(
           /* webpackIgnore: true */ /* @vite-ignore */ resolvedSpecifier
@@ -1047,9 +1051,7 @@ export function createWasmEnclavaAppraiser(
           "ENCLAVA_VERIFIER_UNAVAILABLE",
           `Cannot load the Enclava verifier module "${resolvedSpecifier}". ` +
             `Pass \`appraiser\` (createModuleEnclavaAppraiser with a loaded ` +
-            `verifier, or a custom one), install the module, or set ` +
-            `${ENCLAVA_VERIFIER_MODULE_ENV}. Get it from the ` +
-            `enclava-verifier-web release asset of enclava-labs/cap.`,
+            `verifier, or a custom one), or remove the module override to use the bundled verifier.`,
           { cause: error }
         );
       }

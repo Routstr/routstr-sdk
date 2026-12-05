@@ -5,6 +5,9 @@
   "main": "./dist/index.js",
   "module": "./dist/index.mjs",
   "types": "./dist/index.d.ts",
+  "imports": {
+    "#enclava-verifier": "./dist/enclava-verifier/index.mjs"
+  },
   "exports": {
     ".": {
       "types": "./dist/index.d.mts",
@@ -15,6 +18,11 @@
       "types": "./dist/browser.d.mts",
       "import": "./dist/browser.mjs",
       "require": "./dist/browser.js"
+    },
+    "./enclava": {
+      "types": "./dist/client/EnclavaAttest.d.mts",
+      "import": "./dist/client/EnclavaAttest.mjs",
+      "require": "./dist/client/EnclavaAttest.js"
     },
     "./node": {
       "types": "./dist/node.d.mts",

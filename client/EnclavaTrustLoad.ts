@@ -2,12 +2,14 @@ import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
+import { createBundledEnclavaAppraiser } from "./EnclavaAttest";
 import { validatePinIdentity } from "./EnclavaRelease";
 import type { EnclavaProviderPin } from "./EnclavaTrustNode";
 import { createNodeEnclavaAppraiser } from "./NodeEnclavaTransport";
 
 export interface EnclavaTrustSpec {
-  verifier: { jsPath: string; jsSha256: string; wasmPath: string; wasmSha256: string };
+  /** Omit to use the SDK's packaged verifier; overrides must pin both files. */
+  verifier?: { jsPath: string; jsSha256: string; wasmPath: string; wasmSha256: string };
   pins: Array<Pick<EnclavaProviderPin, "origin" | "coordinate" | "releasePubkey" | "imageRepository" | "ttlMs"> & {
     policyPath: string; policySha256: string;
   }>;
@@ -20,10 +22,15 @@ function checkFile(path: string, hash: string): void {
 
 /** Validate host-supplied configuration without opening files or executing code. */
 export function validateEnclavaTrustSpec(spec: EnclavaTrustSpec): EnclavaTrustSpec {
-  if (!spec?.verifier || !Array.isArray(spec.pins)) throw new TypeError("Expected Enclava verifier and pins");
-  const { jsPath, jsSha256, wasmPath, wasmSha256 } = spec.verifier;
-  checkFile(jsPath, jsSha256);
-  checkFile(wasmPath, wasmSha256);
+  if (!Array.isArray(spec?.pins)) throw new TypeError("Expected Enclava pins");
+  let verifier: EnclavaTrustSpec["verifier"];
+  if (spec.verifier !== undefined) {
+    if (!spec.verifier || typeof spec.verifier !== "object") throw new TypeError("Expected an Enclava verifier override");
+    const { jsPath, jsSha256, wasmPath, wasmSha256 } = spec.verifier;
+    checkFile(jsPath, jsSha256);
+    checkFile(wasmPath, wasmSha256);
+    verifier = { jsPath, jsSha256, wasmPath, wasmSha256 };
+  }
   const origins = new Set<string>();
   const pins = spec.pins.map(({ origin, coordinate, releasePubkey, imageRepository, ttlMs, policyPath, policySha256 }) => {
     const identity = { origin, coordinate, releasePubkey, imageRepository };
@@ -34,7 +41,7 @@ export function validateEnclavaTrustSpec(spec: EnclavaTrustSpec): EnclavaTrustSp
     checkFile(policyPath, policySha256);
     return { ...identity, ...(ttlMs === undefined ? {} : { ttlMs }), policyPath, policySha256 };
   });
-  return { verifier: { jsPath, jsSha256, wasmPath, wasmSha256 }, pins };
+  return { ...(verifier && { verifier }), pins };
 }
 
 async function verifiedFile(path: string, digest: string) {
@@ -43,12 +50,9 @@ async function verifiedFile(path: string, digest: string) {
   return bytes;
 }
 
-/** Read verified snapshots. A leading ~/ uses the home directory; other relative paths use process.cwd(). */
-export async function loadEnclavaTrust(input: EnclavaTrustSpec): Promise<EnclavaProviderPin[]> {
-  const { verifier, pins } = validateEnclavaTrustSpec(input);
-  const [js, wasm, policies] = await Promise.all([
+async function loadVerifierOverride(verifier: NonNullable<EnclavaTrustSpec["verifier"]>) {
+  const [js, wasm] = await Promise.all([
     verifiedFile(verifier.jsPath, verifier.jsSha256), verifiedFile(verifier.wasmPath, verifier.wasmSha256),
-    Promise.all(pins.map(pin => verifiedFile(pin.policyPath, pin.policySha256))),
   ]);
   // wasm-bindgen caches its initialized binary inside the JS module. Give a
   // rotated binary its own module even when its loader bytes are unchanged.
@@ -56,6 +60,14 @@ export async function loadEnclavaTrust(input: EnclavaTrustSpec): Promise<Enclava
   if (typeof module.default !== "function" || typeof module.verify_bundle !== "function") {
     throw new TypeError("Verified Enclava loader must export default and verify_bundle functions");
   }
-  const appraiser = createNodeEnclavaAppraiser(module, wasm);
+  return createNodeEnclavaAppraiser(module, wasm);
+}
+
+/** Read verified snapshots. A leading ~/ uses the home directory; other relative paths use process.cwd(). */
+export async function loadEnclavaTrust(input: EnclavaTrustSpec): Promise<EnclavaProviderPin[]> {
+  const { verifier, pins } = validateEnclavaTrustSpec(input);
+  // Check all policies before evaluating any verifier override.
+  const policies = await Promise.all(pins.map(pin => verifiedFile(pin.policyPath, pin.policySha256)));
+  const appraiser = verifier ? await loadVerifierOverride(verifier) : createBundledEnclavaAppraiser();
   return pins.map(({ policyPath, policySha256, ...identity }, i) => ({ ...identity, policy: policies[i], appraiser }));
 }
