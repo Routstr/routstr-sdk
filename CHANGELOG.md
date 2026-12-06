@@ -2,12 +2,21 @@
 
 ## Unreleased
 
-- The Enclava trust policy is read from the signed kind `8428` release instead
-  of a local file. Pins now carry identity only (origin, coordinate, release
-  signer, image repository). The SDK refuses a release policy that names a
-  different image digest, omits TLS channel binding, or drops any baseline
-  check, so a signer can add requirements but never weaken the appraisal.
+- Replace local and release-embedded policies with `routstr.enclava-image-release.v2`.
+  The Routstr team signs per-image platform facts and exact CI provenance once.
+  Each node operator publishes a scoped `enclava-node-v1` org/app/keyring tuple
+  alongside the release reference in its signed `38421`. The SDK combines these
+  inputs with its global hardware, Sigstore and TLS requirements into a v1
+  policy for bundled Enclava v0.1.22. Missing or ambiguous inputs fail closed.
+  No local policy file or per-node team approval required.
 
+  A v2 `8428` carries image facts plus a `platform` profile, not a finished
+  policy: the effective verifier policy is composed from the verified release,
+  the node's signed `enclava-node-v1` claim, and SDK constants, so it is not a
+  byte-exact copy of a team-authored policy document.
+- Enforce optional signed `not_after` at readiness and immediately before write,
+  even for cached appraisals. Usage provenance records both `release_id` and
+  `listing_id`; `policy_sha256` hashes the effective, lossless verifier input.
 - Ship the Enclava JS/WASM verifier with the SDK. `loadEnclavaTrust({ pins })`
   no longer requires separately installed verifier files. Explicit hash-pinned
   verifier overrides remain supported; provider identity, policy, and TLS

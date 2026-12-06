@@ -91,10 +91,19 @@ const client = new RoutstrClient(
 
 Enclava is configured on `RoutstrClient`, not on individual requests. The host
 chooses the mode and supplies the trusted provider pins: origin, listing
-coordinate, release signer and image repository. The expected measurements,
-deployment identity and required checks travel inside the signed kind `8428`
-release. By default the verifier comes from the SDK package, not the provider.
+coordinate, release signer and image repository. The Routstr team signs the image
+and its platform profile once in a **v2 kind `8428`**; every node operator can
+reference that event. Each node operator signs the org ID, app ID and keyring
+fingerprint it claims for its own origin. The SDK supplies the global security
+baseline and passes the assembled v1 policy to its bundled verifier.
 Neither provider metadata nor request input may select executable verifier code.
+
+A v2 kind `8428` carries the image facts plus a `platform` profile, not a
+finished policy document. The SDK composes the effective verifier policy from
+three signed-or-pinned inputs: the verified release, the node's signed
+`enclava-node-v1` claim, and SDK constants (AMD root, TCB, guest policy, Sigstore
+roots, workflow identity, mandatory checks). It is therefore not a byte-exact
+copy of any team-authored policy file, by design rather than by regression.
 
 | Mode | Eligible origins | Enclava attestation |
 | --- | --- | --- |
@@ -135,17 +144,15 @@ Deno, or workers. Browsers cannot inspect the TLS peer key.
 
 1. Pin the canonical HTTPS origin (no path or trailing slash), the full
    `38421:<hex node pubkey>:<d>` coordinate, the kind `8428` release signer's
-   hex pubkey and the GHCR image repository. There is no local policy file: the
-   release carries it. The SDK refuses a signed policy that does not name the
-   released digest, requires TLS channel binding, and include every baseline
-   check, so a signer can add requirements but never remove them. Configure the trusted review
+   hex pubkey and the GHCR image repository. Remove `policyPath` and
+   `policySha256`: no local policy file is needed or accepted. Configure the trusted review
    signer on the shared manager if not using the default. An enabled review
    must match the pinned node's pubkey; another node's review at that URL is
    not enough. An explicit manual enable (`setManuallyEnabledProviders`) is the
    operator's own trust decision and can stand in for a missing or disabled
    review label; a later negative review still blocks.
-2. Pass `{ pins }` to `loadEnclavaTrust` to use the bundled verifier. For a
-   custom verifier, supply `verifier: { jsPath, jsSha256, wasmPath, wasmSha256 }`.
+2. `{ pins }` uses the bundled v0.1.22 verifier.
+   To use an independently approved custom verifier instead, supply `verifier: { jsPath, jsSha256, wasmPath, wasmSha256 }`.
    `validateEnclavaTrustSpec` validates configuration without I/O;
    `loadEnclavaTrust` checks those files and returns transport pins. Paths
    starting with `~/` resolve from the home directory; other relative paths
@@ -212,7 +219,7 @@ backoff and are never negatively cached. The first request after a miss incurs t
 latency of an extra oracle appraisal; a synchronous WASM appraisal can block the
 Node event loop even when over budget.
 
-This protects the outbound request to the pinned deployment, not its upstream
+This protects the outbound request to a node serving the approved release, not its upstream
 model vendor, traffic metadata (e.g. TLS SNI), or a malicious pinned image.
 Public reads (`/v1/info`, `/v1/models`, `/v1/models/paths`, and
 `/v1/models/paths/model?model_id=…`) omit credentials and are not attested.
@@ -247,7 +254,8 @@ remove its record, flush storage, and release the funding block on that client.
 Until then the quarantine can persist indefinitely.
 
 On an SDK response, `response.attestation` optionally carries the locally
-recorded `bundle_sha256`, `policy_sha256`, and `channel_spki_sha256`. The SDK
+recorded `bundle_sha256`, `policy_sha256`, `channel_spki_sha256`, and the
+signed `release_id` and `listing_id`. The SDK
 also records them on the usage row when usage is tracked. These are not
 provider-supplied headers; pin and retain independent appraisal evidence if
 needed for audits. Consume/forward the response body before awaiting the
@@ -270,7 +278,8 @@ without an override use the client logger, or `deps.logger` for the
 The SDK ships the [Enclava v0.1.22 verifier](vendor/enclava/README.md).
 It is loaded on demand, not downloaded from the provider. The verifier
 implementation is independent of the approved image version: an image update
-can require a new release and policy without changing verifier code.
+requires a new image release, not a new binary for every image. The signed
+release uses the v2 wire format; the generated verifier policy is `enclava-trust-policy-v1`.
 
 Browser applications can use the proof helpers from `@routstr/sdk/enclava`.
 Running the verifier in a browser does not attest a browser `fetch`: ordinary
@@ -278,41 +287,52 @@ browser JavaScript cannot observe the peer TLS key to satisfy a channel-bound
 policy. The Node/Bun attested transport is not exported by this proof-only
 entrypoint.
 
-### Operate and re-pin
+### Portable release contract: one team signature, many node operators
 
-- Only for a **custom verifier**: obtain the Enclava web verifier loader and matching WASM binary from the
-  **same pinned** [`enclava-labs/cap` release](https://github.com/enclava-labs/cap/releases)
-  (`enclava-verifier-web`), or build both from a reviewed revision. Verify
-  provenance and independently approved hashes of both files before loading
-  code. Keep them in a local directory that the provider and other untrusted
-  users cannot modify. Pass the approved hashes to `loadEnclavaTrust`; never
-  fetch executable verifier files from the provider being verified.
-- After a deployment/platform release, verify the new signed image provenance,
-  expected deployment identity, measurement, runtime and platform release out
-  of band. Verify the kind `8428` release is signed by the expected key, names
-  the exact repository and digest, and is referenced by the pinned `38421`
-  listing for that origin. Review the policy embedded in that release: the SDK
-  enforces its baseline, but the measurement and deployment identity it names
-  must be the ones you verified. Do not adopt an origin, new coordinate, or
-  signer merely because the live node advertises it.
-- Treat an unexpected coordinate or signer change as an identity incident.
-  A known redeploy or platform upgrade arrives as a new signed release. Refresh
-  discovery, review the new release and its policy, and prime again; never
-  disable verification to restore service. The `EnclavaProviderPrewriteError` code can distinguish
-  identity unavailable/mismatch, release-policy mismatch, and unverified
-  channels. Inspect the cause before choosing a recovery action.
+| Authority | Inputs |
+| --- | --- |
+| Routstr team, signed kind `8428` | Exact image digest, SNP measurement, platform release/runtime, sidecar image digests, Enclava platform signer, exact CI builder run, optional expiry. |
+| Node operator, signed kind `38421` | Pinned listing coordinate, `u` origin, release reference, and **the operator’s own** Enclava org ID, app ID and org keyring SHA-256 for this origin. These constrain the live proof to match the signed listing; the Routstr team does not approve or vouch for a tenant. |
+| Routstr SDK | AMD Genoa ARK, component-wise minimum TCB, CRL age limit, SNP guest-policy mask (DEBUG off), Sigstore public-good roots and Routstr workflow identity, mandatory checks and TLS channel binding. Changing these requires a reviewed SDK update. |
+| Node's live proof | Evidence, **never** the source of expected keys, measurements or other authorization inputs. |
 
-A live SDK check requires the canonical origin to serve
-`/.well-known/confidential/proof-bundle`, the signed kind `38421` attestation
-tuple and exact `8428` release on reachable relays, an enabled kind `38425`
-review, a catalog entry for an available model, and a signed release whose policy passes the client baseline. The example's optional paid smoke also needs a configured mint. Use
-an isolated wallet: the SDK can bootstrap or top up a provider key. To avoid
-funding during the check, use a pre-funded key with enough balance for the
-request and its proactive top-up margin.
-Check HTTP success and the three local hashes, then consume the body and await
-accounting. A standalone verifier PASS does not establish that SDK routing,
-wallet operations, or streaming work against the deployment; no live SDK
-verification is claimed here.
+**Publisher wire format.** Regular kind `8428`, `tags: []`, `content` is a JSON string containing *exactly* this object (placeholders, not production values):
+
+```json
+{
+  "schema": "routstr.enclava-image-release.v2",
+  "scheme": "enclava-tee",
+  "image": "ghcr.io/routstr/core@sha256:<64 lowercase hex>",
+  "image_digest": "sha256:<same 64 lowercase hex>",
+  "platform": {
+    "measurement": "<96 lowercase hex>",
+    "runtime_class": "kata-qemu-snp",
+    "platform_release_version": "<approved platform version>",
+    "attestation_proxy_digest": "sha256:<64 lowercase hex>",
+    "caddy_digest": "sha256:<64 lowercase hex>",
+    "policy_signing_pubkey": "<64 lowercase hex>",
+    "provenance_builder_id": "https://github.com/Routstr/routstr-core/actions/runs/1234/attempts/1"
+  },
+  "not_after": 1893456000
+}
+```
+
+Only `not_after` is optional: nonnegative integer Unix seconds through year 9999 (no milliseconds, strings, fractions or exponents). At `now >= not_after` the release is unusable, even on a cached PASS or when expiry falls during appraisal. Expiry has no grace period and depends on a trustworthy client clock. Publishing a replacement is **not revocation**: a stale listing may continue authorizing the old release until its expiry (indefinitely if omitted). No minimum-epoch/rollback rule is implemented.
+
+**Node publisher wire format.** The operator includes both tags in the **same signed `38421`** listing, alongside its usual `d` identifier and `u` origin:
+
+```text
+["attestation", "enclava-tee", canonicalOrigin, releaseEventId]
+["enclava-node-v1", canonicalOrigin, organizationId, applicationId, orgKeyringSha256]
+```
+
+Exactly one node tuple per selected origin; no extra tuple elements. Use the canonical HTTPS origin, lowercase hyphenated org/app UUIDs, and the 64-character lowercase hex SHA-256 fingerprint of the canonical org keyring (not the Nostr signing pubkey). The operator obtains those values from its own Enclava deployment. A tuple for another origin cannot be borrowed. The SDK never fills absent values from the proof. No `deploy_id` is required.
+
+**Migration.** CI prepares the v2 event using approved platform facts and the build's actual provenance. The Routstr team signs **once per image/profile, not once per node**. Each operator updates its listing to reference that ID and add its own `enclava-node-v1` tuple. Older four-field v1 releases and listings without the tuple fail closed. Replacing the deployment under the same app/keyring and release needs no signature change. If the org/app/keyring changes, the operator updates its listing without requesting a new team signature.
+
+**Verification.** The bundled v0.1.22 verifier checks the org/app identity and verifies descriptor signatures under the **operator-listed keyring**. Independently, the **team-approved platform signer**, image digest, platform facts, and the SDK’s mandatory checks still have to match. A node cannot authorize a different image, sidecar or platform signer by putting it in a listing. One archived production capture passed all 27 WASM checks when replayed at its capture time. Two-node and transport tests use synthetic signed events; this is not a live attestation of either node.
+
+Readiness checks the stored signed listing and release, expiry, and construction of the verifier input. It does **not** make a connection or appraise evidence. `policy_sha256` hashes the exact **effective** policy bytes (including the lossless u64 mask), not the `8428` content. Retain the listing, release and SDK version to reproduce it.
 
 ## Exponential model cooldowns
 

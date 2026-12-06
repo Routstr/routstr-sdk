@@ -272,6 +272,35 @@ describe("attestEnclavaProvider", () => {
     expect(fetchImpl).toHaveBeenCalledTimes(2);
   });
 
+  it("scopes a warm PASS to the signed listing and release that authorized it", async () => {
+    const { appraiser } = countingAppraiser();
+    const fetchImpl = bundleFetch();
+    const base = { origin: ORIGIN, policy: POLICY, appraiser, fetchImpl, ttlMs: 10_000,
+      listingId: "a".repeat(64), releaseId: "b".repeat(64) };
+    await attestEnclavaProvider(base);
+    await attestEnclavaProvider(base);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+
+    // A re-signed release with identical content is a new authorization: its
+    // evidence must not inherit the previous bundle hash.
+    await attestEnclavaProvider({ ...base, releaseId: "c".repeat(64) });
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    // Same for a new listing that names the same release.
+    await attestEnclavaProvider({ ...base, listingId: "d".repeat(64) });
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
+  });
+
+  it("only returns an audit lookup for the same signed listing and release", async () => {
+    const { appraiser } = countingAppraiser();
+    const options = { origin: ORIGIN, policy: POLICY, appraiser, fetchImpl: bundleFetch(),
+      ttlMs: 10_000, listingId: "a".repeat(64), releaseId: "b".repeat(64) };
+    await attestEnclavaProvider(options);
+    const context = { appraiser, fetchImpl: options.fetchImpl, listingId: options.listingId, releaseId: options.releaseId };
+    expect(await getCachedEnclavaAttestation(ORIGIN, POLICY, context)).toBeDefined();
+    expect(await getCachedEnclavaAttestation(ORIGIN, POLICY, { ...context, releaseId: "c".repeat(64) })).toBeUndefined();
+    expect(await getCachedEnclavaAttestation(ORIGIN, POLICY, { ...context, listingId: "d".repeat(64) })).toBeUndefined();
+  });
+
   it("caches a PASS only when the expiry probe at the end of the window also passes", async () => {
     let nowMs = 1_000_000;
     const now = () => nowMs;

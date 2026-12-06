@@ -1,24 +1,11 @@
 import { verifyEvent, type NostrEvent } from "applesauce-core/helpers";
 
 const HEX_ID = /^[0-9a-f]{64}$/;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const DIGEST = /^sha256:[0-9a-f]{64}$/;
 const REPOSITORY = /^ghcr\.io\/[a-z0-9]+(?:[._-][a-z0-9]+)*(?:\/[a-z0-9]+(?:[._-][a-z0-9]+)*)+$/;
 export const ENCLAVA_RELEASE_KIND = 8428;
 
-/**
- * Checks every client requires regardless of what a release policy asks for.
- * A signed policy may add checks; dropping one of these would let a release
- * silently weaken the appraisal, so the SDK enforces this list itself.
- */
-export const ENCLAVA_BASELINE_CHECKS = [
-  "binding.challenge_nonce", "binding.target_origin", "binding.tls_leaf_certificate", "binding.report_data",
-  "amd.certificate_chain", "amd.report_signature", "amd.vcek_binding", "amd.revocation.freshness",
-  "amd.measurement", "amd.tcb", "amd.guest_policy", "artifacts.signatures", "artifacts.relationships",
-  "artifacts.descriptor_measurement", "supply_chain.image_policy", "supply_chain.portable_integrity",
-  "supply_chain.signatures", "platform.runtime_class", "platform.sidecars", "platform.release", "deployment.identity",
-] as const;
-
-/** A release carried a policy the client refuses; distinct from a signer/identity mismatch. */
 const POLICY_ERROR_CODE = "ENCLAVA_POLICY_INVALID";
 
 export class EnclavaPolicyError extends TypeError {
@@ -45,6 +32,9 @@ export function validatePinIdentity(pin: { origin: string; coordinate: string; r
 export interface EnclavaListingClaim {
   readonly coordinate: string;
   readonly announcementId: string;
+  readonly organizationId: string;
+  readonly applicationId: string;
+  readonly orgKeyringSha256: string;
   readonly origin: string;
   readonly releaseId: string;
 }
@@ -80,66 +70,78 @@ export function verifyEnclavaListing(
   if (claims.length !== 1 || claims[0].length !== 4 || claims[0][1] !== "enclava-tee" || !HEX_ID.test(claims[0][3])) {
     throw new Error("Expected one Enclava release reference for the selected origin");
   }
-  return { coordinate: expectedCoordinate, announcementId: event.id, origin, releaseId: claims[0][3] };
+  // This is the operator's statement about its node, not an endorsement of
+  // the tenant by the release signer. Only use the selected origin's tuple.
+  const tuples = event.tags.filter(tag => tag[0] === "enclava-node-v1" && tag[1] === origin);
+  if (tuples.length !== 1 || tuples[0].length !== 5) {
+    throw new EnclavaPolicyError(`Expected exactly one 5-element enclava-node-v1 tag for ${origin}`);
+  }
+  const [, , organizationId, applicationId, orgKeyringSha256] = tuples[0];
+  if (!UUID.test(organizationId) || !UUID.test(applicationId) || !HEX_ID.test(orgKeyringSha256)) {
+    throw new EnclavaPolicyError("enclava-node-v1 requires canonical lowercase org/app UUIDs and a lowercase SHA-256 keyring fingerprint");
+  }
+  return { coordinate: expectedCoordinate, announcementId: event.id, origin, releaseId: claims[0][3],
+    organizationId, applicationId, orgKeyringSha256 };
 }
 
-export interface VerifiedEnclavaRelease {
-  readonly image: string;
-  readonly imageDigest: string;
-  /** The signed policy as JSON text: exactly what an appraiser is given. */
-  readonly policy: string;
-  /** Checks the signed policy requires; always a superset of the client baseline. */
-  readonly requiredChecks: readonly string[];
-}
-
-/**
- * Accept a policy only if it can bind this exchange to the released image:
- * one image digest matching the release, TLS channel binding, and every
- * baseline check. The digest comparison replaces a local pinned policy: the
- * expectations and the image now travel in the same signed event.
- */
-function parseEnclavaPolicy(raw: unknown, expectedDigest: string): { json: string; requiredChecks: string[] } {
-  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
-    throw new EnclavaPolicyError("Enclava release policy must be an object");
+// The v2 wire object contains only strings and objects, apart from
+// the optional UNIX expiry. Reject duplicate decoded keys and validate numeric
+// tokens before they can be rounded by JS (e.g. 1790000000.00000000001).
+function strictReleaseRecord(content: string): Record<string, unknown> {
+  const invalid = () => new EnclavaPolicyError("Malformed or ambiguous kind-8428 release JSON");
+  if (content.length > 65536) throw invalid();
+  let value: unknown;
+  try { value = JSON.parse(content); } catch { throw invalid(); }
+  if (typeof value !== "object" || !value || Array.isArray(value)) throw invalid();
+  // JSON.parse has checked the grammar. Strings are single tokens, including
+  // escaped quotes. Track each object's keys regardless of how they are escaped.
+  const tokens = content.match(/"(?:[^"\\]|\\.)*"|[^\s{}\[\],:"]+|[{}\[\],:]/g)!;
+  const scopes: (Set<string> | null)[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
+    if (token === "{") scopes.push(new Set());
+    else if (token === "[") scopes.push(null);
+    else if (token === "}" || token === "]") scopes.pop();
+    else if (tokens[i + 1] === ":") {
+      const key = JSON.parse(token) as string;
+      const keys = scopes.at(-1)!;
+      if (keys.has(key)) throw invalid();
+      keys.add(key);
+      if (scopes.length === 1 && key === "not_after" && !/^(?:0|[1-9][0-9]*)$/.test(tokens[i + 2])) {
+        throw new EnclavaPolicyError("not_after must be integer Unix seconds");
+      }
+    }
   }
-  const policy = raw as Record<string, unknown>;
-  if (policy.schema_version !== "enclava-trust-policy-v1") {
-    throw new EnclavaPolicyError("Enclava release policy must use schema enclava-trust-policy-v1");
-  }
-  if ((policy.transport as { require_tls_channel_spki?: unknown } | undefined)?.require_tls_channel_spki !== true) {
-    throw new EnclavaPolicyError("Enclava release policy must require TLS channel binding");
-  }
-  const digests = (policy.target as { image_digests?: unknown } | undefined)?.image_digests;
-  if (!Array.isArray(digests) || digests.length !== 1 || typeof digests[0] !== "string" ||
-      !DIGEST.test(digests[0]) || digests[0] !== expectedDigest) {
-    throw new EnclavaPolicyError("Enclava release policy must name exactly the released image digest");
-  }
-  const checks = policy.required_checks;
-  if (!Array.isArray(checks) || checks.some(check => typeof check !== "string") ||
-      ENCLAVA_BASELINE_CHECKS.some(check => !checks.includes(check))) {
-    throw new EnclavaPolicyError("Enclava release policy must require every baseline check");
-  }
-  return { json: JSON.stringify(policy), requiredChecks: [...checks as string[]] };
+  return value as Record<string, unknown>;
 }
 
 export function verifyEnclavaRelease(
-  release: NostrEvent,
-  expectedId: string,
-  releasePubkey: string,
-  imageRepository: string,
-): VerifiedEnclavaRelease {
+  release: NostrEvent, expectedId: string, releasePubkey: string, imageRepository: string,
+) {
   const event = verifiedSnapshot(release);
   if (event.kind !== ENCLAVA_RELEASE_KIND || event.id !== expectedId || event.pubkey !== releasePubkey || event.tags.length !== 0) {
     throw new Error("Release does not match the referenced kind, ID and pinned signer");
   }
-  const record = JSON.parse(event.content);
-  if (!record || record.schema !== "routstr.enclava-image-release.v1" || record.scheme !== "enclava-tee" ||
-      !REPOSITORY.test(imageRepository) || typeof record.image_digest !== "string" || !DIGEST.test(record.image_digest) ||
-      record.image !== `${imageRepository}@${record.image_digest}`) {
-    throw new Error("Invalid Enclava image release or unexpected repository");
+  const record = strictReleaseRecord(event.content);
+  if (record.schema !== "routstr.enclava-image-release.v2" || record.scheme !== "enclava-tee") {
+    throw new EnclavaPolicyError("Expected a team-signed routstr.enclava-image-release.v2 with a portable platform profile");
   }
-  // The policy is part of the signed content: its expectations are authenticated
-  // by the same release key as the image digest, not read from a local file.
-  const { json, requiredChecks } = parseEnclavaPolicy(record.policy, record.image_digest);
-  return { image: record.image, imageDigest: record.image_digest, policy: json, requiredChecks };
+  const required = ["schema", "scheme", "image", "image_digest", "platform"];
+  if (!required.every(key => Object.hasOwn(record, key))) throw new EnclavaPolicyError("Missing signed image or platform fields");
+  if (Object.keys(record).some(key => key !== "not_after" && !required.includes(key))) {
+    throw new EnclavaPolicyError("Unknown release field; verifier policy and deployment pins do not belong in an image release");
+  }
+  const imageDigest = record.image_digest;
+  if (!REPOSITORY.test(imageRepository) || typeof imageDigest !== "string" || !DIGEST.test(imageDigest) ||
+      record.image !== `${imageRepository}@${imageDigest}`) throw new Error("Unexpected Enclava image digest or repository");
+  const expiry = record.not_after;
+  if (expiry !== undefined) {
+    // Through the last second of year 9999. In particular milliseconds from
+    // Date.now() are not accidentally accepted as tens of thousands of years.
+    if (typeof expiry !== "number" || !Number.isSafeInteger(expiry) || expiry < 0 || expiry > 253402300799) {
+      throw new EnclavaPolicyError("not_after must be Unix seconds (not milliseconds)");
+    }
+    if (Math.floor(Date.now() / 1000) >= expiry) throw new EnclavaPolicyError("The signed kind-8428 release has expired (not_after)");
+  }
+  return { imageDigest, platform: record.platform };
 }

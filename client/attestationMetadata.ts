@@ -30,6 +30,8 @@ export function setAttestationMetadata(response: Response, metadata: Attestation
     bundle_sha256: metadata.bundle_sha256,
     policy_sha256: metadata.policy_sha256,
     channel_spki_sha256: metadata.channel_spki_sha256,
+    ...(metadata.listing_id ? { listing_id: metadata.listing_id } : {}),
+    ...(metadata.release_id ? { release_id: metadata.release_id } : {}),
   }));
 }
 

@@ -12,7 +12,7 @@ import { createEnclavaTransport, ModelManager, RoutstrClient } from "../../node"
 import { createDiscoveryAdapterFromStore, createMemoryDriver, createSdkStore, createStorageAdapterFromStore } from "../../storage";
 import { createMemoryUsageTrackingDriver } from "../../storage/usageTracking/memory";
 import type { WalletAdapter } from "../../wallet/interfaces";
-import { enclavaReleaseContent, enclavaTestPolicy, passEnclavaTestAppraisal } from "../fixtures/enclavaAppraisal";
+import { nodeTag, enclavaReleaseContent, enclavaTestPolicy, passEnclavaTestAppraisal } from "../fixtures/enclavaAppraisal";
 import { ENCLAVA_TEST_TLS_CERT as cert, ENCLAVA_TEST_TLS_KEY as key } from "../fixtures/enclavaTls";
 
 const relay = vi.hoisted(() => ({ events: [] as NostrEvent[], filters: [] as Filter[] }));
@@ -34,7 +34,6 @@ const bootstrapToken = "cashu-local-fixture-1";
 const prompt = "secret loopback prompt";
 const fakeDigest = "f".repeat(64);
 const digest = `sha256:${"a".repeat(64)}`;
-const policy = enclavaTestPolicy(digest);
 const imageRepository = "ghcr.io/routstr/core";
 const sha256 = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
 const keyFor = (n: number) => new Uint8Array(32).fill(n);
@@ -113,12 +112,13 @@ async function setup(failProof?: number, refreshOnProof?: number, ttlMs = 30_000
   const coordinate = `38421:${pubkey}:loopback`;
   const created_at = Math.floor(Date.now() / 1000);
   const release = finalizeEvent({ kind: 8428, created_at, tags: [],
-    content: enclavaReleaseContent(`${imageRepository}@${digest}`, digest, policy),
+    content: enclavaReleaseContent(`${imageRepository}@${digest}`, digest),
   }, releaseKey);
   eventStore.add(release);
-  eventStore.add(finalizeEvent({ kind: 38421, created_at, content: "", tags: [
-    ["d", "loopback"], ["u", origin], ["attestation", "enclava-tee", origin, release.id],
-  ] }, providerKey));
+  const announcement = finalizeEvent({ kind: 38421, created_at, content: "", tags: [
+    ["d", "loopback"], ["u", origin], nodeTag(origin), ["attestation", "enclava-tee", origin, release.id],
+  ] }, providerKey);
+  eventStore.add(announcement);
   eventStore.add(finalizeEvent({ kind: 38425, created_at, content: "", tags: [
     ["d", pubkey], ["node", pubkey], ["t", "lgtm"],
   ] }, reviewer));
@@ -167,7 +167,7 @@ async function setup(failProof?: number, refreshOnProof?: number, ttlMs = 30_000
   const route = () => client.routeRequest({ baseUrl, mintUrl, path: inferencePath, method: "POST", modelId,
     pinnedProvider: true, body: { model: modelId, messages: [{ role: "user", content: prompt }] } });
   return { setInferenceReply: (reply: (res: ServerResponse) => void) => { inferenceReply = reply; },
-    client, storage, baseUrl, usage, paid, proofs, appraised, httpBytes, certBySocket, ambient, route, sendToken, receiveToken, eventStore, modelManager, withdrawal, coordinate, origin };
+    client, storage, baseUrl, usage, paid, proofs, appraised, httpBytes, certBySocket, ambient, route, sendToken, receiveToken, eventStore, modelManager, withdrawal, coordinate, origin, releaseId: release.id, listingId: announcement.id };
 }
 
 it("exchanges a bootstrap token, routes inference, and tops up on appraised HTTPS sockets", async () => {
@@ -183,8 +183,8 @@ it("exchanges a bootstrap token, routes inference, and tops up on appraised HTTP
   expect(t.proofs).toHaveLength(1);
   expect(JSON.parse(inference.body)).toMatchObject({ messages: [{ content: prompt }] });
   const spki = new X509Certificate(t.certBySocket.get(inference.socket)!).publicKey.export({ type: "spki", format: "der" });
-  const expectedAudit = { bundle_sha256: sha256(t.proofs[0].bundle), policy_sha256: sha256(policy),
-    channel_spki_sha256: sha256(spki) };
+  const expectedAudit = { bundle_sha256: sha256(t.proofs[0].bundle), policy_sha256: sha256(enclavaTestPolicy(digest, t.origin)),
+    channel_spki_sha256: sha256(spki), release_id: t.releaseId, listing_id: t.listingId };
   expect(t.appraised[0].observedSpki).toBe(expectedAudit.channel_spki_sha256);
   expect(response.headers.get("x-routstr-bundle-sha256")).toBe(fakeDigest);
   expect(response.attestation).toEqual(expectedAudit);

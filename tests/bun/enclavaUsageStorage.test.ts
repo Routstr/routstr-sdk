@@ -27,6 +27,7 @@ test("Bun SQLite migrates old rows without inventing attestation data and persis
       bundle_sha256: "a".repeat(64),
       policy_sha256: "b".repeat(64),
       channel_spki_sha256: "c".repeat(64),
+      release_id: "d".repeat(64), listing_id: "e".repeat(64),
     };
     await driver.append({ ...legacy, id: "current", timestamp: 2, attestation });
     const [row] = await createBunSqliteUsageTrackingDriver({ dbPath, sqlite: { Database } }).list();

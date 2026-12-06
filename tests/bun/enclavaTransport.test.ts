@@ -25,7 +25,7 @@ import {
 import { RoutstrClient, createStorageAdapterFromStore, createMemoryUsageTrackingDriver } from "@routstr/sdk";
 import { createEnclavaTransport as createNodeTransport } from "@routstr/sdk/node";
 import { createNodeEnclavaAppraiser, type EnclavaProviderConfig } from "../../client/NodeEnclavaTransport";
-import { enclavaReleaseContent, enclavaTestPolicy, passEnclavaTestAppraisal as pass } from "../fixtures/enclavaAppraisal";
+import { nodeTag, enclavaReleaseContent, enclavaTestPolicy, passEnclavaTestAppraisal as pass } from "../fixtures/enclavaAppraisal";
 import { ENCLAVA_TEST_TLS_CERT as cert, ENCLAVA_TEST_TLS_KEY as key } from "../fixtures/enclavaTls";
 
 /**
@@ -46,7 +46,6 @@ const reviewerKey = new Uint8Array(32).fill(3);
 const coordinate = `38421:${getPublicKey(nodeKey)}:test`;
 const imageRepository = "ghcr.io/routstr/core";
 const digest = `sha256:${"a".repeat(64)}`;
-const policy = enclavaTestPolicy(digest);
 const paid = { method: "POST", headers: { authorization: "Bearer secret" }, body: "private prompt" };
 
 const VERIFIER_LOADER = `
@@ -83,6 +82,7 @@ const EMPTY_WASM = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x0
 describe("Enclava attested transport on Bun", () => {
   let server: ReturnType<typeof createServer>;
   let origin: string;
+  let policy: string;
   let connections: TLSSocket[];
   let bytes: Map<TLSSocket, number>;
   let requests: { path: string; headers: Record<string, unknown>; body: string; socket: TLSSocket }[];
@@ -128,6 +128,7 @@ describe("Enclava attested transport on Bun", () => {
     const address = server.address();
     if (!address || typeof address === "string") throw new Error("Expected server address");
     origin = `https://127.0.0.1:${address.port}`;
+    policy = enclavaTestPolicy(digest, origin);
   });
 
   afterEach(async () => {
@@ -145,10 +146,10 @@ describe("Enclava attested transport on Bun", () => {
     discoveryAdapter.setBaseUrlsList([origin]);
     const eventStore = new EventStore();
     const release = finalizeEvent({ kind: 8428, created_at: 1, tags: [],
-      content: enclavaReleaseContent(`${imageRepository}@${digest}`, digest, policy),
+      content: enclavaReleaseContent(`${imageRepository}@${digest}`, digest),
     }, teamKey);
     const announcement = finalizeEvent({ kind: 38421, created_at: 1, content: "", tags: [
-      ["d", "test"], ["u", origin], ["attestation", "enclava-tee", origin, release.id],
+      ["d", "test"], ["u", origin], nodeTag(origin), ["attestation", "enclava-tee", origin, release.id],
     ] }, nodeKey);
     const nodePubkey = getPublicKey(nodeKey);
     const review = finalizeEvent({ kind: 38425, created_at: 1, content: "", tags: [
@@ -161,7 +162,7 @@ describe("Enclava attested transport on Bun", () => {
       modelManager, discoveryAdapter,
     });
     await transport.assertReady(origin, "required");
-    return { transport, store, discoveryAdapter };
+    return { transport, store, discoveryAdapter, releaseId: release.id, listingId: announcement.id };
   }
 
   test("accepts this runtime: the pinned bytes are appraised from a data: URL import", async () => {
@@ -206,7 +207,7 @@ describe("Enclava attested transport on Bun", () => {
       return pass(input);
     };
 
-    const { transport } = await paidTransport();
+    const { transport, releaseId, listingId } = await paidTransport();
     const providerFetch = transport.fetch(origin, "required");
     const response = await providerFetch(`${origin}/v1/chat/completions`, paid);
 
@@ -222,11 +223,12 @@ describe("Enclava attested transport on Bun", () => {
       channel_spki_sha256: expectedSpki,
       bundle_sha256: await enclavaSha256Hex(new TextEncoder().encode("proof fixture")),
       policy_sha256: await enclavaSha256Hex(new TextEncoder().encode(policy)),
+      release_id: releaseId, listing_id: listingId,
     });
   });
 
   test("a root client preserves its Node transport's proof on the response and usage row", async () => {
-    const { transport, store, discoveryAdapter } = await paidTransport(undefined, createNodeTransport);
+    const { transport, store, discoveryAdapter, releaseId, listingId } = await paidTransport(undefined, createNodeTransport);
     const baseUrl = `${origin}/`;
     const modelId = "loopback";
     discoveryAdapter.setCachedModels({ [baseUrl]: [{ id: modelId, name: modelId, sats_pricing: {
@@ -258,6 +260,7 @@ describe("Enclava attested transport on Bun", () => {
       channel_spki_sha256: await spkiSha256FromPeerCertificate(new X509Certificate(cert)),
       bundle_sha256: await enclavaSha256Hex(new TextEncoder().encode("proof fixture")),
       policy_sha256: await enclavaSha256Hex(new TextEncoder().encode(policy)),
+      release_id: releaseId, listing_id: listingId,
     };
     expect(response.attestation).toEqual(expected);
     expect(await usage.list()).toMatchObject([{ attestation: expected }]);
