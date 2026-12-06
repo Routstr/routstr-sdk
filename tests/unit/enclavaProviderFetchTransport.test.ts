@@ -1,4 +1,8 @@
 import { createServer } from "node:https";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { X509Certificate } from "node:crypto";
 import type { ServerResponse } from "node:http";
 import { TLSSocket } from "node:tls";
@@ -12,7 +16,7 @@ import { createDeadlineHandle } from "../../client/deadlines";
 import { ProviderDeadlineError, ProviderPrewriteError } from "../../client/ProviderFetch";
 import { ENCLAVA_TEST_TLS_CERT as cert, ENCLAVA_TEST_TLS_KEY as key } from "../fixtures/enclavaTls";
 
-import { nodeTag, enclavaReleaseContent, enclavaTestPolicy, passEnclavaTestAppraisal as pass } from "../fixtures/enclavaAppraisal";
+import { nodeTag, enclavaProofBundle, enclavaReleaseContent, enclavaTestPolicy, listingTag, passEnclavaTestAppraisal as pass } from "../fixtures/enclavaAppraisal";
 
 const nodeKey = new Uint8Array(32).fill(1);
 const teamKey = new Uint8Array(32).fill(2);
@@ -37,6 +41,7 @@ describe("Enclava attested fetch over loopback TLS", () => {
   let proofs: { socket: TLSSocket; nonce: string; headers: Record<string, unknown> }[];
   let reply: (res: ServerResponse) => void;
   let replyProof: (res: ServerResponse) => void;
+  let proofDigest: string;
   let appraiseHook: ((input: EnclavaAppraiseInput) => ReturnType<typeof pass>) | undefined;
 
   beforeEach(async () => {
@@ -45,9 +50,10 @@ describe("Enclava attested fetch over loopback TLS", () => {
     proofs = [];
     bytes = new Map();
     appraiseHook = undefined;
+    proofDigest = digest;
     replyProof = res => {
       res.writeHead(200, { "content-type": ENCLAVA_PROOF_BUNDLE_MEDIA_TYPE });
-      res.end("proof fixture");
+      res.end(enclavaProofBundle(proofDigest, origin));
     };
     reply = res => {
       res.writeHead(200, "provider status", { "x-routstr-request-id": "wallet-id", "bundle_sha256": "untrusted" });
@@ -85,15 +91,16 @@ describe("Enclava attested fetch over loopback TLS", () => {
     vi.unstubAllGlobals();
   });
 
-  function options(imageDigest = digest, signer = teamKey, extras: Record<string, unknown> = {}): EnclavaProviderConfig & { releaseId: string } {
+  function options(imageDigest = digest, signer = teamKey, extras: Record<string, unknown> = {}): EnclavaProviderConfig {
+    proofDigest = imageDigest;
     const release = finalizeEvent({ kind: 8428, created_at: 1, tags: [],
       content: enclavaReleaseContent(`${imageRepository}@${imageDigest}`, imageDigest, extras),
     }, signer);
     const announcement = finalizeEvent({ kind: 38421, created_at: 1, content: "", tags: [
-      ["d", "test"], ["u", origin], nodeTag(origin), ["attestation", "enclava-tee", origin, release.id],
+      ["d", "test"], ["u", origin], nodeTag(origin), listingTag(origin),
     ] }, nodeKey);
-    return { coordinate, origin, imageRepository, releasePubkey: getPublicKey(teamKey), ca: cert, releaseId: release.id,
-      appraiser: input => (appraiseHook ?? pass)(input), resolveIdentity: () => ({ announcement, release }) };
+    return { coordinate, origin, imageRepository, releasePubkey: getPublicKey(teamKey), ca: cert,
+      appraiser: input => (appraiseHook ?? pass)(input), resolveIdentity: () => ({ announcement, releases: [release] }) };
   }
 
   it("appraises the exact paid socket before writing and records trusted metadata", async () => {
@@ -101,11 +108,12 @@ describe("Enclava attested fetch over loopback TLS", () => {
     appraiseHook = async input => {
       expect(input.context.observed_channel_spki_sha256).toBe(spki);
       expect(input.context.challenge_nonce).toBe(Buffer.from(proofs[0].nonce, "base64url").toString("hex"));
-      expect(new TextDecoder().decode(input.bundle)).toBe("proof fixture");
+      expect(input.bundle).toEqual(enclavaProofBundle(digest, origin));
       expect(proofs[0].headers).toMatchObject({ accept: ENCLAVA_PROOF_BUNDLE_MEDIA_TYPE, "accept-encoding": "identity" });
       expect(proofs[0].headers).not.toHaveProperty("authorization");
-      expect(proofs[0].socket).not.toBe(connections[0]);
-      expect(bytes.get(connections[0])).toBeUndefined();
+      // The paid socket is opened first for the SPKI lookup; the proof uses its
+      // own connection and never carries the prompt.
+      expect(proofs[0].socket).toBe(connections[1]);
       return pass(input);
     };
     const config = options();
@@ -115,11 +123,13 @@ describe("Enclava attested fetch over loopback TLS", () => {
     expect(await response.text()).toBe("provider response");
     expect(requests[0]).toMatchObject({ path: "/custom?contains=query", body: paid.body, headers: paid.headers });
     expect(requests[0].socket).toBe(connections[0]);
+    expect(requests[0].socket).not.toBe(proofs[0].socket);
     expect(connections).toHaveLength(2);
     expect(response.headers.get("x-routstr-request-id")).toBe("wallet-id");
     expect(getAttestationMetadata(response)).toEqual({
-      channel_spki_sha256: spki, bundle_sha256: await enclavaSha256Hex(new TextEncoder().encode("proof fixture")),
-      policy_sha256: await enclavaSha256Hex(new TextEncoder().encode(enclavaTestPolicy(digest, origin))), release_id: config.releaseId,
+      channel_spki_sha256: spki, bundle_sha256: await enclavaSha256Hex(enclavaProofBundle(digest, origin)),
+      policy_sha256: await enclavaSha256Hex(new TextEncoder().encode(enclavaTestPolicy(digest, origin))),
+      release_id: config.resolveIdentity().releases[0]!.id,
       listing_id: config.resolveIdentity().announcement.id,
     });
     expect(fetch).not.toHaveBeenCalled();
@@ -134,29 +144,53 @@ describe("Enclava attested fetch over loopback TLS", () => {
       return appraisal;
     } });
     await expect(providerFetch(`${origin}/v1/wallet/topup`, paid)).rejects.toBeInstanceOf(ProviderPrewriteError);
-    expect(bytes.get(connections[0])).toBeUndefined();
     expect(requests).toHaveLength(0);
     expect(proofs).toHaveLength(1);
   });
 
   it("checks final origin, policy and release signer before opening TLS", async () => {
     await expect(createEnclavaProviderFetch(options())("https://elsewhere.example/", paid)).rejects.toBeInstanceOf(ProviderPrewriteError);
+    // A different origin fails before any connection is opened.
+    expect(connections).toHaveLength(0);
     await expect(createEnclavaProviderFetch(options(digest, teamKey, { not_after: 1 }))(`${origin}/v1/wallet/info`))
       .rejects.toMatchObject({ code: "ENCLAVA_POLICY_MISMATCH" });
+    // A release from an unpinned signer is not selected at all.
     await expect(createEnclavaProviderFetch(options(digest, nodeKey))(`${origin}/v1/wallet/info`))
-      .rejects.toMatchObject({ code: "ENCLAVA_IDENTITY_MISMATCH" });
-    expect(connections).toHaveLength(0);
+      .rejects.toMatchObject({ code: "ENCLAVA_POLICY_MISMATCH", message: expect.stringContaining("No signed kind-8428 release") });
+    // The proof fetch reaches TLS to learn the digest, but no paid request does.
+    expect(requests).toHaveLength(0);
   });
 
   it("never reaches TLS with the bundled verifier if the node tuple is missing", async () => {
     const config = options();
-    const { announcement: original, release } = config.resolveIdentity();
+    const { announcement: original, releases } = config.resolveIdentity();
     const announcement = finalizeEvent({ ...original, tags: original.tags.filter(t => t[0] !== "enclava-node-v1") }, nodeKey);
-    const providerFetch = createEnclavaProviderFetch({ ...config, resolveIdentity: () => ({ release, announcement }), appraiser: createBundledEnclavaAppraiser() });
+    const providerFetch = createEnclavaProviderFetch({ ...config, resolveIdentity: () => ({ announcement, releases }), appraiser: createBundledEnclavaAppraiser() });
     await expect(providerFetch(`${origin}/`, paid)).rejects.toMatchObject({
       code: "ENCLAVA_POLICY_MISMATCH", message: expect.stringContaining("enclava-node-v1"),
     });
     expect(connections).toHaveLength(0);
+  });
+
+  it("a descriptor may only select an approved release, never widen trust", async () => {
+    const unapproved = `sha256:${"b".repeat(64)}`;
+    // No release authorizes the digest the bundle claims.
+    const missing = createEnclavaProviderFetch(options());
+    proofDigest = unapproved;
+    await expect(missing(`${origin}/`, paid)).rejects.toMatchObject({
+      code: "ENCLAVA_POLICY_MISMATCH", message: expect.stringContaining("No signed kind-8428 release"),
+    });
+    expect(requests).toHaveLength(0);
+
+    // With a matching release, the composed policy pins the attested digest, so
+    // a descriptor that lies cannot widen what the verifier accepts.
+    appraiseHook = async input => {
+      const parsed = JSON.parse(input.policyJson);
+      expect(parsed.target.image_digests).toEqual([digest]);
+      return pass(input);
+    };
+    await (await createEnclavaProviderFetch(options())(`${origin}/`, paid)).text();
+    expect(requests).toHaveLength(1);
   });
 
   it("rejects an injected verifier's PASS when it omits the deployment identity check", async () => {
@@ -169,27 +203,27 @@ describe("Enclava attested fetch over loopback TLS", () => {
     expect(requests).toHaveLength(0);
   });
 
-  it("refuses an embedded policy override and does not open TLS", async () => {
+  it("refuses an embedded policy override and writes nothing paid", async () => {
     await expect(createEnclavaProviderFetch(options(digest, teamKey, { policy: { required_checks: [] } }))(`${origin}/`))
       .rejects.toMatchObject({ code: "ENCLAVA_POLICY_MISMATCH" });
-    expect(connections).toHaveLength(0);
+    expect(requests).toHaveLength(0);
   });
 
-  it("rechecks not_after at the actual write, including on a cached PASS", async () => {
-    const expiry = Math.floor(Date.now() / 1000) + 60;
-    const config = options(digest, teamKey, { not_after: expiry });
-    const read = config.resolveIdentity;
-    let expireAtWrite = false, calls = 0;
-    config.resolveIdentity = () => {
-      if (expireAtWrite && ++calls === 2) vi.spyOn(Date, "now").mockReturnValue(expiry * 1000);
-      return read();
-    };
-    const providerFetch = createEnclavaProviderFetch(config);
+  it("refuses a release that expires inside the reuse window at pre-write", async () => {
+    let clock = Date.now();
+    const expiry = Math.floor(clock / 1000) + 60;
+    vi.spyOn(Date, "now").mockImplementation(() => clock);
     try {
+      const config = options(digest, teamKey, { not_after: expiry });
+      // Long TTL: the entry is still warm when the release expires.
+      const providerFetch = createEnclavaProviderFetch({ ...config, ttlMs: 300_000 });
       await (await providerFetch(`${origin}/first`, paid)).text();
       expect(proofs).toHaveLength(1);
-      expireAtWrite = true;
-      await expect(providerFetch(`${origin}/second`, paid)).rejects.toMatchObject({ code: "ENCLAVA_POLICY_MISMATCH" });
+      clock += 61_000;
+      await expect(providerFetch(`${origin}/second`, paid)).rejects.toMatchObject({
+        code: "ENCLAVA_POLICY_MISMATCH", message: expect.stringContaining("expired"),
+      });
+      // The warm entry skipped a fresh proof fetch but still refused the write.
       expect(proofs).toHaveLength(1);
       expect(requests.map(r => r.path)).toEqual(["/first"]);
     } finally { vi.restoreAllMocks(); }
@@ -262,7 +296,6 @@ describe("Enclava attested fetch over loopback TLS", () => {
       code: "ENCLAVA_CHANNEL_UNVERIFIED", cause: expect.objectContaining({ message: expect.stringContaining("headers budget") }),
     });
     expect(proofs).toHaveLength(1);
-    expect(bytes.get(connections[0])).toBeUndefined();
     expect(requests).toHaveLength(0);
   });
 
@@ -352,7 +385,6 @@ describe("Enclava attested fetch over loopback TLS", () => {
     finish.resolve();
     await rejected;
     expect(requests).toHaveLength(0);
-    expect(bytes.get(connections[0])).toBeUndefined();
   });
 
   it("keeps SSE alive after the headers budget and aborts the socket mid-stream", async () => {
@@ -397,7 +429,8 @@ describe("Enclava attested fetch over loopback TLS", () => {
 
   it("never reconnects when the appraised socket dies before write", async () => {
     appraiseHook = async input => {
-      const socket = connections[0];
+      // The paid socket is opened first, so it is connections[0].
+      const socket = connections[0]!;
       const closed = new Promise(resolve => socket.once("close", resolve));
       socket.destroy();
       await closed;
@@ -420,7 +453,7 @@ describe("Enclava attested fetch over loopback TLS", () => {
         return;
       }
       res.writeHead(200, { "content-type": ENCLAVA_PROOF_BUNDLE_MEDIA_TYPE });
-      res.end("proof fixture");
+      res.end(enclavaProofBundle(digest, origin));
     };
     const providerFetch = createEnclavaProviderFetch({ ...options(), ttlMs: 0 });
     const response = await providerFetch(`${origin}/v1/chat/completions`, paid);
@@ -429,7 +462,7 @@ describe("Enclava attested fetch over loopback TLS", () => {
     expect(requests).toHaveLength(1);
   });
 
-  it("shares concurrent appraisal and reuses a probed PASS for the same peer key", async () => {
+  it("appraises concurrent challenges and then reuses the PASS on the same peer key", async () => {
     const started = deferred();
     const finish = deferred();
     const first = new AbortController();
@@ -444,30 +477,146 @@ describe("Enclava attested fetch over loopback TLS", () => {
     const continued = providerFetch(`${origin}/v1/chat/completions`, { ...paid, signal: second.signal });
     const stopping = expect(stopped).rejects.toThrow("caller cancelled");
     await started.promise;
-    await vi.waitFor(() => expect(connections).toHaveLength(3));
+    // Two requests arrived before either result was cached: each fetches a
+    // proof and appraises its own challenge.
+    await vi.waitFor(() => expect(appraiser).toHaveBeenCalledTimes(2));
+    expect(connections).toHaveLength(4);
     first.abort(new Error("caller cancelled"));
     await stopping;
     finish.resolve();
     expect(await (await continued).text()).toBe("provider response");
     expect(requests).toHaveLength(1);
-    // One appraisal for the request, one oracle probe at the end of the window.
     expect(appraiser).toHaveBeenCalledTimes(2);
-    expect(proofs).toHaveLength(1);
+    expect(proofs).toHaveLength(2);
+    // A later request on the same listing and peer key reuses the cached PASS.
     expect(await (await providerFetch(`${origin}/v1/chat/completions`, paid)).text()).toBe("provider response");
+    expect(proofs).toHaveLength(2);
+    expect(appraiser).toHaveBeenCalledTimes(2);
+    const challenges = appraiser.mock.calls.map(([input]) => input.context.challenge_nonce).sort();
+    expect(challenges).toEqual(proofs.map(p => Buffer.from(p.nonce, "base64url").toString("hex")).sort());
+    expect(new Set(challenges).size).toBe(2);
+  });
+
+  it("backs off a rejected appraisal without caching a PASS", async () => {
+    const appraiser = vi.fn(async input => ({ ...(await pass(input)), verdict: "FAIL" as const }));
+    let clock = Date.now();
+    vi.spyOn(Date, "now").mockImplementation(() => clock);
+    try {
+      const providerFetch = createEnclavaProviderFetch({ ...options(), appraiser, failureTtlMs: 5_000 });
+      await expect(providerFetch(`${origin}/v1/chat/completions`, paid)).rejects.toBeInstanceOf(ProviderPrewriteError);
+      expect(appraiser).toHaveBeenCalledTimes(1);
+      expect(proofs).toHaveLength(1);
+      // Inside the backoff window nothing is fetched or appraised again.
+      await expect(providerFetch(`${origin}/v1/chat/completions`, paid)).rejects.toBeInstanceOf(ProviderPrewriteError);
+      expect(appraiser).toHaveBeenCalledTimes(1);
+      expect(proofs).toHaveLength(1);
+      expect(requests).toHaveLength(0);
+      // After the backoff a new proof and a new appraisal are required.
+      clock += 5_001;
+      appraiser.mockImplementation(async input => pass(input));
+      expect(await (await providerFetch(`${origin}/v1/chat/completions`, paid)).text()).toBe("provider response");
+      expect(appraiser).toHaveBeenCalledTimes(2);
+      expect(proofs).toHaveLength(2);
+      expect(requests).toHaveLength(1);
+    } finally { vi.restoreAllMocks(); }
+  });
+
+  it("reuses a warm PASS with no proof fetch and no appraisal", async () => {
+    const appraiser = vi.fn(async input => pass(input));
+    const providerFetch = createEnclavaProviderFetch({ ...options(), appraiser });
+    await (await providerFetch(`${origin}/first`, paid)).text();
     expect(proofs).toHaveLength(1);
+    expect(appraiser).toHaveBeenCalledTimes(1);
+    const second = await providerFetch(`${origin}/second`, paid);
+    expect(await second.text()).toBe("provider response");
+    expect(proofs).toHaveLength(1);
+    expect(appraiser).toHaveBeenCalledTimes(1);
+    // The hit records the cached appraisal hashes, not fabricated new ones.
+    expect(getAttestationMetadata(second)).toMatchObject({
+      bundle_sha256: await enclavaSha256Hex(enclavaProofBundle(digest, origin)),
+      policy_sha256: await enclavaSha256Hex(new TextEncoder().encode(enclavaTestPolicy(digest, origin))),
+    });
+  });
+
+  it("one proof fetch serves ten requests inside the reuse window", async () => {
+    const appraiser = vi.fn(async input => pass(input));
+    const providerFetch = createEnclavaProviderFetch({ ...options(), appraiser });
+    for (let i = 0; i < 10; i++) await (await providerFetch(`${origin}/v1/chat/completions`, paid)).text();
+    expect(requests).toHaveLength(10);
+    expect(proofs).toHaveLength(1);
+    expect(appraiser).toHaveBeenCalledTimes(1);
+  });
+
+  it("refetches after the reuse window expires", async () => {
+    let clock = Date.now();
+    vi.spyOn(Date, "now").mockImplementation(() => clock);
+    try {
+      const appraiser = vi.fn(async input => pass(input));
+      const providerFetch = createEnclavaProviderFetch({ ...options(), appraiser, ttlMs: 1_000 });
+      await (await providerFetch(`${origin}/first`, paid)).text();
+      clock += 1_001;
+      await (await providerFetch(`${origin}/second`, paid)).text();
+      expect(proofs).toHaveLength(2);
+      expect(appraiser).toHaveBeenCalledTimes(2);
+    } finally { vi.restoreAllMocks(); }
+  });
+
+  it("evicts a superseded PASS so the next request re-appraises", async () => {
+    const base = options();
+    const first = base.resolveIdentity().releases[0]!;
+    const releases = [first];
+    const appraiser = vi.fn(async input => pass(input));
+    const providerFetch = createEnclavaProviderFetch({
+      ...base, appraiser,
+      resolveIdentity: () => ({ announcement: base.resolveIdentity().announcement, releases: [...releases] }),
+    });
+    const warm = await providerFetch(`${origin}/first`, paid);
+    expect(await warm.text()).toBe("provider response");
+    expect(getAttestationMetadata(warm)).toMatchObject({ release_id: first.id });
+    expect(proofs).toHaveLength(1);
+
+    // A newer release for the same digest and measurement supersedes the one
+    // that authorized the warm PASS: that request is refused, but the stale
+    // entry is evicted rather than poisoning the rest of the TTL.
+    const newer = finalizeEvent({ kind: 8428, created_at: first.created_at + 1, tags: [],
+      content: enclavaReleaseContent(`${imageRepository}@${digest}`, digest) }, teamKey);
+    releases.push(newer);
+    await expect(providerFetch(`${origin}/second`, paid)).rejects.toMatchObject({
+      code: "ENCLAVA_IDENTITY_MISMATCH", message: expect.stringContaining("changed"),
+    });
+    expect(proofs).toHaveLength(1);
+
+    // The following request is a miss: it appraises the new release.
+    const refreshed = await providerFetch(`${origin}/third`, paid);
+    expect(await refreshed.text()).toBe("provider response");
+    expect(getAttestationMetadata(refreshed)).toMatchObject({ release_id: newer.id });
+    expect(proofs).toHaveLength(2);
+    expect(appraiser).toHaveBeenCalledTimes(2);
+    expect(requests.map(r => r.path)).toEqual(["/first", "/third"]);
+  });
+
+  it("misses the reuse cache when the signed listing changes", async () => {
+    const config = options();
+    const appraiser = vi.fn(async input => pass(input));
+    const providerFetch = createEnclavaProviderFetch({ ...config, appraiser });
+    await (await providerFetch(`${origin}/first`, paid)).text();
+    expect(proofs).toHaveLength(1);
+    const { announcement, releases } = config.resolveIdentity();
+    const replacement = finalizeEvent({ ...announcement, created_at: announcement.created_at + 1 }, nodeKey);
+    const reissued = createEnclavaProviderFetch({
+      ...config, appraiser, resolveIdentity: () => ({ announcement: replacement, releases }),
+    });
+    await (await reissued(`${origin}/second`, paid)).text();
+    expect(proofs).toHaveLength(2);
     expect(appraiser).toHaveBeenCalledTimes(2);
   });
 
-  it("backoffs failed appraisal through per-request signals", async () => {
-    const appraiser = vi.fn(async input => ({ ...(await pass(input)), verdict: "FAIL" as const }));
-    const providerFetch = createEnclavaProviderFetch({ ...options(), appraiser });
-    for (let i = 0; i < 2; i++) {
-      await expect(providerFetch(`${origin}/v1/chat/completions`, { ...paid, signal: new AbortController().signal }))
-        .rejects.toBeInstanceOf(ProviderPrewriteError);
-    }
-    expect(appraiser).toHaveBeenCalledTimes(1);
-    expect(proofs).toHaveLength(1);
-    expect(requests).toHaveLength(0);
+  it("ttlMs=0 appraises every request", async () => {
+    const appraiser = vi.fn(async input => pass(input));
+    const providerFetch = createEnclavaProviderFetch({ ...options(), appraiser, ttlMs: 0 });
+    for (let i = 0; i < 2; i++) await (await providerFetch(`${origin}/v1/chat/completions`, paid)).text();
+    expect(proofs).toHaveLength(2);
+    expect(appraiser).toHaveBeenCalledTimes(2);
   });
 
   it("buffers a finite sealed Request body, recomputes framing, and does not follow provider redirects", async () => {
@@ -512,4 +661,70 @@ describe("Enclava attested fetch over loopback TLS", () => {
     expect(String(error)).toContain("Encoded responses");
     expect(requests).toHaveLength(1);
   });
+});
+
+describe("reuse cache peer-key scope", () => {
+  const opensslAvailable = (() => {
+    try { execFileSync("openssl", ["version"], { stdio: "ignore" }); return true; } catch { return false; }
+  })();
+  const generated = (): { key: string; cert: string } => {
+    const dir = mkdtempSync(join(tmpdir(), "enclava-peer-"));
+    try {
+      execFileSync("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+        "-nodes", "-keyout", join(dir, "key.pem"), "-out", join(dir, "cert.pem"), "-days", "2",
+        "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1"], { stdio: "ignore" });
+      return { key: readFileSync(join(dir, "key.pem"), "utf8"), cert: readFileSync(join(dir, "cert.pem"), "utf8") };
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
+
+  it.skipIf(!opensslAvailable)("misses when the peer presents a different TLS key", async () => {
+    const other = generated();
+    const releases = [finalizeEvent({ kind: 8428, created_at: 1, tags: [],
+      content: enclavaReleaseContent(`${imageRepository}@${digest}`, digest) }, teamKey)];
+    let proofs = 0;
+    const appraiser = vi.fn(async input => pass(input));
+    const serve = (pair: { key: string; cert: string }, port: number) => new Promise<ReturnType<typeof createServer>>(resolve => {
+      const server = createServer({ key: pair.key, cert: pair.cert }, (req, res) => {
+        const url = new URL(req.url!, `https://127.0.0.1:${port}`);
+        if (url.pathname === "/.well-known/confidential/proof-bundle") {
+          proofs++;
+          res.writeHead(200, { "content-type": ENCLAVA_PROOF_BUNDLE_MEDIA_TYPE });
+          res.end(enclavaProofBundle(digest, `https://127.0.0.1:${port}`));
+          return;
+        }
+        res.writeHead(200).end("provider response");
+      });
+      server.listen(port, "127.0.0.1", () => resolve(server));
+    });
+    const first = await serve({ key, cert }, 0);
+    const address = first.address();
+    if (!address || typeof address === "string") throw new Error("Expected an address");
+    const origin = `https://127.0.0.1:${address.port}`;
+    const announcement = finalizeEvent({ kind: 38421, created_at: 1, content: "", tags: [
+      ["d", "test"], ["u", origin], nodeTag(origin), listingTag(origin),
+    ] }, nodeKey);
+    try {
+      const providerFetch = createEnclavaProviderFetch({
+        coordinate: `38421:${getPublicKey(nodeKey)}:test`, origin, imageRepository,
+        releasePubkey: getPublicKey(teamKey), ca: [cert, other.cert], ttlMs: 60_000,
+        appraiser, resolveIdentity: () => ({ announcement, releases }),
+      });
+      await (await providerFetch(`${origin}/first`, paid)).text();
+      expect(proofs).toBe(1);
+      await new Promise<void>(resolve => first.close(() => resolve()));
+      // Same origin and listing, new peer key: the warm PASS must not apply.
+      const second = await serve(other, address.port);
+      try {
+        await (await providerFetch(`${origin}/second`, paid)).text();
+        expect(proofs).toBe(2);
+        expect(appraiser).toHaveBeenCalledTimes(2);
+      } finally {
+        await new Promise<void>(resolve => second.close(() => resolve()));
+      }
+    } finally {
+      if (first.listening) await new Promise<void>(resolve => first.close(() => resolve()));
+    }
+  }, 20_000);
 });

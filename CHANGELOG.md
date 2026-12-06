@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+### Enclava releases are resolved from the image digest and SNP measurement
+
+- A kind-`38421` listing now carries only
+  `["attestation","enclava-tee",origin]`. The legacy four-element tag with a
+  release id is refused.
+- The transport reads `descriptor_payload.image_digest` and the SNP report's
+  launch measurement as untrusted lookup hints. It selects the newest eligible
+  release matching **both** from the pinned signer (lowest event id breaks a tie).
+  The full verifier independently checks the release-approved digest and measurement.
+- Priming paginates the pinned signer's kind-`8428` events. Request-time
+  resolution is store-only and fails closed on a miss (`ENCLAVA_RELEASE_NOT_FOUND`,
+  surfaced by the transport as `ENCLAVA_POLICY_MISMATCH`).
+- `checkEnclavaPinIdentity` is now `checkEnclavaPinListing` (old name kept as a
+  deprecated alias): readiness verifies only the stored signed listing and node
+  claim, because the applicable release depends on the digest. It returns
+  `listingId` instead of `imageDigest`.
+- `attestEnclavaProvider` always appraises a supplied `proofBundle` independently:
+  no cached verdict, in-flight deduplication, or expiry probe. Standalone callers
+  not supplying a bundle retain TTL reuse.
+- Restore the transport PASS reuse cache as a latency fast path: the paid socket
+  is opened first, then a cache keyed by origin, signed listing id and peer SPKI
+  is consulted. A hit skips the proof fetch and appraisal and goes straight to
+  the pre-write revalidation. `ttlMs` defaults to 30 s (cap 300 s, `0` disables)
+  and `failureTtlMs` backs off rejected/inconclusive verdicts (default 5 s; proof
+  and HTTP 429 failures are never cached). Pre-write re-reads the listing and
+  re-resolves the authorizing release on both paths, so expiry, withdrawal or
+  supersession inside the window still refuses the write.
+
 - A transport failure no longer holds a provider on its own. The first one
   leaves the provider at its normal rank, so the retry that would have used it
   is what earns the second strike; two inside the 210-second failure window put

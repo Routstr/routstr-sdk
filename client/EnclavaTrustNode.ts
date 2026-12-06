@@ -2,7 +2,7 @@ import { consoleLogger } from "../core/types";
 import type { ModelManager } from "../discovery/ModelManager";
 import type { DiscoveryAdapter } from "../discovery/interfaces";
 import { EnclavaProviderPrewriteError, isEnclavaPrewriteError } from "./EnclavaErrors";
-import { verifyEnclavaIdentityPolicy } from "./EnclavaIdentityPolicy";
+import { verifyEnclavaListingClaim } from "./EnclavaIdentityPolicy";
 import { isEnclavaPolicyError, validatePinIdentity } from "./EnclavaRelease";
 import type { EnclavaMode, EnclavaTransport } from "./EnclavaTrust";
 import { createEnclavaProviderFetch, type EnclavaProviderConfig } from "./NodeEnclavaTransport";
@@ -13,50 +13,58 @@ export type EnclavaProviderPin = Omit<EnclavaProviderConfig, "resolveIdentity">;
 type EnclavaEntry = {
   fetch: ProviderFetch;
   prime: (forceRefresh: boolean) => Promise<void>;
-  readIdentity: ReturnType<typeof makeIdentityReader>;
+  readListing: () => ReturnType<typeof verifyEnclavaListingClaim>;
 };
 
-function makeIdentityReader(manager: ModelManager, pin: EnclavaProviderPin) {
-  const { coordinate, origin } = pin;
-  return () => {
-    let identity: ReturnType<ModelManager["readEnclavaIdentity"]>;
-    try {
-      identity = manager.readEnclavaIdentity(coordinate, origin);
-    } catch (cause) {
-      if (isEnclavaPolicyError(cause)) throw new EnclavaProviderPrewriteError("ENCLAVA_POLICY_MISMATCH", `Enclava policy for ${origin}: ${cause.message}`, cause);
-      throw new EnclavaProviderPrewriteError("ENCLAVA_IDENTITY_UNAVAILABLE", `Enclava identity is not ready for ${origin}`, cause);
+function readListing(manager: ModelManager, pin: EnclavaProviderPin) {
+  const { coordinate, origin, releasePubkey } = pin;
+  let announcement: ReturnType<ModelManager["readEnclavaIdentity"]>["announcement"];
+  try {
+    announcement = manager.readEnclavaIdentity(coordinate, origin, releasePubkey).announcement;
+  } catch (cause) {
+    if (isEnclavaPolicyError(cause)) {
+      throw new EnclavaProviderPrewriteError("ENCLAVA_POLICY_MISMATCH", `Enclava policy for ${origin}: ${cause.message}`, cause);
     }
-    try {
-      return verifyEnclavaIdentityPolicy(identity, pin).imageDigest;
-    } catch (cause) {
-      throw new EnclavaProviderPrewriteError(
-        isEnclavaPolicyError(cause) ? "ENCLAVA_POLICY_MISMATCH" : "ENCLAVA_IDENTITY_MISMATCH",
-        isEnclavaPolicyError(cause)
-          ? `Enclava policy for ${origin}: ${cause.message}`
-          : `Enclava release does not match pins for ${origin}`,
-        cause,
-      );
-    }
-  };
+    throw new EnclavaProviderPrewriteError("ENCLAVA_IDENTITY_UNAVAILABLE", `Enclava identity is not ready for ${origin}`, cause);
+  }
+  try {
+    return verifyEnclavaListingClaim(announcement, { coordinate, origin });
+  } catch (cause) {
+    throw new EnclavaProviderPrewriteError(
+      isEnclavaPolicyError(cause) ? "ENCLAVA_POLICY_MISMATCH" : "ENCLAVA_IDENTITY_MISMATCH",
+      isEnclavaPolicyError(cause)
+        ? `Enclava policy for ${origin}: ${cause.message}`
+        : `Enclava listing does not match pins for ${origin}`,
+      cause,
+    );
+  }
 }
 
 export type EnclavaPinIdentityCheck =
-  | { ok: true; origin: string; imageDigest: string }
+  | { ok: true; origin: string; listingId: string }
   | { ok: false; origin: string;
       code: "ENCLAVA_IDENTITY_UNAVAILABLE" | "ENCLAVA_IDENTITY_MISMATCH" | "ENCLAVA_POLICY_MISMATCH";
       reason: string };
 
-/** Check a loaded pin against stored identity evidence only. This performs no I/O or appraisal. */
-export function checkEnclavaPinIdentity(modelManager: ModelManager, pin: EnclavaProviderPin): EnclavaPinIdentityCheck {
+/**
+ * Check that a loaded pin has a stored, review-admitted signed listing with a
+ * valid `enclava-node-v1` claim. This is not release verification: which
+ * release applies depends on the proof’s image digest and SNP measurement, so it is resolved
+ * and enforced at the first request. This performs no I/O or appraisal.
+ */
+export function checkEnclavaPinListing(modelManager: ModelManager, pin: EnclavaProviderPin): EnclavaPinIdentityCheck {
   const { origin } = pin;
   try {
-    return { ok: true, origin, imageDigest: makeIdentityReader(modelManager, pin)() };
+    return { ok: true, origin, listingId: readListing(modelManager, pin).announcementId };
   } catch (error) {
     const code = isEnclavaPrewriteError(error) && error.code !== "ENCLAVA_CHANNEL_UNVERIFIED"
       ? error.code : "ENCLAVA_IDENTITY_UNAVAILABLE";
     return { ok: false, origin, code, reason: error instanceof Error ? error.message : String(error) };
   }
 }
+
+/** @deprecated Name predates digest-based release resolution; use `checkEnclavaPinListing`. */
+export const checkEnclavaPinIdentity = checkEnclavaPinListing;
 
 function originFor(baseUrl: string): string | undefined {
   try { return new URL(baseUrl).origin; }
@@ -76,20 +84,20 @@ export function createEnclavaTransport({ pins, modelManager, discoveryAdapter }:
   const providers = new Map<string, EnclavaEntry>();
   const isRegistered = (origin: string) => discoveryAdapter.getBaseUrlsList().some(base => originFor(base) === origin);
   for (const pin of pins) {
-    const { coordinate, origin } = pin;
+    const { coordinate, origin, releasePubkey } = pin;
     validatePinIdentity(pin);
     if (providers.has(origin)) throw new TypeError(`Duplicate Enclava provider pin: ${origin}`);
-    const readIdentity = makeIdentityReader(modelManager, pin);
+    const readListingForPin = () => readListing(modelManager, pin);
     providers.set(origin, {
       fetch: createEnclavaProviderFetch({
         ...pin,
-        resolveIdentity: () => modelManager.readEnclavaIdentity(coordinate, origin),
+        resolveIdentity: () => modelManager.readEnclavaIdentity(coordinate, origin, releasePubkey),
       }),
       async prime(forceRefresh) {
-        await modelManager.primeEnclavaIdentity(coordinate, origin, forceRefresh);
-        readIdentity();
+        await modelManager.primeEnclavaIdentity(coordinate, origin, releasePubkey, forceRefresh);
+        readListingForPin();
       },
-      readIdentity,
+      readListing: readListingForPin,
     });
     modelManager.trackEnclavaCoordinate(coordinate);
   }
@@ -116,7 +124,7 @@ export function createEnclavaTransport({ pins, modelManager, discoveryAdapter }:
       if (!entry || !origin || !isRegistered(origin)) {
         throw new ProviderPrewriteError("No TEE provider discovered for this request");
       }
-      entry.readIdentity();
+      entry.readListing();
     },
     async prime(forceRefresh) {
       const entries = [...providers.entries()];

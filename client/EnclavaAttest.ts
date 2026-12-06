@@ -189,13 +189,20 @@ export interface EnclavaAttestOptions extends EnclavaFetchOptions {
   policy: EnclavaPolicy;
   appraiser?: EnclavaAppraiser;
   /**
-   * Signed listing that named this release. Part of the reuse scope: a
-   * re-signed identical claim must not inherit a warm PASS and its old
-   * bundle evidence.
+   * Signed listing this appraisal was admitted under. Part of the reuse scope:
+   * a re-signed identical claim must not inherit a warm PASS and its old bundle
+   * evidence. The release id is not part of the scope because it is resolved
+   * from the attested digest; two releases that produce the same effective
+   * policy authorize identical expectations.
    */
   listingId?: string;
-  /** Signed release that authorized this policy; also part of the reuse scope. */
-  releaseId?: string;
+  /**
+   * Proof bundle already fetched by the caller, e.g. to read the descriptor
+   * digest that selects the release. These exact bytes are appraised instead of
+   * fetching again or consulting any cache/in-flight appraisal; `nonce` and
+   * `challengeNonce` must come from that fetch.
+   */
+  proofBundle?: { bundle: Uint8Array; nonce: string; challengeNonce: string };
   /** SPKI of the connection being verified. A separate TLS probe does not bind later requests. */
   channelSpkiSha256?: string | null;
   /** Override the challenge nonce (tests, or a caller-managed challenge). */
@@ -260,16 +267,15 @@ function attestationKey(
   appraiser: EnclavaAppraiser,
   clock: () => number,
   fetcher: typeof fetch | undefined,
-  listingId: string | undefined,
-  releaseId: string | undefined
+  listingId: string | undefined
 ): string {
   // The fetcher is part of the identity: a caller that pins its own transport
   // must not be satisfied by bytes another transport fetched. The signed
-  // listing and release ids are too: the same origin, policy and channel under
-  // a re-signed claim is a different authorization and needs its own evidence.
+  // listing id is too: the same origin, policy and channel under a re-signed
+  // claim is a different authorization and needs its own evidence.
   return JSON.stringify([
     origin, policySha256, spki, functionId(appraiser), functionId(clock),
-    fetcher ? functionId(fetcher) : null, listingId ?? null, releaseId ?? null,
+    fetcher ? functionId(fetcher) : null, listingId ?? null,
   ]);
 }
 
@@ -666,8 +672,8 @@ async function readProofBody(
  * Attest an Enclava provider against the supplied verifier policy.
  *
  * Resolves only on `PASS`. Reuse is scoped to the origin, pinned policy,
- * observed channel SPKI, appraiser and fetch implementation. Caller-managed
- * nonces are never reused.
+ * observed channel SPKI, listing, appraiser and fetch implementation. Explicit
+ * bundles and caller-managed nonces never reuse another appraisal.
  */
 export async function attestEnclavaProvider(
   options: EnclavaAttestOptions
@@ -675,6 +681,18 @@ export async function attestEnclavaProvider(
   const generation = cacheGeneration;
   options = { ...options };
   const origin = enclavaOrigin(options.origin ?? options.baseUrl ?? missingOrigin());
+  if (options.proofBundle !== undefined) {
+    const { bundle, nonce, challengeNonce } = options.proofBundle;
+    if (bundle.byteLength > MAX_ENCLAVA_PROOF_BUNDLE_BYTES) {
+      throw new EnclavaAttestationError("ENCLAVA_BUNDLE_TOO_LARGE", "Supplied proof bundle exceeds the size limit", { origin });
+    }
+    if (bytesToHex(nonceToBytes(nonce)) !== challengeNonce ||
+        (options.nonce !== undefined && bytesToHex(nonceToBytes(options.nonce)) !== challengeNonce)) {
+      throw new EnclavaAttestationError("ENCLAVA_NONCE_INVALID", "Supplied proof challenge does not match the requested nonce", { origin });
+    }
+    // Snapshot caller-owned bytes before the first await (including Node Buffers).
+    options.proofBundle = { bundle: new Uint8Array(bundle), nonce, challengeNonce };
+  }
   const policyBytes = toBytes(options.policy);
   const policyJson = toJsonText(policyBytes);
   const observedSpki = validateChannelSpki(origin, policyJson, options.channelSpkiSha256);
@@ -687,13 +705,15 @@ export async function attestEnclavaProvider(
   const fetcher = options.fetchImpl ?? globalThis.fetch;
   const input = { origin, policyBytes, policyJson, policySha256, observedSpki, options, appraiser, ttlMs,
     probeExpiry: options.probeExpiry === true };
+  // An explicit proof asks about these exact bytes and this challenge. Never
+  // consult/populate a result cache, join other work, or probe a reuse window.
+  if (options.proofBundle !== undefined) return runAttestation({ ...input, ttlMs: 0, probeExpiry: false });
   if (generation !== cacheGeneration || options.nonce !== undefined || options.signal ||
       (!options.dedupeInFlight && ttlMs <= 0 && failureTtlMs <= 0)) {
     return runAttestation(input);
   }
 
-  const key = attestationKey(origin, policySha256, observedSpki, appraiser, clock, fetcher,
-    options.listingId, options.releaseId);
+  const key = attestationKey(origin, policySha256, observedSpki, appraiser, clock, fetcher, options.listingId);
   const nowMs = clock();
   const cached = attestationCache.get(key);
   if (cached) {
@@ -775,7 +795,7 @@ async function runAttestation(input: {
 }): Promise<EnclavaAttestation> {
   const { origin, policyBytes, policyJson, policySha256, observedSpki, options, appraiser, ttlMs, probeExpiry } = input;
 
-  const { bundle, nonce, challengeNonce } = await fetchEnclavaProofBundle(origin, {
+  const { bundle, nonce, challengeNonce } = options.proofBundle ?? await fetchEnclavaProofBundle(origin, {
     fetchImpl: options.fetchImpl,
     timeoutMs: options.timeoutMs,
     signal: options.signal,
@@ -938,7 +958,7 @@ export async function getCachedEnclavaAttestation(
   originOrBaseUrl: string,
   policy: EnclavaPolicy,
   options: Pick<EnclavaAttestOptions,
-    "channelSpkiSha256" | "appraiser" | "now" | "fetchImpl" | "listingId" | "releaseId"> = {}
+    "channelSpkiSha256" | "appraiser" | "now" | "fetchImpl" | "listingId"> = {}
 ): Promise<EnclavaAttestation | undefined> {
   let key: string;
   const clock = options.now ?? Date.now;
@@ -948,7 +968,7 @@ export async function getCachedEnclavaAttestation(
     const spki = validateChannelSpki(origin, toJsonText(bytes), options.channelSpkiSha256);
     key = attestationKey(
       origin, await enclavaSha256Hex(bytes), spki, options.appraiser ?? defaultAppraiser(), clock,
-      options.fetchImpl ?? globalThis.fetch, options.listingId, options.releaseId
+      options.fetchImpl ?? globalThis.fetch, options.listingId
     );
   } catch {
     return undefined;

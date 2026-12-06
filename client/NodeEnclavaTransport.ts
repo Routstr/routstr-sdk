@@ -6,6 +6,8 @@ import { checkServerIdentity, connect, TLSSocket } from "node:tls";
 import type { NostrEvent } from "applesauce-core/helpers";
 import {
   attestEnclavaProvider,
+  EnclavaAttestationError,
+  fetchEnclavaProofBundle,
   createModuleEnclavaAppraiser,
   DEFAULT_ENCLAVA_FETCH_TIMEOUT_MS,
   MAX_ENCLAVA_PROOF_BUNDLE_BYTES,
@@ -15,8 +17,11 @@ import {
 } from "./EnclavaAttest";
 import { DEFAULT_TTFB_TIMEOUT_MS } from "./deadlines";
 import { isEventStreamContentType } from "./sse";
-import { verifyEnclavaIdentityPolicy } from "./EnclavaIdentityPolicy";
-import { assertCanonicalOrigin, isEnclavaPolicyError } from "./EnclavaRelease";
+import { buildEnclavaPolicyForDigest, verifyEnclavaListingClaim, type EnclavaIdentityEvents } from "./EnclavaIdentityPolicy";
+import { readEnclavaReleaseSelector } from "./EnclavaBundle";
+import {
+  assertCanonicalOrigin, isEnclavaPolicyError, isEnclavaReleaseMissingError, resolveEnclavaRelease, verifyEnclavaRelease,
+} from "./EnclavaRelease";
 import { setAttestationMetadata } from "./attestationMetadata";
 import { EnclavaProviderPrewriteError } from "./EnclavaErrors";
 export { EnclavaProviderPrewriteError } from "./EnclavaErrors";
@@ -42,20 +47,20 @@ export interface EnclavaProviderConfig {
   releasePubkey: string;
   imageRepository: string;
   appraiser: EnclavaAppraiser;
-  /** Synchronously read current, already-loaded, review-admitted identity; throw if not admitted. */
-  resolveIdentity(): { announcement: NostrEvent; release: NostrEvent };
+  /** Synchronously read current, already-loaded, review-admitted listing and the pinned signer's stored releases. */
+  resolveIdentity(): EnclavaIdentityEvents;
   ca?: string;
   /** Optional additional budget through response headers. Otherwise use the caller's signal, or 180 s for standalone calls without one. */
   timeoutMs?: number;
   /** Independent budget for proof retrieval and for each appraiser invocation. */
   proofTimeoutMs?: number;
   /**
-   * Reuse a PASS for this many ms, only after a local re-appraisal at the end
-   * of the window also passes and the new socket presents the same SPKI.
-   * Default 30 s; `0` disables reuse; capped at 300 s.
+   * Reuse window for a PASS on the same origin, listing and TLS key. A hit
+   * skips the proof fetch and appraisal; the pre-write revalidation still runs.
+   * Default 30 s, capped at 300 s; `0` appraises every request.
    */
   ttlMs?: number;
-  /** Backoff for a rejected/inconclusive appraisal. Proof/HTTP 429 failures are never cached. */
+  /** Backoff for a rejected/inconclusive appraisal. Proof and HTTP 429 failures are never cached. `0` disables it. */
   failureTtlMs?: number;
 }
 
@@ -300,10 +305,32 @@ export function createEnclavaProviderFetch(config: EnclavaProviderConfig): Provi
   const proofTimeoutMs = duration(config.proofTimeoutMs ?? DEFAULT_ENCLAVA_FETCH_TIMEOUT_MS, "proof timeout", 1);
   const failureTtlMs = duration(config.failureTtlMs ?? 5_000, "failure TTL", 0);
   const ttlMs = Math.min(duration(config.ttlMs ?? 30_000, "attestation TTL", 0), 300_000);
-  let proofBackoff = false;
+
+  /**
+   * Transport-level PASS reuse, keyed by the three things that make an approval
+   * specific: origin, the signed listing that admitted it, and the peer key the
+   * appraisal bound. A hit means "a PASS for this origin, listing, signer and
+   * TLS key was observed within ttlMs"; it does not claim fresh proof bytes.
+   * The selector is kept so the release can be re-resolved before every write.
+   */
+  type CachedPass = {
+    selector: { imageDigest: string; measurement: string };
+    releaseId: string;
+    bundleSha256: string;
+    policySha256: string;
+    expiresAt: number;
+  };
+  type CachedFailure = { expiresAt: number; error: unknown };
+  const passCache = new Map<string, CachedPass>();
+  const failureCache = new Map<string, CachedFailure>();
+  const cacheKey = (listingId: string, spki: string) => `${origin}\n${listingId}\n${spki}`;
+  const evictExpired = (nowMs: number) => {
+    for (const [key, entry] of passCache) if (entry.expiresAt <= nowMs) passCache.delete(key);
+    for (const [key, entry] of failureCache) if (entry.expiresAt <= nowMs) failureCache.delete(key);
+  };
 
   const readVerifiedIdentity = () => {
-    let identity: ReturnType<typeof resolveIdentity>;
+    let identity: EnclavaIdentityEvents;
     try {
       identity = resolveIdentity();
     } catch (error) {
@@ -312,7 +339,9 @@ export function createEnclavaProviderFetch(config: EnclavaProviderConfig): Provi
       throw new EnclavaProviderPrewriteError("ENCLAVA_IDENTITY_UNAVAILABLE", "No admitted Enclava identity in discovery", error);
     }
     try {
-      return verifyEnclavaIdentityPolicy(identity, { coordinate, origin, releasePubkey, imageRepository });
+      // Only the listing is admitted here. The release that authorizes this
+      // request is resolved later, from the digest the enclave itself attests.
+      return { claim: verifyEnclavaListingClaim(identity.announcement, { coordinate, origin }), releases: identity.releases };
     } catch (error) {
       throw new EnclavaProviderPrewriteError(
         isEnclavaPolicyError(error) ? "ENCLAVA_POLICY_MISMATCH" : "ENCLAVA_IDENTITY_MISMATCH",
@@ -324,8 +353,62 @@ export function createEnclavaProviderFetch(config: EnclavaProviderConfig): Provi
     }
   };
 
-  // These functions must be stable for the attestation cache/deduplication key.
-  // Neither may capture the abort signal or budget of a sensitive request.
+  const policyForProof = (identity: ReturnType<typeof readVerifiedIdentity>, selector: ReturnType<typeof readEnclavaReleaseSelector>) => {
+    try {
+      const release = resolveEnclavaRelease({ releases: identity.releases, releasePubkey, imageRepository, ...selector });
+      return { release, ...buildEnclavaPolicyForDigest(identity.claim, release.imageDigest, release.platform) };
+    } catch (error) {
+      throw new EnclavaProviderPrewriteError(
+        isEnclavaPolicyError(error) || isEnclavaReleaseMissingError(error) ? "ENCLAVA_POLICY_MISMATCH" : "ENCLAVA_IDENTITY_MISMATCH",
+        isEnclavaReleaseMissingError(error)
+          ? error.message
+          : isEnclavaPolicyError(error)
+            ? `Enclava policy: ${error.message}`
+            : "Enclava release does not match the pinned signer or repository",
+        error,
+      );
+    }
+  };
+
+  /**
+   * Re-check the release that authorized a PASS (fresh or cached) against the
+   * current store. Supersession, removal and expiry are refused here rather
+   * than surfacing as "no matching release", which would hide the cause.
+   */
+  const revalidatedPolicy = (
+    identity: ReturnType<typeof readVerifiedIdentity>,
+    releaseId: string,
+    selector: ReturnType<typeof readEnclavaReleaseSelector>,
+    phase: string,
+    evict: () => void,
+  ) => {
+    // A cached PASS is only good while the release that authorized it is still
+    // the current selection. Removal, expiry and supersession are permanent for
+    // this entry: evict it so the next request takes the miss path and
+    // re-appraises, instead of failing for the rest of the TTL.
+    const stored = identity.releases.find(event => event.id === releaseId);
+    if (!stored) {
+      evict();
+      throw new EnclavaProviderPrewriteError("ENCLAVA_POLICY_MISMATCH",
+        `Enclava release that authorized this request is no longer stored (${phase})`);
+    }
+    try {
+      verifyEnclavaRelease(stored, releaseId, releasePubkey, imageRepository);
+    } catch (error) {
+      evict();
+      throw new EnclavaProviderPrewriteError("ENCLAVA_POLICY_MISMATCH",
+        `Enclava release that authorized this request is no longer usable (${phase}): ${
+          error instanceof Error ? error.message : String(error)}`, error);
+    }
+    const currentPolicy = policyForProof(identity, selector);
+    if (currentPolicy.release.event.id !== releaseId) {
+      evict();
+      throw new EnclavaProviderPrewriteError("ENCLAVA_IDENTITY_MISMATCH",
+        `Enclava release changed during ${phase}`);
+    }
+    return currentPolicy;
+  };
+
   const fetchProof: typeof fetch = async (input, init) => {
     const url = sameOriginUrl(input, origin);
     const signal = init?.signal ?? AbortSignal.timeout(proofTimeoutMs);
@@ -345,7 +428,6 @@ export function createEnclavaProviderFetch(config: EnclavaProviderConfig): Provi
       const delay = retryAfter ?? Math.min(5_000, 500 * 2 ** (attempt - 1)) + Math.floor(Math.random() * 250);
       // Never sleep past the proof budget; surface the 429 instead of hanging.
       if (performance.now() + delay >= deadline) return response;
-      proofBackoff = true;
       await inTime(new Promise(resolve => setTimeout(resolve, delay)), signal);
     }
   };
@@ -396,38 +478,75 @@ export function createEnclavaProviderFetch(config: EnclavaProviderConfig): Provi
       checkBudget();
       const identity = readVerifiedIdentity();
       checkBudget();
+      // The paid socket is opened before any proof work so a PASS can be reused
+      // for this exact channel. Nothing is written to it until admission passes.
       socket = await openSocket(url, ca, signal);
       const cert = socket.getPeerX509Certificate();
       if (!cert) throw new Error("TLS peer has no certificate");
       const spki = await inTime(spkiSha256FromPeerCertificate(cert), signal);
-      const result = await inTime(attestEnclavaProvider({ origin, policy: identity.policy, channelSpkiSha256: spki,
-        listingId: identity.claim.announcementId, releaseId: identity.claim.releaseId,
-        appraiser: boundedAppraiser, fetchImpl: fetchProof, timeoutMs: proofTimeoutMs,
-        // Cache only after the local oracle probe at the end of the window
-        // also passes; the cache key includes this socket's SPKI.
-        ttlMs, failureTtlMs, probeExpiry: true, dedupeInFlight: true,
-      }), signal);
-      const appraisal = result.appraisal;
-      if (appraisal.challenge_nonce !== result.challengeNonce || appraisal.target_origin !== origin ||
-          appraisal.bundle_sha256 !== result.bundleSha256 || appraisal.policy_sha256 !== result.policySha256 ||
-          !appraisal.checks || [...identity.required].some(id => {
-            const found = appraisal.checks!.filter(check => check?.id === id);
-            return found.length !== 1 || found[0].outcome !== "PASS" ||
-              (id === "transport.tls_channel_spki" && (found[0].observed !== spki || found[0].expected !== spki));
-          })) throw new Error("Enclava appraisal lacks the required bindings or passing checks");
-      // A 429 backoff can outlive the idle paid socket. Reopen and require the
-      // replacement to present the same attested peer key; never re-attest to a
-      // different channel silently.
-      if (proofBackoff && (socket.destroyed || !socket.writable || socket.readableEnded)) {
-        socket = await openSocket(url, ca, signal);
-        const replacement = socket.getPeerX509Certificate();
-        if (!replacement) throw new Error("TLS peer has no certificate");
-        const replacementSpki = await inTime(spkiSha256FromPeerCertificate(replacement), signal);
-        if (replacementSpki !== spki) {
-          throw new EnclavaProviderPrewriteError("ENCLAVA_CHANNEL_UNVERIFIED",
-            "TLS channel changed while the attestation was cached");
+      const reuseKey = cacheKey(identity.claim.announcementId, spki);
+      const nowMs = Date.now();
+      if (ttlMs > 0 || failureTtlMs > 0) evictExpired(nowMs);
+      const cachedFailure = failureTtlMs > 0 ? failureCache.get(reuseKey) : undefined;
+      if (cachedFailure && cachedFailure.expiresAt > nowMs) throw cachedFailure.error;
+      const cachedPass = ttlMs > 0 ? passCache.get(reuseKey) : undefined;
+
+      let selector: ReturnType<typeof readEnclavaReleaseSelector>;
+      let policy: ReturnType<typeof policyForProof>;
+      let bundleSha256: string;
+      let policySha256: string;
+      if (cachedPass && cachedPass.expiresAt > nowMs) {
+        // A hit means this origin, listing, signer and TLS key already passed
+        // within ttlMs. It is not a claim that these proof bytes were just
+        // appraised: the recorded hashes are the ones that passed.
+        selector = cachedPass.selector;
+        policy = revalidatedPolicy(identity, cachedPass.releaseId, selector, "the reuse window", () => {
+          passCache.delete(reuseKey);
+          failureCache.delete(reuseKey);
+        });
+        bundleSha256 = cachedPass.bundleSha256;
+        policySha256 = cachedPass.policySha256;
+      } else {
+        // Both selectors come from a fresh proof. They locate a signed release;
+        // the verifier still has to authenticate this proof against its expectations.
+        const proof = await inTime(fetchEnclavaProofBundle(origin, {
+          fetchImpl: fetchProof, timeoutMs: proofTimeoutMs, signal,
+        }), signal);
+        checkBudget();
+        selector = readEnclavaReleaseSelector(proof.bundle);
+        policy = policyForProof(identity, selector);
+        checkBudget();
+        try {
+          const attested = await inTime(attestEnclavaProvider({ origin, policy: policy.policy, channelSpkiSha256: spki,
+            proofBundle: proof, appraiser: boundedAppraiser, signal,
+          }), signal);
+          const appraisal = attested.appraisal;
+          if (appraisal.challenge_nonce !== proof.challengeNonce || appraisal.target_origin !== origin ||
+              appraisal.bundle_sha256 !== attested.bundleSha256 || appraisal.policy_sha256 !== attested.policySha256 ||
+              !appraisal.checks || [...policy.required].some(id => {
+                const found = appraisal.checks!.filter(check => check?.id === id);
+                return found.length !== 1 || found[0].outcome !== "PASS" ||
+                  (id === "transport.tls_channel_spki" && (found[0].observed !== spki || found[0].expected !== spki));
+              })) throw new Error("Enclava appraisal lacks the required bindings or passing checks");
+          bundleSha256 = attested.bundleSha256;
+          policySha256 = attested.policySha256;
+          if (ttlMs > 0) {
+            passCache.set(reuseKey, { selector, releaseId: policy.release.event.id,
+              bundleSha256, policySha256, expiresAt: Date.now() + ttlMs });
+          }
+        } catch (error) {
+          // Back off a rejected/inconclusive verdict for this channel. Proof
+          // fetch and HTTP 429 failures are not appraisal results and are never
+          // cached here: retrying must reach the network again.
+          if (failureTtlMs > 0 && error instanceof EnclavaAttestationError &&
+              (error.code === "ENCLAVA_ATTESTATION_REJECTED" || error.code === "ENCLAVA_ATTESTATION_INCONCLUSIVE")) {
+            failureCache.set(reuseKey, { expiresAt: Date.now() + failureTtlMs, error });
+          }
+          throw error;
         }
       }
+      // Proof retries finished before opening this socket. If it died during
+      // appraisal, send() must fail before writing, never substitute another.
       const response = await send(socket, url, {
         method: outbound.method, headers: wireHeaders, body,
         rejectRedirect: (init?.redirect ?? (input instanceof Request ? input.redirect : undefined)) === "error",
@@ -436,15 +555,23 @@ export function createEnclavaProviderFetch(config: EnclavaProviderConfig): Provi
           // Admission may have changed while waiting for appraisal. Read the
           // current local state on the same stack as req.end(), without yielding.
           const current = readVerifiedIdentity();
-          if (current.claim.announcementId !== identity.claim.announcementId || current.claim.releaseId !== identity.claim.releaseId) {
+          if (current.claim.announcementId !== identity.claim.announcementId) {
             throw new EnclavaProviderPrewriteError("ENCLAVA_IDENTITY_MISMATCH", "Enclava identity changed during appraisal");
           }
+          // Re-resolve against the current store so an expired or superseded
+          // release cannot authorize a write, on a cache hit as much as after a
+          // fresh appraisal. The release that authorized this request must
+          // still be the one selected now.
+          revalidatedPolicy(current, policy.release.event.id, selector, "appraisal", () => {
+            passCache.delete(reuseKey);
+            failureCache.delete(reuseKey);
+          });
           checkBudget();
           submitted = true;
         },
       }, signal);
-      setAttestationMetadata(response, { bundle_sha256: result.bundleSha256, policy_sha256: result.policySha256,
-        channel_spki_sha256: spki, release_id: identity.claim.releaseId, listing_id: identity.claim.announcementId });
+      setAttestationMetadata(response, { bundle_sha256: bundleSha256, policy_sha256: policySha256,
+        channel_spki_sha256: spki, release_id: policy.release.event.id, listing_id: identity.claim.announcementId });
       socket = undefined; // The response body now owns cleanup.
       return response;
     } catch (error) {

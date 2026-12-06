@@ -1,4 +1,5 @@
 import { verifyEvent, type NostrEvent } from "applesauce-core/helpers";
+import { parseEnclavaReleasePlatform, type EnclavaReleasePlatform } from "./EnclavaPlatformPolicy";
 
 const HEX_ID = /^[0-9a-f]{64}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -9,12 +10,13 @@ export const ENCLAVA_RELEASE_KIND = 8428;
 const POLICY_ERROR_CODE = "ENCLAVA_POLICY_INVALID";
 
 export class EnclavaPolicyError extends TypeError {
-  readonly code = POLICY_ERROR_CODE;
+  readonly code: string = POLICY_ERROR_CODE;
 }
 
 /** Match by code, not `instanceof`: independently bundled entrypoints carry separate classes. */
 export function isEnclavaPolicyError(error: unknown): error is EnclavaPolicyError {
-  return typeof error === "object" && error !== null && (error as { code?: unknown }).code === POLICY_ERROR_CODE;
+  const code = (error as { code?: unknown } | null)?.code;
+  return code === POLICY_ERROR_CODE || code === ENCLAVA_RELEASE_NOT_FOUND;
 }
 
 export function assertCanonicalOrigin(origin: string): void {
@@ -36,7 +38,6 @@ export interface EnclavaListingClaim {
   readonly applicationId: string;
   readonly orgKeyringSha256: string;
   readonly origin: string;
-  readonly releaseId: string;
 }
 
 // Don't reuse nostr-tools' signature verdict cached on a mutable input event.
@@ -66,9 +67,14 @@ export function verifyEnclavaListing(
       !event.tags.some(tag => tag[0] === "u" && (tag[1] === origin || tag[1] === `${origin}/`))) {
     throw new Error("Announcement does not match the pinned provider coordinate and origin");
   }
+  // A listing names the enclave scheme and origin only. It does not name a
+  // release: the client resolves one from the image digest and hardware measurement in its proof.
   const claims = event.tags.filter(tag => tag[0] === "attestation" && tag[2] === origin);
-  if (claims.length !== 1 || claims[0].length !== 4 || claims[0][1] !== "enclava-tee" || !HEX_ID.test(claims[0][3])) {
-    throw new Error("Expected one Enclava release reference for the selected origin");
+  if (claims.length !== 1 || claims[0].length !== 3 || claims[0][1] !== "enclava-tee") {
+    const legacy = claims.some(tag => tag.length !== 3);
+    throw new Error(legacy
+      ? `Legacy 4-element attestation tag is not accepted for ${origin}; use ["attestation","enclava-tee",origin]`
+      : `Expected exactly one ["attestation","enclava-tee",origin] tag for ${origin}`);
   }
   // This is the operator's statement about its node, not an endorsement of
   // the tenant by the release signer. Only use the selected origin's tuple.
@@ -80,7 +86,7 @@ export function verifyEnclavaListing(
   if (!UUID.test(organizationId) || !UUID.test(applicationId) || !HEX_ID.test(orgKeyringSha256)) {
     throw new EnclavaPolicyError("enclava-node-v1 requires canonical lowercase org/app UUIDs and a lowercase SHA-256 keyring fingerprint");
   }
-  return { coordinate: expectedCoordinate, announcementId: event.id, origin, releaseId: claims[0][3],
+  return { coordinate: expectedCoordinate, announcementId: event.id, origin,
     organizationId, applicationId, orgKeyringSha256 };
 }
 
@@ -117,6 +123,7 @@ function strictReleaseRecord(content: string): Record<string, unknown> {
 
 export function verifyEnclavaRelease(
   release: NostrEvent, expectedId: string, releasePubkey: string, imageRepository: string,
+  now: () => number = Date.now,
 ) {
   const event = verifiedSnapshot(release);
   if (event.kind !== ENCLAVA_RELEASE_KIND || event.id !== expectedId || event.pubkey !== releasePubkey || event.tags.length !== 0) {
@@ -141,7 +148,76 @@ export function verifyEnclavaRelease(
     if (typeof expiry !== "number" || !Number.isSafeInteger(expiry) || expiry < 0 || expiry > 253402300799) {
       throw new EnclavaPolicyError("not_after must be Unix seconds (not milliseconds)");
     }
-    if (Math.floor(Date.now() / 1000) >= expiry) throw new EnclavaPolicyError("The signed kind-8428 release has expired (not_after)");
+    if (Math.floor(now() / 1000) >= expiry) throw new EnclavaPolicyError("The signed kind-8428 release has expired (not_after)");
   }
-  return { imageDigest, platform: record.platform };
+  return { imageDigest, platform: record.platform, notAfter: expiry };
+}
+
+/** The attested digest has no signed release from the pinned signer. */
+export const ENCLAVA_RELEASE_NOT_FOUND = "ENCLAVA_RELEASE_NOT_FOUND";
+
+export class EnclavaReleaseMissingError extends EnclavaPolicyError {
+  readonly code = ENCLAVA_RELEASE_NOT_FOUND;
+  readonly imageDigest: string;
+  readonly measurement: string;
+
+  constructor(imageDigest: string, measurement: string) {
+    super(`No signed kind-8428 release from the pinned signer matches the attested image digest ${imageDigest} and SNP measurement ${measurement}`);
+    this.imageDigest = imageDigest;
+    this.measurement = measurement;
+  }
+}
+
+export function isEnclavaReleaseMissingError(error: unknown): error is EnclavaReleaseMissingError {
+  return typeof error === "object" && error !== null &&
+    (error as { code?: unknown }).code === ENCLAVA_RELEASE_NOT_FOUND;
+}
+
+export interface ResolvedEnclavaRelease {
+  readonly event: NostrEvent;
+  readonly imageDigest: string;
+  readonly platform: EnclavaReleasePlatform;
+  readonly notAfter?: number;
+}
+
+/**
+ * Pick the release that authorizes an image digest AND hardware measurement, from local
+ * discovery state only. Newest `created_at` wins; an identical timestamp is
+ * broken deterministically by the lowest event id. Expired, malformed or
+ * foreign-signed events are not evidence for the digest and are skipped.
+ *
+ * Both values come from the unverified proof bundle: this only selects
+ * which signed expectations apply. The effective policy pins both the image
+ * digest and the hardware measurement from the verified release.
+ */
+export function resolveEnclavaRelease(input: {
+  releases: readonly NostrEvent[];
+  releasePubkey: string;
+  imageRepository: string;
+  imageDigest: string;
+  measurement: string;
+  now?: () => number;
+}): ResolvedEnclavaRelease {
+  const { releases, releasePubkey, imageRepository, imageDigest, measurement } = input;
+  const now = input.now ?? Date.now;
+  if (!DIGEST.test(imageDigest)) throw new EnclavaPolicyError("The attested image digest is not a lowercase sha256 digest");
+  if (!/^[0-9a-f]{96}$/.test(measurement)) throw new EnclavaPolicyError("Invalid SNP measurement selector");
+  const candidates: ResolvedEnclavaRelease[] = [];
+  for (const event of releases) {
+    if (event?.kind !== ENCLAVA_RELEASE_KIND || event.pubkey !== releasePubkey) continue;
+    try {
+      const verified = verifyEnclavaRelease(event, event.id, releasePubkey, imageRepository, now);
+      if (verified.imageDigest !== imageDigest) continue;
+      const platform = parseEnclavaReleasePlatform(verified.platform);
+      if (platform.measurement !== measurement) continue;
+      candidates.push({ event, imageDigest: verified.imageDigest, platform, notAfter: verified.notAfter });
+    } catch {
+      // Expired or malformed releases are not authorization for this digest.
+    }
+  }
+  candidates.sort((a, b) => b.event.created_at - a.event.created_at ||
+    (a.event.id < b.event.id ? -1 : a.event.id > b.event.id ? 1 : 0));
+  const [chosen] = candidates;
+  if (!chosen) throw new EnclavaReleaseMissingError(imageDigest, measurement);
+  return chosen;
 }

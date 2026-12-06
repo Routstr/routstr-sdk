@@ -4,7 +4,7 @@
 
 export * from "./index";
 export { loadEnclavaTrust, validateEnclavaTrustSpec, type EnclavaTrustSpec } from "./client/EnclavaTrustLoad";
-export { checkEnclavaPinIdentity, createEnclavaTransport, type EnclavaPinIdentityCheck, type EnclavaProviderPin } from "./client/EnclavaTrustNode";
+export { checkEnclavaPinIdentity, checkEnclavaPinListing, createEnclavaTransport, type EnclavaPinIdentityCheck, type EnclavaProviderPin } from "./client/EnclavaTrustNode";
 export {
   createEnclavaProviderFetch,
   createNodeEnclavaAppraiser,
