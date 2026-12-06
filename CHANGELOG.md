@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.6.0
+
+### Enclava v2 release and node identity
 
 - Replace local and release-embedded policies with `routstr.enclava-image-release.v2`.
   The Routstr team signs per-image platform facts and exact CI provenance once.
@@ -21,8 +23,6 @@
   no longer requires separately installed verifier files. Explicit hash-pinned
   verifier overrides remain supported; provider identity, policy, and TLS
   channel-binding requirements are unchanged.
-
-## 0.6.0
 
 ### New: client-configured Enclava attestation
 
