@@ -1,44 +1,14 @@
-/**
- * SDK-owned rules for the supported Enclava production-kata431-2026.10.30.1
- * platform, bootstrapped from the 2026-11-30 Routstr appraisal (archived
- * policy sha256 96792bce0a59fc2bdebc72444b56e2c0722f9036c8952e85b181bb7768f602c8).
- * Sigstore keys are the public-good-instance keys. The launch measurement,
- * platform policy signer and sidecars were initially pinned from a known
- * deployment, not independently reproduced from the Routstr image. These
- * pins are an explicit SDK trust decision, not a platform vendor endorsement.
- * Rotate them by updating the SDK, never by copying values out of a live proof.
- * No node, tenant or exact deployment identity belongs in these shared rules.
- */
-export interface EnclavaVerifierPolicyInput {
-  readonly origin: string;
-  readonly organizationId: string;
-  readonly applicationId: string;
-  readonly orgKeyringSha256: string;
-  readonly imageDigest: string;
-  readonly builderId: string;
+/** Six node-independent platform facts and the exact CI run, approved once
+ * as part of the Routstr team's signed, versioned image release. */
+export interface EnclavaReleasePlatform {
+  readonly measurement: string;
+  readonly runtime_class: string;
+  readonly platform_release_version: string;
+  readonly attestation_proxy_digest: string;
+  readonly caddy_digest: string;
+  readonly policy_signing_pubkey: string;
+  readonly provenance_builder_id: string;
 }
-
-// Rust consumes a u64. Do not construct this JSON by serializing JS numbers:
-// 2^64-1 would become 18446744073709552000. All bits, including DEBUG, are
-// masked; 196608 (0x30000) requires DEBUG off.
-const AMD_POLICY_JSON = `{
-  "allowed_measurements": [
-    "6320ad306e4526b581ce19c818048e99ef90f0b71b6c1f5930bd4cb7fee5b57c053d0bc257e7cdb1c1105c90047fcc0e"
-  ],
-  "guest_policy_mask": 18446744073709551615,
-  "guest_policy_value": 196608,
-  "minimum_tcb": {
-    "bootloader": 12,
-    "fmc": 0,
-    "microcode": 88,
-    "snp": 28,
-    "tee": 0
-  },
-  "revocation_max_age_seconds": 3888000,
-  "trusted_ark_sha256": [
-    "4c6598d19c18719c5dfd4a7d335f674e5bfe1d8f800cea2cf270c10d103db2f1"
-  ]
-}`;
 
 export const ENCLAVA_PLATFORM_REQUIRED_CHECKS: readonly string[] = Object.freeze([
   "binding.challenge_nonce",
@@ -63,7 +33,9 @@ export const ENCLAVA_PLATFORM_REQUIRED_CHECKS: readonly string[] = Object.freeze
   "platform.runtime_class",
   "platform.sidecars",
   "platform.release",
-  "deployment.identity",
+  // Portable mode must bind the release-designated platform signing key to
+  // the descriptor and measured init data. It does NOT approve a tenant.
+  "deployment.platform_authorization",
   "supply_chain.portable_integrity",
   "supply_chain.signatures"
 ]);
@@ -87,70 +59,77 @@ const SIGSTORE = {
   "workflow_ref": "Routstr/routstr-core/.github/workflows/enclava-deploy.yml@refs/heads/main"
 };
 
-const PLATFORM_TARGET = {
-  "attestation_proxy_digests": [
-    "sha256:6c43310ec0abcede1b0c4678d05983b28f2210b0d139d9f0e68a85f1ce44ff48"
-  ],
-  "caddy_digests": [
-    "sha256:e4ab07ae747da4299053b180048b4645d4ecfbd76de06894c22aedc83c075ef6"
-  ],
-  "platform_release_versions": [
-    "production-kata431-2026.10.30.1"
-  ],
-  "runtime_classes": [
-    "kata-qemu-snp"
-  ]
+// SDK global security baseline. Initial Genoa ARK, guest policy, TCB, CRL age
+// and Sigstore public-good keys are recorded in the 2026-11-30 policy, sha256
+// 96792bce0a59fc2bdebc72444b56e2c0722f9036c8952e85b181bb7768f602c8. The
+// numbers are admission choices, not a claim to track new AMD advisories.
+const AMD_BASELINE = {
+  trusted_ark_sha256: ["4c6598d19c18719c5dfd4a7d335f674e5bfe1d8f800cea2cf270c10d103db2f1"],
+  minimum_tcb: { bootloader: 12, fmc: 0, microcode: 88, snp: 28, tee: 0 },
+  revocation_max_age_seconds: 3888000,
+  guest_policy_value: 196608, // 0x30000; DEBUG off, full u64 mask below.
 };
 
-const PLATFORM_POLICY_SIGNER = "a30aa9b38838966d9c977cc6be20d3aa6049af3f5ee85ac9d1e29575c84953f7";
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-const KEYRING_HASH = /^[0-9a-f]{64}$/;
-const IMAGE_DIGEST = /^sha256:[0-9a-f]{64}$/;
-const BUILDER_ID = /^https:\/\/github\.com\/Routstr\/routstr-core\/actions\/runs\/[1-9][0-9]*\/attempts\/[1-9][0-9]*$/;
+const DIGEST = /^sha256:[0-9a-f]{64}$/;
+const PLATFORM_FIELDS = {
+  measurement: /^[0-9a-f]{96}$/,
+  runtime_class: /^[a-z0-9][a-z0-9._-]{0,127}$/,
+  platform_release_version: /^[a-zA-Z0-9][a-zA-Z0-9._+-]{0,127}$/,
+  attestation_proxy_digest: DIGEST,
+  caddy_digest: DIGEST,
+  policy_signing_pubkey: /^[0-9a-f]{64}$/,
+  provenance_builder_id: /^https:\/\/github\.com\/Routstr\/routstr-core\/actions\/runs\/[1-9][0-9]*\/attempts\/[1-9][0-9]*$/,
+} satisfies Record<keyof EnclavaReleasePlatform, RegExp>;
 
-export function isEnclavaBuilderId(value: unknown): value is string {
-  return typeof value === "string" && BUILDER_ID.test(value);
+/** A narrow wire format, not a place to splice in an arbitrary verifier policy. */
+export function parseEnclavaReleasePlatform(value: unknown): EnclavaReleasePlatform {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new TypeError("Missing Enclava release platform");
+  if (Object.keys(value).some(key => !Object.hasOwn(PLATFORM_FIELDS, key))) throw new TypeError("Unknown Enclava release platform field");
+  const parsed = {} as Record<keyof EnclavaReleasePlatform, string>;
+  for (const key of Object.keys(PLATFORM_FIELDS) as (keyof EnclavaReleasePlatform)[]) {
+    const field = Object.getOwnPropertyDescriptor(value, key)?.value;
+    if (typeof field !== "string" || !PLATFORM_FIELDS[key].test(field)) throw new TypeError(`Invalid Enclava release platform.${key}`);
+    parsed[key] = field;
+  }
+  return Object.freeze(parsed);
 }
 
-/** Compatibility for the one reviewed image-only 8428. An unknown image must
- * supply its exact build run from the release authority, never the node. */
-export function legacyEnclavaBuilderId(imageDigest: string): string | undefined {
-  return imageDigest === "sha256:5148ebaa299b475be70dea25fe588ff5214f7d88b73666693f78ad6b8a092096"
-    ? "https://github.com/Routstr/routstr-core/actions/runs/46343071604/attempts/1"
-    : undefined;
-}
+// A proposed verifier contract, deliberately distinct from enclava-trust-policy-v1.
+// v0.1.22 needs nonempty org/app/keyring allowlists and cannot pass this policy.
+// NEVER fill those allowlists from the proof or the node's listing. A future
+// verifier must independently validate the platform policy signature over the
+// descriptor identity, and its relationship to the live SNP host_data, image,
+// sidecars etc. It must report deployment.platform_authorization only after these
+// checks pass. An observed org keyring, if included, is not a security anchor.
+export const PORTABLE_ENCLAVA_POLICY_SCHEMA = "routstr-enclava-portable-policy-v1";
 
-/** Deterministic effective policy text. Only these six authenticated inputs
- * vary; the live proof cannot set *any* of its own acceptance criteria. */
-export function buildEnclavaVerifierPolicy({
-  origin, organizationId, applicationId, orgKeyringSha256, imageDigest, builderId,
-}: EnclavaVerifierPolicyInput): string {
+export function buildEnclavaVerifierPolicy({ origin, imageDigest, platform }: {
+  readonly origin: string;
+  readonly imageDigest: string;
+  readonly platform: EnclavaReleasePlatform;
+}): string {
   const url = new URL(origin);
   if (url.protocol !== "https:" || url.origin !== origin) throw new TypeError("Expected a canonical HTTPS origin");
-  if (typeof organizationId !== "string" || !UUID.test(organizationId)) throw new TypeError("Invalid Enclava organization ID");
-  if (typeof applicationId !== "string" || !UUID.test(applicationId)) throw new TypeError("Invalid Enclava application ID");
-  if (typeof orgKeyringSha256 !== "string" || !KEYRING_HASH.test(orgKeyringSha256)) throw new TypeError("Invalid Enclava keyring hash");
-  if (typeof imageDigest !== "string" || !IMAGE_DIGEST.test(imageDigest)) throw new TypeError("Invalid Enclava image digest");
-  if (!isEnclavaBuilderId(builderId)) throw new TypeError("Invalid Routstr CI builder ID");
-
+  if (typeof imageDigest !== "string" || !DIGEST.test(imageDigest)) throw new TypeError("Invalid Enclava image digest");
+  const p = parseEnclavaReleasePlatform(platform);
+  const amd = JSON.stringify({ ...AMD_BASELINE, allowed_measurements: [p.measurement] });
   const rest = JSON.stringify({
-    schema_version: "enclava-trust-policy-v1",
-    label: "Routstr SDK / Enclava production-kata431",
+    schema_version: PORTABLE_ENCLAVA_POLICY_SCHEMA,
+    label: "Routstr SDK / Enclava image release",
     required_checks: ENCLAVA_PLATFORM_REQUIRED_CHECKS,
-    sigstore: { ...SIGSTORE, provenance_builder_id: builderId },
+    sigstore: { ...SIGSTORE, provenance_builder_id: p.provenance_builder_id },
     target: {
-      ...PLATFORM_TARGET,
       origins: [origin],
       image_digests: [imageDigest],
-      organization_ids: [organizationId],
-      application_ids: [applicationId],
-      // Omitted, not []: a replacement deployment of the same approved app is eligible.
-      // With the v1 verifier an explicit empty deployment_ids list admits nothing.
+      runtime_classes: [p.runtime_class],
+      platform_release_versions: [p.platform_release_version],
+      attestation_proxy_digests: [p.attestation_proxy_digest],
+      caddy_digests: [p.caddy_digest],
     },
     transport: { require_tls_channel_spki: true },
-    trusted_org_keyring_sha256: [orgKeyringSha256],
-    trusted_policy_signing_pubkeys: [PLATFORM_POLICY_SIGNER],
+    trusted_policy_signing_pubkeys: [p.policy_signing_pubkey],
   });
-  // AMD_POLICY_JSON is trusted literal JSON; JSON.stringify escaped *all* variable data.
-  return `{"amd":${AMD_POLICY_JSON},${rest.slice(1)}`;
+  // 2^64-1 as literal digits: a JS number would round the mask and break Rust
+  // u64 parsing. All variable values were escaped separately by JSON.stringify.
+  return `{"amd":{"guest_policy_mask":18446744073709551615,${amd.slice(1)},${rest.slice(1)}`;
 }
