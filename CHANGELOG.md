@@ -30,6 +30,13 @@
   re-resolves the authorizing release on both paths, so expiry, withdrawal or
   supersession inside the window still refuses the write.
 
+- A transport failure no longer holds a provider on its own. The first one
+  leaves the provider at its normal rank, so the retry that would have used it
+  is what earns the second strike; two inside the 210-second failure window put
+  the node on the same persisted 25-minute hold as before. A reset still rules
+  the node out of the rest of the failing request, so failover never comes back
+  to its other routes. Any successful request or newer model discovery clears
+  the strike count along with the hold.
 ## 0.6.0
 
 ### Enclava v2 release and node identity

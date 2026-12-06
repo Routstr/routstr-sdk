@@ -286,6 +286,72 @@ describe("RoutstrClient pinned model-path failover", () => {
     ).toBe(NEXT_SELECTOR);
   });
 
+  it("does not revisit a node whose transport failed earlier in the same request", async () => {
+    // A socket reset is a single strike now, so no cooldown holds the node out
+    // of this request's failover chain: the request-local provider-wide
+    // exclusion is what keeps a later hop off its remaining routes.
+    const OTRTA = "https://routstr.otrta.me/";
+    const THIRD = "https://c.example/";
+    const OTRTA_SELECTOR =
+      "url=https%3A%2F%2Fopenrouter.ai%2Fapi%2Fv1&model-id=deepseek-v4.1-flash&endpoint=deepseek";
+    const THIRD_SELECTOR =
+      "url=https%3A%2F%2Fopenrouter.ai%2Fapi%2Fv1&model-id=deepseek-v4.1-flash&endpoint=fireworks";
+    const client = makeClient();
+    const candidates = [
+      // BASE_URL's second route is the cheapest, so any re-rank that forgets
+      // BASE_URL already failed comes back to it.
+      { baseUrl: BASE_URL, selector: SELECTOR, satsPricing: null, model: makeModel() },
+      { baseUrl: OTRTA, selector: OTRTA_SELECTOR, satsPricing: null, model: makeModel() },
+      { baseUrl: THIRD, selector: THIRD_SELECTOR, satsPricing: null, model: makeModel() },
+    ];
+    const ranking = vi
+      .spyOn((client as any).providerManager, "getModelPathProviderRanking")
+      .mockImplementation(async (_modelId: string, options: any) => {
+        const excluded = new Set<string>(options?.excludeBaseUrls ?? []);
+        if (options?.excludeBaseUrl) excluded.add(options.excludeBaseUrl);
+        return candidates
+          .filter(({ baseUrl }) => !excluded.has(baseUrl))
+          .slice(0, 1);
+      });
+    vi.spyOn(client as any, "_spendToken").mockResolvedValue({
+      token: "fresh_token",
+      selectedMintUrl: MINT_URL,
+      tokenBalance: 100,
+      tokenBalanceUnit: "sat",
+      tokenBalanceUnknown: false,
+    });
+    const makeRequest = vi
+      .spyOn(client as any, "_makeRequest")
+      .mockResolvedValue(new Response("ok"));
+
+    // Hop 1: a socket reset on BASE_URL, so no HTTP status was produced.
+    await (client as any)._handleErrorResponse(
+      {
+        ...errorParams({ "x-routstr-model-path": SELECTOR }),
+        autoModelPath: { selector: SELECTOR },
+      },
+      TOKEN,
+      -1,
+      undefined,
+      "ECONNRESET: socket hang up"
+    );
+    const hop2 = makeRequest.mock.calls[0][0];
+    expect(hop2.baseUrl).toBe(OTRTA);
+    expect([...hop2.failures.providerWideExclusions]).toEqual([BASE_URL]);
+
+    // Hop 2: OTRTA resets too. Its re-rank must skip BASE_URL, not pin it.
+    await (client as any)._handleErrorResponse(
+      hop2,
+      hop2.token,
+      -1,
+      undefined,
+      "ECONNRESET: socket hang up"
+    );
+    const hop3 = makeRequest.mock.calls[1][0];
+    expect(ranking.mock.calls[1][1].excludeBaseUrls).toContain(BASE_URL);
+    expect(hop3.baseUrl).toBe(THIRD);
+  });
+
   it("rewrites the retry body's model to the next node's selector spelling", async () => {
     // A node may advertise a route only under a variant spelling: the direct
     // Venice route exists solely as model-id=deepseek-v4-1-flash on
