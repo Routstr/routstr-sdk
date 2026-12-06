@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.1
 
 ### Enclava releases are resolved from the image digest and SNP measurement
 
