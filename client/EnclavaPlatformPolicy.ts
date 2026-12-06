@@ -33,9 +33,7 @@ export const ENCLAVA_PLATFORM_REQUIRED_CHECKS: readonly string[] = Object.freeze
   "platform.runtime_class",
   "platform.sidecars",
   "platform.release",
-  // Portable mode must bind the release-designated platform signing key to
-  // the descriptor and measured init data. It does NOT approve a tenant.
-  "deployment.platform_authorization",
+  "deployment.identity",
   "supply_chain.portable_integrity",
   "supply_chain.signatures"
 ]);
@@ -94,32 +92,38 @@ export function parseEnclavaReleasePlatform(value: unknown): EnclavaReleasePlatf
   return Object.freeze(parsed);
 }
 
-// A proposed verifier contract, deliberately distinct from enclava-trust-policy-v1.
-// v0.1.22 needs nonempty org/app/keyring allowlists and cannot pass this policy.
-// NEVER fill those allowlists from the proof or the node's listing. A future
-// verifier must independently validate the platform policy signature over the
-// descriptor identity, and its relationship to the live SNP host_data, image,
-// sidecars etc. It must report deployment.platform_authorization only after these
-// checks pass. An observed org keyring, if included, is not a security anchor.
-export const PORTABLE_ENCLAVA_POLICY_SCHEMA = "routstr-enclava-portable-policy-v1";
+export const ENCLAVA_POLICY_SCHEMA = "enclava-trust-policy-v1";
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const KEYRING_HASH = /^[0-9a-f]{64}$/;
 
-export function buildEnclavaVerifierPolicy({ origin, imageDigest, platform }: {
+/** Node scope comes exclusively from the pinned operator's signed listing,
+ * never from the bundle to be appraised. The image release remains reusable
+ * across node operators. Deploy IDs intentionally don't participate. */
+export function buildEnclavaVerifierPolicy({ origin, imageDigest, platform, organizationId, applicationId, orgKeyringSha256 }: {
   readonly origin: string;
   readonly imageDigest: string;
   readonly platform: EnclavaReleasePlatform;
+  readonly organizationId: string;
+  readonly applicationId: string;
+  readonly orgKeyringSha256: string;
 }): string {
   const url = new URL(origin);
   if (url.protocol !== "https:" || url.origin !== origin) throw new TypeError("Expected a canonical HTTPS origin");
   if (typeof imageDigest !== "string" || !DIGEST.test(imageDigest)) throw new TypeError("Invalid Enclava image digest");
+  if (typeof organizationId !== "string" || !UUID.test(organizationId)) throw new TypeError("Invalid Enclava organization ID");
+  if (typeof applicationId !== "string" || !UUID.test(applicationId)) throw new TypeError("Invalid Enclava application ID");
+  if (typeof orgKeyringSha256 !== "string" || !KEYRING_HASH.test(orgKeyringSha256)) throw new TypeError("Invalid Enclava keyring fingerprint");
   const p = parseEnclavaReleasePlatform(platform);
   const amd = JSON.stringify({ ...AMD_BASELINE, allowed_measurements: [p.measurement] });
   const rest = JSON.stringify({
-    schema_version: PORTABLE_ENCLAVA_POLICY_SCHEMA,
+    schema_version: ENCLAVA_POLICY_SCHEMA,
     label: "Routstr SDK / Enclava image release",
     required_checks: ENCLAVA_PLATFORM_REQUIRED_CHECKS,
     sigstore: { ...SIGSTORE, provenance_builder_id: p.provenance_builder_id },
     target: {
       origins: [origin],
+      organization_ids: [organizationId],
+      application_ids: [applicationId],
       image_digests: [imageDigest],
       runtime_classes: [p.runtime_class],
       platform_release_versions: [p.platform_release_version],
@@ -127,6 +131,7 @@ export function buildEnclavaVerifierPolicy({ origin, imageDigest, platform }: {
       caddy_digests: [p.caddy_digest],
     },
     transport: { require_tls_channel_spki: true },
+    trusted_org_keyring_sha256: [orgKeyringSha256],
     trusted_policy_signing_pubkeys: [p.policy_signing_pubkey],
   });
   // 2^64-1 as literal digits: a JS number would round the mask and break Rust
