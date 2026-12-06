@@ -211,12 +211,28 @@ sent on that same socket. Sensitive provider calls do not follow redirects,
 including when the initial provider is unpinned: a redirect must never
 forward the prompt or replay a payment outside the selected transport.
 Configure the final canonical endpoint rather than a redirecting alias.
-Each sensitive request gets a fresh proof and an independent appraisal, even
-on the same peer key. The bundle hash in response metadata belongs to that
-request. The transport does not use a positive or negative appraisal cache;
-`ttlMs` on existing pins is accepted but does not enable reuse. Proof-endpoint
-429s are retried with bounded backoff. A synchronous WASM appraisal can block
-the Node event loop even when over budget.
+The transport keeps a PASS reuse cache keyed by **origin, signed listing id and
+the peer TLS key (SPKI)**, so the proof fetch and WASM appraisal happen once per
+channel rather than once per request. `ttlMs` defaults to 30 s (capped at 300 s)
+and `0` disables reuse, forcing a fresh proof and appraisal for every request.
+A hit means "a PASS for this origin, listing, signer and TLS key was observed
+within `ttlMs`"; it does **not** claim these proof bytes were just appraised, so
+response metadata records the cached appraisal's `bundle_sha256` and
+`policy_sha256`. The listing id is re-read and the authorizing release is
+re-resolved from the store before every write on both paths, so a release that
+expires, is withdrawn or is superseded inside the window still refuses the
+write. `failureTtlMs` (default 5 s, `0` disables) backs off a rejected or
+inconclusive verdict without fetching again; proof-fetch and HTTP 429 failures
+are never cached that way. Proof-endpoint 429s are retried with bounded
+backoff. A synchronous WASM appraisal can block the Node event loop even when
+over budget.
+
+**Residual risk of the reuse window.** Within `ttlMs`, a deployment that changes
+image or measurement while keeping the same TLS key is not re-appraised; that is
+what an attestation TTL means. Pre-write revalidation only proves the signed
+release that authorized the PASS is still current, not that the running host
+still matches it. Use `ttlMs: 0` where every request must be independently
+appraised.
 
 This protects the outbound request to a node serving the approved release, not its upstream
 model vendor, traffic metadata (e.g. TLS SNI), or a malicious pinned image.
@@ -352,8 +368,10 @@ event ID breaks a tie). Two measurements for the same image can have distinct
 approvals. No match means no write; resolution itself never contacts relays.
 Compose the verifier policy from the signed release, node listing and SDK rules,
 then appraise these exact proof bytes on the request's TLS peer key. The verifier
-must authenticate both the approved image and the hardware measurement. Only
-proof-only callers which let the SDK fetch the proof can reuse its TTL cache.
+must authenticate both the approved image and the hardware measurement. A
+transport that fetched the proof itself may reuse a PASS for the same listing
+and peer key within `ttlMs` (see "What attestation protects"); proof-only callers
+passing their own bundle always appraise it.
 
 **Readiness.** `checkEnclavaPinListing` (formerly `checkEnclavaPinIdentity`)
 checks only that a review-admitted signed listing with a valid

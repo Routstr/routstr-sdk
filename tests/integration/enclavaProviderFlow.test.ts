@@ -138,11 +138,11 @@ async function setup(failProof?: number, refreshOnProof?: number, ttlMs = 30_000
     getMintUnits: () => ({ [mintUrl]: "sat" }), getActiveMintUrl: () => mintUrl };
   const appraiser = async (input: EnclavaAppraiseInput) => {
     const proof = proofs.at(-1)!;
-    // The transport reads the proof first (to learn the digest), then opens the
-    // paid socket; the paid socket is the newest connection at appraisal time.
-    const paidSocket = connections.at(-1)!;
+    // The transport opens the paid socket first (for the reuse lookup), then
+    // reads the proof on its own connection.
+    const paidSocket = connections.at(-2)!;
     const observedSpki = input.context.observed_channel_spki_sha256;
-    expect(proof.socket).toBe(connections.at(-2));
+    expect(proof.socket).toBe(connections.at(-1));
     expect(httpBytes.get(paidSocket)).toBeUndefined();
     expect(input.bundle).toEqual(proof.bundle);
     expect(Buffer.from(proof.nonce!, "base64url").toString("hex")).toBe(input.context.challenge_nonce);
@@ -180,14 +180,13 @@ it("exchanges a bootstrap token, routes inference, and tops up on appraised HTTP
   expect(await response.finalize?.()).toBe(0.25);
   expect(t.paid[0]).toMatchObject({ path: "/v1/wallet/info", auth: `Bearer ${bootstrapToken}` });
   const inference = t.paid.find(request => request.path === inferencePath)!;
-  // Every paid socket gets a distinct challenge and locally recorded evidence.
-  const inferenceIndex = t.appraised.findIndex(entry => entry.socket === inference.socket);
-  expect(inferenceIndex).toBeGreaterThan(0);
-  expect(new Set(t.proofs.map(p => sha256(p.bundle))).size).toBe(3);
-  expect(t.proofs).toHaveLength(3);
+  // Default TTL: one appraisal covers wallet/info, inference and top-up on the
+  // same listing and peer key. A fresh proof is not fetched per request.
+  expect(t.proofs).toHaveLength(1);
+  expect(t.appraised).toHaveLength(1);
   expect(JSON.parse(inference.body)).toMatchObject({ messages: [{ content: prompt }] });
   const spki = new X509Certificate(t.certBySocket.get(inference.socket)!).publicKey.export({ type: "spki", format: "der" });
-  const expectedAudit = { bundle_sha256: sha256(t.proofs[inferenceIndex].bundle), policy_sha256: sha256(enclavaTestPolicy(digest, t.origin)),
+  const expectedAudit = { bundle_sha256: sha256(t.proofs[0].bundle), policy_sha256: sha256(enclavaTestPolicy(digest, t.origin)),
     channel_spki_sha256: sha256(spki), release_id: t.releaseId, listing_id: t.listingId };
   expect(t.appraised[0].observedSpki).toBe(expectedAudit.channel_spki_sha256);
   expect(response.headers.get("x-routstr-bundle-sha256")).toBe(fakeDigest);
@@ -201,8 +200,8 @@ it("exchanges a bootstrap token, routes inference, and tops up on appraised HTTP
   expect(t.paid.find(request => request.path === "/v1/wallet/topup")).toMatchObject({
     auth: `Bearer ${canonicalKey}`, body: JSON.stringify({ cashu_token: "cashu-local-fixture-2" }),
   });
-  // wallet/info, inference and top-up each read a proof for digest selection.
-  expect(t.proofs).toHaveLength(4);
+  // One proof selects the release; the remaining wallet calls reuse the PASS.
+  expect(t.proofs).toHaveLength(1);
   expect(t.ambient).not.toHaveBeenCalled();
 });
 

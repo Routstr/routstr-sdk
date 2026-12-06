@@ -19,9 +19,16 @@
   claim, because the applicable release depends on the digest. It returns
   `listingId` instead of `imageDigest`.
 - `attestEnclavaProvider` always appraises a supplied `proofBundle` independently:
-  no cached verdict, in-flight deduplication, or expiry probe. All sensitive
-  transport requests use this mode; metadata identifies that request's proof.
-  Standalone callers not supplying a bundle retain TTL reuse.
+  no cached verdict, in-flight deduplication, or expiry probe. Standalone callers
+  not supplying a bundle retain TTL reuse.
+- Restore the transport PASS reuse cache as a latency fast path: the paid socket
+  is opened first, then a cache keyed by origin, signed listing id and peer SPKI
+  is consulted. A hit skips the proof fetch and appraisal and goes straight to
+  the pre-write revalidation. `ttlMs` defaults to 30 s (cap 300 s, `0` disables)
+  and `failureTtlMs` backs off rejected/inconclusive verdicts (default 5 s; proof
+  and HTTP 429 failures are never cached). Pre-write re-reads the listing and
+  re-resolves the authorizing release on both paths, so expiry, withdrawal or
+  supersession inside the window still refuses the write.
 
 ## 0.6.0
 

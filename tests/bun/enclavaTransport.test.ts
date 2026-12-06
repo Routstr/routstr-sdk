@@ -198,13 +198,14 @@ describe("Enclava attested transport on Bun", () => {
     let paidBytesBeforeAppraisal: number | undefined;
 
     appraiseHook = async input => {
-      // The proof is read first; the newest connection is the paid socket.
-      const paidSocket = connections.at(-1)!;
+      // The paid socket is opened first; the proof follows on its own connection.
+      const paidSocket = connections.at(-2)!;
       paidBytesBeforeAppraisal = bytes.get(paidSocket);
       expect(input.context.observed_channel_spki_sha256).toBe(expectedSpki);
       expect(input.context.challenge_nonce).toBe(Buffer.from(proofs[0].nonce, "base64url").toString("hex"));
       expect(input.bundle).toEqual(enclavaProofBundle(digest, origin));
       // The proof never travels on the connection that carries the prompt.
+      expect(proofs[0].socket).toBe(connections.at(-1));
       expect(proofs[0].socket).not.toBe(paidSocket);
       return pass(input);
     };
@@ -219,7 +220,7 @@ describe("Enclava attested transport on Bun", () => {
     expect(requests).toHaveLength(1);
     expect(requests[0]).toMatchObject({ path: "/v1/chat/completions", body: paid.body });
     expect(requests[0].headers).toMatchObject(paid.headers);
-    expect(requests[0].socket).toBe(connections[1]);
+    expect(requests[0].socket).toBe(connections[0]);
     expect(connections).toHaveLength(2);
     expect((response as RoutstrResponse).attestation).toEqual({
       channel_spki_sha256: expectedSpki,
