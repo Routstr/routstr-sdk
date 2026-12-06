@@ -31,6 +31,7 @@ import {
 } from "../core/errors";
 import { isLocalNetworkUrl } from "../utils/torUtils";
 import { RelayPool } from "applesauce-relay";
+import { count, lastValueFrom, take, tap, timeout } from "rxjs";
 import { EventStore } from "applesauce-core";
 import type { IEventDatabase } from "applesauce-core";
 import {
@@ -141,6 +142,12 @@ const PROVIDER_FETCH_TIMEOUT_MS = 10_000;
 
 // Backstop for relays that never send EOSE; queries normally finish earlier.
 const NOSTR_QUERY_TIMEOUT_MS = 5000;
+
+// Per relay and prime: never skip a saturated timestamp to reach older rows.
+const RELEASE_PAGE_SIZE = 50;
+const RELEASE_MAX_TIED_PAGE_SIZE = 400;
+const RELEASE_MAX_PAGES = 24;
+const RELEASE_SCAN_BUDGET_MS = 10_000;
 
 // Drop events with a forged far-future created_at so they can't win "latest".
 const MAX_EVENT_FUTURE_DRIFT_SECONDS = 15 * 60;
@@ -341,6 +348,8 @@ export class ModelManager {
   private readonly memoryEventStore = new EventStore({ verifyEvent });
   private readonly queryLastUpdate = new Map<string, number>();
   private readonly enclavaCoordinates = new Set<string>();
+  private readonly releaseScans = new Map<string, Promise<void>>();
+  private readonly releaseScanTimes = new Map<string, number>();
   private eventStoreDb: PersistentEventDatabase | null = null;
   private eventStoreInitPromise: Promise<EventStore | null> | null = null;
   private readonly eventStoreDbPath?: string;
@@ -1366,6 +1375,72 @@ export class ModelManager {
   }
 
   /**
+   * One cursor per relay: their event histories may be disjoint. A merged
+   * response's oldest timestamp could jump over a different relay's next page.
+   * Partial results remain useful signed candidates, never evidence of absence.
+   */
+  private async primeEnclavaReleases(author: string, forceRefresh: boolean): Promise<void> {
+    const store = (await this.ensureEventStore()) ?? this.memoryEventStore;
+    if (!this.relayPool) this.relayPool = new RelayPool();
+    const pool = this.relayPool;
+    await Promise.all(this.getNostrRelays().map(async url => {
+      const key = JSON.stringify([author, url]);
+      const lastScan = this.releaseScanTimes.get(key);
+      if (!forceRefresh && lastScan !== undefined && lastScan <= Date.now() && Date.now() - lastScan <= this.cacheTTL) return;
+      const inflight = this.releaseScans.get(key);
+      if (inflight) return inflight;
+      const scan = this.scanReleaseRelay(pool, url, author, store).then(status => {
+        if (status === "complete") this.releaseScanTimes.set(key, Date.now());
+        else if (status === "partial") {
+          this.releaseScanTimes.delete(key);
+          this.logger.warn(`Enclava: incomplete release history from ${url}; retaining signed events for ${author}, retry on next prime`);
+        }
+      }).finally(() => this.releaseScans.delete(key));
+      this.releaseScans.set(key, scan);
+      return scan;
+    }));
+  }
+
+  private async scanReleaseRelay(pool: RelayPool, url: string, author: string, store: EventStore) {
+    const deadline = performance.now() + RELEASE_SCAN_BUDGET_MS;
+    let until: number | undefined;
+    let limit = RELEASE_PAGE_SIZE;
+    for (let page = 0; page < RELEASE_MAX_PAGES; page++) {
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) break;
+      const filter: Filter = { kinds: [ENCLAVA_RELEASE_KIND], authors: [author], limit, ...(until === undefined ? {} : { until }) };
+      let oldest = Infinity;
+      let received: number;
+      try {
+        // A group request converts individual errors to EOSE. Use the relay
+        // directly so a disconnect/timeout does not cache a partial history.
+        received = await lastValueFrom(pool.relay(url).request(filter).pipe(
+          take(limit + 1),
+          tap(event => {
+            if (event.kind !== ENCLAVA_RELEASE_KIND || event.pubkey !== author ||
+                (until !== undefined && event.created_at > until) || !this.isNostrEventTrustworthy(event)) return;
+            oldest = Math.min(oldest, event.created_at);
+            this.storeDiscoveryEvent(store, event); // immutable IDs deduplicate on overlap
+          }),
+          count(), timeout(Math.min(remaining, NOSTR_QUERY_TIMEOUT_MS)),
+        ));
+      } catch { return "partial"; }
+      if (received < limit) return page === 0 && !Number.isFinite(oldest) ? "empty" : "complete";
+      if (!Number.isFinite(oldest) || received > limit) break; // no trustworthy cursor, or relay ignored limit
+      if (oldest === until) {
+        // `until` is inclusive and there's no NIP-01 cursor within a second.
+        // Widen to collect ties, not `until - 1` which silently drops some.
+        if (limit === RELEASE_MAX_TIED_PAGE_SIZE) break;
+        limit = Math.min(limit * 2, RELEASE_MAX_TIED_PAGE_SIZE);
+      } else {
+        until = oldest;
+        limit = RELEASE_PAGE_SIZE;
+      }
+    }
+    return "partial";
+  }
+
+  /**
    * Refresh the signed listing and the pinned signer's recent releases so
    * request-time release resolution is store-only. A listing no longer names a
    * release: the client selects one from the digest the enclave attests, so
@@ -1382,8 +1457,7 @@ export class ModelManager {
         getReplaceableIdentifier(event) === filter["#d"][0]
       ),
       this.fetchReviewLabels(forceRefresh),
-      this.getNostrEvents({ kinds: [ENCLAVA_RELEASE_KIND], authors: [releasePubkey], limit: 50 }, forceRefresh,
-        undefined, event => event.kind === ENCLAVA_RELEASE_KIND && event.pubkey === releasePubkey),
+      this.primeEnclavaReleases(releasePubkey, forceRefresh),
     ]);
     const [announcement] = announcements;
     if (!announcement) throw new Error("Signed Enclava provider announcement not found");
@@ -1430,8 +1504,8 @@ export class ModelManager {
     }
     // Releases are stored per pinned signer and resolved by the attested digest
     // at request time; a miss there fails closed instead of fetching.
-    const releases = [...this.readStoredEvents(store, { kinds: [ENCLAVA_RELEASE_KIND], authors: [releasePubkey], limit: 50 })]
-      .filter(event => event.pubkey === releasePubkey);
+    const releases = this.readStoredEvents(store, { kinds: [ENCLAVA_RELEASE_KIND], authors: [releasePubkey] },
+      event => event.kind === ENCLAVA_RELEASE_KIND && event.pubkey === releasePubkey);
     return { announcement, releases };
   }
 

@@ -1,26 +1,33 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { EventStore } from "applesauce-core";
 import { finalizeEvent, getPublicKey, type Filter, type NostrEvent } from "applesauce-core/helpers";
-import { of } from "rxjs";
+import { concat, of, throwError } from "rxjs";
 import { RoutstrClient } from "../../client/RoutstrClient";
 import { isProviderPrewriteError } from "../../client/ProviderFetch";
 import { noopLogger } from "../../core/types";
 import { checkEnclavaPinIdentity, createEnclavaTransport, ModelManager, type EnclavaProviderPin } from "../../node";
 import { resolveEnclavaRelease } from "../../client/EnclavaRelease";
 import { createBundledEnclavaAppraiser } from "../../client/EnclavaAttest";
-import { nodeTag, enclavaReleaseContent } from "../fixtures/enclavaAppraisal";
+import { nodeTag, enclavaReleaseContent, testPlatform } from "../fixtures/enclavaAppraisal";
 import { createDiscoveryAdapterFromStore, createMemoryDriver, createSdkStore, createStorageAdapterFromStore } from "../../storage";
 import type { WalletAdapter } from "../../wallet/interfaces";
 
-const relay = vi.hoisted(() => ({ queries: [] as Filter[], events: [] as NostrEvent[] }));
+const relay = vi.hoisted(() => ({ queries: [] as Filter[], events: [] as NostrEvent[],
+  histories: new Map<string, NostrEvent[]>(), failReleasePage: false }));
 vi.mock("applesauce-relay", () => ({
   RelayPool: class {
-    request(_urls: string[], filter: Filter) {
+    relay(url: string) { return { request: (filter: Filter) => this.request([url], filter) }; }
+    request(urls: string[], filter: Filter) {
       relay.queries.push(filter);
-      return of(...relay.events.filter(event =>
+      const history = (filter.kinds?.includes(8428) && relay.histories.get(urls[0])) || relay.events;
+      const page = history.filter(event =>
         filter.kinds?.includes(event.kind) && (!filter.authors || filter.authors.includes(event.pubkey)) &&
-        (!filter.ids || filter.ids.includes(event.id))
-      ));
+        (!filter.ids || filter.ids.includes(event.id)) && (filter.until === undefined || event.created_at <= filter.until)
+      ).sort((a, b) => b.created_at - a.created_at || a.id.localeCompare(b.id)).slice(0, filter.limit ?? history.length);
+      if (filter.kinds?.includes(8428) && filter.until !== undefined && relay.failReleasePage) {
+        return concat(of(...page.slice(0, 1)), throwError(() => new Error("relay disconnected mid-page")));
+      }
+      return of(...page);
     }
   },
 }));
@@ -48,7 +55,7 @@ const pin: EnclavaProviderPin = {
   appraiser: async () => { throw new Error("Tests must not connect to the provider"); },
 };
 
-async function setup(inStore: NostrEvent[] = [], register = true) {
+async function setup(inStore: NostrEvent[] = [], register = true, nostrRelays = ["wss://one.invalid"]) {
   const { store, hydrate } = createSdkStore({ driver: createMemoryDriver() });
   await hydrate;
   const discovery = createDiscoveryAdapterFromStore(store);
@@ -56,7 +63,7 @@ async function setup(inStore: NostrEvent[] = [], register = true) {
   const storage = createStorageAdapterFromStore(store);
   const eventStore = new EventStore();
   for (const event of inStore) eventStore.add(event);
-  const config = { eventStore, routstrPubkey: getPublicKey(reviewer), logger: noopLogger };
+  const config = { eventStore, nostrRelays, routstrPubkey: getPublicKey(reviewer), logger: noopLogger };
   const manager = new ModelManager(discovery, config);
   const sendToken = vi.fn(async () => { throw new Error("No wallet send expected"); });
   const wallet: WalletAdapter = {
@@ -69,7 +76,7 @@ async function setup(inStore: NostrEvent[] = [], register = true) {
   return { discovery, eventStore, manager, client, transport, wallet, storage, sendToken };
 }
 
-afterEach(() => { relay.queries.length = 0; relay.events.length = 0; });
+afterEach(() => { relay.queries.length = 0; relay.events.length = 0; relay.histories.clear(); relay.failReleasePage = false; });
 
 describe("Enclava discovery/client identity", () => {
   it("checks only the stored signed listing, with no release needed", async () => {
@@ -98,7 +105,7 @@ describe("Enclava discovery/client identity", () => {
     const { manager } = await setup([wrongSigner, expired, announce(), review(author)]);
     expect(checkEnclavaPinIdentity(manager, pin)).toEqual({ ok: true, origin, listingId: announce().id });
     expect(() => resolveEnclavaRelease({ releases: [wrongSigner, expired], releasePubkey: pin.releasePubkey,
-      imageRepository, imageDigest: digest })).toThrow(/No signed kind-8428 release/);
+      imageRepository, imageDigest: digest, measurement: testPlatform.measurement })).toThrow(/No signed kind-8428 release/);
     expect(relay.queries).toEqual([]);
   });
 
@@ -130,18 +137,61 @@ describe("Enclava discovery/client identity", () => {
     const stored = manager.readEnclavaIdentity(coordinate, origin, pin.releasePubkey);
     expect(stored.releases.map(event => event.id)).toContain(signedRelease.id);
     expect(resolveEnclavaRelease({ releases: stored.releases, releasePubkey: pin.releasePubkey,
-      imageRepository, imageDigest: digest }).event.id).toBe(signedRelease.id);
+      imageRepository, imageDigest: digest, measurement: testPlatform.measurement }).event.id).toBe(signedRelease.id);
     await transport.assertReady(`${origin}/some-prefix/`, "auto");
     expect(client.isEnclavaPinned(`${origin}/some-prefix/`)).toBe(true);
     expect(transport.fetch(origin, "auto")).toBe(transport.fetch(`${origin}/some-prefix/`, "auto"));
     expect(relay.queries).toEqual([]);
   });
 
+  it("pages each relay independently, including more than a page signed in one second", async () => {
+    const sign = (n: number, time: number) => release(`sha256:${n.toString(16).padStart(64, "0")}`, releaseSigner, time);
+    const tied = Array.from({ length: 60 }, (_, i) => sign(i, now));
+    const older = sign(60, now - 1);
+    const differentRelay = Array.from({ length: 51 }, (_, i) => sign(61 + i, now - 100 - i));
+    relay.histories.set("wss://one.invalid", [...tied, older]);
+    relay.histories.set("wss://two.invalid", differentRelay);
+    const { manager } = await setup([announce(), review(author)], true, [...relay.histories.keys()]);
+    await manager.primeEnclavaIdentity(coordinate, origin, pin.releasePubkey);
+    const stored = manager.readEnclavaIdentity(coordinate, origin, pin.releasePubkey);
+    expect(new Set(stored.releases.map(e => e.id))).toEqual(new Set([...tied, older, ...differentRelay].map(e => e.id)));
+  });
+
+  it("does not skip an ambiguous same-second boundary when the page budget is saturated", async () => {
+    const tied = Array.from({ length: 401 }, (_, i) =>
+      release(`sha256:${i.toString(16).padStart(64, "0")}`, releaseSigner, now));
+    const missing = release(digest, releaseSigner, now - 1);
+    relay.events.push(...tied, missing);
+    const { manager } = await setup([announce(), review(author)]);
+    await manager.primeEnclavaIdentity(coordinate, origin, pin.releasePubkey);
+    const pages = relay.queries.filter(q => q.kinds?.includes(8428));
+    expect(pages.map(q => q.limit)).toEqual([50, 50, 100, 200, 400]);
+    expect(pages.slice(1).every(q => q.until === now)).toBe(true);
+    const { releases } = manager.readEnclavaIdentity(coordinate, origin, pin.releasePubkey);
+    expect(releases).toHaveLength(400);
+    expect(() => resolveEnclavaRelease({ releases, releasePubkey: pin.releasePubkey,
+      imageRepository, imageDigest: digest, measurement: testPlatform.measurement })).toThrow(/No signed kind-8428 release/);
+  });
+
+  it("retains signed evidence but retries an interrupted page instead of caching an incomplete scan", async () => {
+    const history = Array.from({ length: 52 }, (_, i) => release(digest, releaseSigner, now - i));
+    relay.events.push(...history);
+    const { manager } = await setup([announce(), review(author)]);
+    relay.failReleasePage = true;
+    await manager.primeEnclavaIdentity(coordinate, origin, pin.releasePubkey);
+    const stored = () => manager.readEnclavaIdentity(coordinate, origin, pin.releasePubkey).releases.map(e => e.id);
+    expect(stored()).toHaveLength(50);
+    expect(stored()).not.toContain(history.at(-1)!.id);
+    relay.failReleasePage = false;
+    await manager.primeEnclavaIdentity(coordinate, origin, pin.releasePubkey);
+    expect(stored()).toContain(history.at(-1)!.id);
+  });
+
   it("resolves a release added to the store later without touching relays", async () => {
     const { eventStore, manager } = await setup([announce(), review(author)]);
     const stored = () => manager.readEnclavaIdentity(coordinate, origin, pin.releasePubkey).releases;
     const resolveStored = () => resolveEnclavaRelease({ releases: stored(), releasePubkey: pin.releasePubkey,
-      imageRepository, imageDigest: digest });
+      imageRepository, imageDigest: digest, measurement: testPlatform.measurement });
     expect(resolveStored).toThrow(/No signed kind-8428 release/);
     const later = release(digest, releaseSigner, now + 1);
     eventStore.add(later);
@@ -195,7 +245,7 @@ describe("Enclava discovery/client identity", () => {
     await expect(transport.assertReady(origin, "auto")).resolves.toBeUndefined();
     const releases = manager.readEnclavaIdentity(coordinate, origin, pin.releasePubkey).releases;
     expect(() => resolveEnclavaRelease({ releases: [...releases, untrusted], releasePubkey: pin.releasePubkey,
-      imageRepository, imageDigest: digest })).toThrow(/No signed kind-8428 release/);
+      imageRepository, imageDigest: digest, measurement: testPlatform.measurement })).toThrow(/No signed kind-8428 release/);
     expect(relay.queries).toEqual([]);
   });
 
