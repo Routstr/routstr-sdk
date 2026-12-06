@@ -332,6 +332,15 @@ tuple per selected origin; no extra tuple elements. Use the canonical HTTPS orig
 
 **Migration.** CI prepares the v2 event using approved platform facts and the build's actual provenance. The Routstr team signs **once per image/profile, not once per node**. Each operator publishes its own `enclava-node-v1` tuple, not a release ID, digest or publisher key; no listing change is needed for a new team signature. Priming pages the pinned signer's kind-`8428` events so request-time resolution is store-only. Older four-field v1 releases and listings without the tuple fail closed. Replacing the deployment under the same app/keyring and release needs no signature change. If the org/app/keyring changes, the operator updates its listing without requesting a new team signature.
 
+**Release discovery bounds.** Each prime scans each relay independently in pages
+of 50. Page boundaries include the oldest second already read; when that second
+fills a page, the limit widens to 100, 200, then 400 instead of skipping events.
+Each relay has a budget of 24 pages and 10 seconds per prime. A partial scan
+retains verified records and is retried from the newest page on the next prime.
+A budget limit, saturated timestamp or relay withholding history can still leave
+an older approval undiscovered. Request-time selection checks all stored releases
+from the pinned signer without a 50-record cutoff and fails closed on a miss.
+
 **Verification.** The bundled v0.1.22 verifier checks the org/app identity and verifies descriptor signatures under the **operator-listed keyring**. Independently, the **team-approved platform signer**, image digest, platform facts, and the SDK’s mandatory checks still have to match. A node cannot authorize a different image, sidecar or platform signer by putting it in a listing. One archived production capture passed all 27 WASM checks when replayed at its capture time. Two-node and transport tests use synthetic signed events; this is not a live attestation of either node.
 
 **Release selection.** Before sending a sensitive request, read the image digest
