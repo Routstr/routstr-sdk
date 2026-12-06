@@ -2222,7 +2222,12 @@ export class RoutstrClient {
     };
     params = { ...params, failures };
     failures.attemptedProviders.add(baseUrl);
-    if (prewriteError) failures.providerWideExclusions.add(baseUrl);
+    // A pre-write failure is not the node's fault, and a transport failure
+    // says nothing about which of its routes broke. Neither may be revisited
+    // later in this request: one strike does not hold the node any more, so
+    // only this request-local set keeps the failover chain off its remaining
+    // routes.
+    if (prewriteError || status === -1) failures.providerWideExclusions.add(baseUrl);
     failures.statuses.push(status);
     if (status === 429) {
       const retryAfterAt = retryAfterDeadline(upstream?.headers["retry-after"]);
