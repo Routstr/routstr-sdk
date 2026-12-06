@@ -204,7 +204,7 @@ describe("Enclava attested fetch over loopback TLS", () => {
     expect(requests).toHaveLength(0);
   });
 
-  it("rechecks not_after at the actual write, including on a cached PASS", async () => {
+  it("rechecks not_after at the actual write, after a previous PASS", async () => {
     const expiry = Math.floor(Date.now() / 1000) + 60;
     const config = options(digest, teamKey, { not_after: expiry });
     const read = config.resolveIdentity;
@@ -459,7 +459,7 @@ describe("Enclava attested fetch over loopback TLS", () => {
     expect(requests).toHaveLength(1);
   });
 
-  it("shares concurrent appraisal and reuses a probed PASS for the same peer key", async () => {
+  it("appraises each fresh challenge separately, even concurrently on the same peer key", async () => {
     const started = deferred();
     const finish = deferred();
     const first = new AbortController();
@@ -475,31 +475,33 @@ describe("Enclava attested fetch over loopback TLS", () => {
     const stopping = expect(stopped).rejects.toThrow("caller cancelled");
     await started.promise;
     // One proof fetch and one paid socket per concurrent request.
-    await vi.waitFor(() => expect(connections).toHaveLength(4));
+    await vi.waitFor(() => expect(appraiser).toHaveBeenCalledTimes(2));
+    expect(connections).toHaveLength(4);
     first.abort(new Error("caller cancelled"));
     await stopping;
     finish.resolve();
     expect(await (await continued).text()).toBe("provider response");
     expect(requests).toHaveLength(1);
-    // One appraisal for the request, one oracle probe at the end of the window.
+    // The two issued challenges were independently appraised.
     expect(appraiser).toHaveBeenCalledTimes(2);
     expect(proofs).toHaveLength(2);
     expect(await (await providerFetch(`${origin}/v1/chat/completions`, paid)).text()).toBe("provider response");
-    // Each request reads a fresh proof for digest selection; the warm PASS is
-    // still reused, so no third appraisal.
+    // This request cannot inherit either concurrent result.
     expect(proofs).toHaveLength(3);
-    expect(appraiser).toHaveBeenCalledTimes(2);
+    expect(appraiser).toHaveBeenCalledTimes(3);
+    const challenges = appraiser.mock.calls.map(([input]) => input.context.challenge_nonce).sort();
+    expect(challenges).toEqual(proofs.map(p => Buffer.from(p.nonce, "base64url").toString("hex")).sort());
+    expect(new Set(challenges).size).toBe(3);
   });
 
-  it("backoffs failed appraisal through per-request signals", async () => {
+  it("appraises a new proof even after a previous appraisal failed", async () => {
     const appraiser = vi.fn(async input => ({ ...(await pass(input)), verdict: "FAIL" as const }));
     const providerFetch = createEnclavaProviderFetch({ ...options(), appraiser });
     for (let i = 0; i < 2; i++) {
       await expect(providerFetch(`${origin}/v1/chat/completions`, { ...paid, signal: new AbortController().signal }))
         .rejects.toBeInstanceOf(ProviderPrewriteError);
     }
-    expect(appraiser).toHaveBeenCalledTimes(1);
-    // A fresh proof is read per request, but the failed appraisal is cached.
+    expect(appraiser).toHaveBeenCalledTimes(2);
     expect(proofs).toHaveLength(2);
     expect(requests).toHaveLength(0);
   });

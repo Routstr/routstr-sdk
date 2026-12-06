@@ -59,8 +59,9 @@ async function setup(failProof?: number, refreshOnProof?: number, ttlMs = 30_000
     const url = new URL(req.url!, origin);
     const socket = req.socket as TLSSocket;
     if (url.pathname === ENCLAVA_PROOF_BUNDLE_PATH) {
-      const bundle = enclavaProofBundle(digest, origin);
-      proofs.push({ bundle, nonce: url.searchParams.get("nonce"), authorization: req.headers.authorization, socket });
+      const nonce = url.searchParams.get("nonce")!;
+      const bundle = enclavaProofBundle(digest, origin, Uint8Array.from(Buffer.from(nonce, "base64url")));
+      proofs.push({ bundle, nonce, authorization: req.headers.authorization, socket });
       res.writeHead(200, { "content-type": ENCLAVA_PROOF_BUNDLE_MEDIA_TYPE });
       res.end(bundle);
       return;
@@ -179,15 +180,14 @@ it("exchanges a bootstrap token, routes inference, and tops up on appraised HTTP
   expect(await response.finalize?.()).toBe(0.25);
   expect(t.paid[0]).toMatchObject({ path: "/v1/wallet/info", auth: `Bearer ${bootstrapToken}` });
   const inference = t.paid.find(request => request.path === inferencePath)!;
-  // Wallet/info paid the appraisal; inference and top-up reuse it on the same
-  // peer key, so the inference socket is never separately appraised.
-  expect(t.appraised.find(entry => entry.socket === inference.socket)).toBeUndefined();
-  // Each paid request reads one proof to learn the digest; the appraisal itself
-  // is reused on the same peer key.
+  // Every paid socket gets a distinct challenge and locally recorded evidence.
+  const inferenceIndex = t.appraised.findIndex(entry => entry.socket === inference.socket);
+  expect(inferenceIndex).toBeGreaterThan(0);
+  expect(new Set(t.proofs.map(p => sha256(p.bundle))).size).toBe(3);
   expect(t.proofs).toHaveLength(3);
   expect(JSON.parse(inference.body)).toMatchObject({ messages: [{ content: prompt }] });
   const spki = new X509Certificate(t.certBySocket.get(inference.socket)!).publicKey.export({ type: "spki", format: "der" });
-  const expectedAudit = { bundle_sha256: sha256(t.proofs[0].bundle), policy_sha256: sha256(enclavaTestPolicy(digest, t.origin)),
+  const expectedAudit = { bundle_sha256: sha256(t.proofs[inferenceIndex].bundle), policy_sha256: sha256(enclavaTestPolicy(digest, t.origin)),
     channel_spki_sha256: sha256(spki), release_id: t.releaseId, listing_id: t.listingId };
   expect(t.appraised[0].observedSpki).toBe(expectedAudit.channel_spki_sha256);
   expect(response.headers.get("x-routstr-bundle-sha256")).toBe(fakeDigest);

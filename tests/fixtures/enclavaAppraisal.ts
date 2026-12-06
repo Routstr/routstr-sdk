@@ -55,15 +55,14 @@ export function ceV1Bytes(records: readonly (readonly [string, string | Uint8Arr
   return out;
 }
 
-/**
- * Proof bundle shaped like CE-v1, carrying a signed-descriptor digest. Only the
- * `workload_artifacts_json` record matters to the SDK's selector; appraisers in
- * tests are injected, so other fields are placeholders.
- */
-export function enclavaProofBundle(imageDigest: string, origin = "https://enclava.example"): Uint8Array {
+/** Synthetic CE-v1 records for lookup tests; the rest of the report is NOT genuine evidence. */
+export function enclavaProofBundle(imageDigest: string, origin = "https://enclava.example", nonce = new Uint8Array(32)): Uint8Array {
+  const report = new Uint8Array(1184);
+  report[0] = 3;
+  report.set(Buffer.from(testPlatform.measurement, "hex"), 0x90);
   return ceV1Bytes([
     ["purpose", "enclava-proof-bundle"], ["schema_version", "1"], ["target_origin", origin],
-    ["challenge_nonce", new Uint8Array(32)], ["created_at_unix_seconds", "0"], ["snp_report", "report"],
+    ["challenge_nonce", nonce], ["created_at_unix_seconds", "0"], ["snp_report", report],
     ["tls_leaf_der", "leaf"], ["proxy_receipt_public_key", "key"], ["amd_endorsements", "endorsements"],
     ["cc_init_data_toml", ""], ["workload_artifacts_json", JSON.stringify({ descriptor_payload: { image_digest: imageDigest } })],
     ["trustee_policy_json", "{}"], ["sigstore_material", "{}"], ["provenance_oci_material", "{}"],

@@ -24,8 +24,8 @@ const listing = (origin = "https://one.example", key = nodeKey, tags: string[][]
   finalizeEvent({ kind: 38421, created_at: 1, tags: [["d", "n"], ["u", origin], ...tags, attestation], content: "" }, key);
 
 const pin = { origin: "https://one.example", coordinate: `38421:${getPublicKey(nodeKey)}:n`, releasePubkey, imageRepository };
-const resolve = (releases: ReturnType<typeof release>[], imageDigest = digest, now?: () => number) =>
-  resolveEnclavaRelease({ releases, releasePubkey, imageRepository, imageDigest, ...(now ? { now } : {}) });
+const resolve = (releases: ReturnType<typeof release>[], imageDigest = digest, now?: () => number, measurement = testPlatform.measurement) =>
+  resolveEnclavaRelease({ releases, releasePubkey, imageRepository, imageDigest, measurement, ...(now ? { now } : {}) });
 
 describe("listing attestation tag", () => {
   it("accepts exactly the 3-element enclave tag for the selected origin", () => {
@@ -59,6 +59,15 @@ describe("release resolution by attested digest", () => {
     expect(resolve([first, second]).event.id).toBe(second.id);
   });
 
+  it("resolves distinct SNP measurements of the same image independently", () => {
+    const measurementB = "b".repeat(96);
+    const a = release(digest, {}, 10);
+    const b = release(digest, { platform: { ...testPlatform, measurement: measurementB } }, 20);
+    expect(resolve([a, b]).event.id).toBe(a.id);
+    expect(resolve([a, b], digest, undefined, measurementB).event.id).toBe(b.id);
+    expect(() => resolve([b])).toThrow(/No signed kind-8428/);
+  });
+
   it("prefers the newest matching release", () => {
     const older = release(digest, {}, 10);
     const newer = release(digest, { not_after: 253402300799 }, 20);
@@ -89,7 +98,7 @@ describe("release resolution by attested digest", () => {
         expect(isEnclavaPolicyError(error)).toBe(true);
         expect((error as { code?: string }).code).toBe("ENCLAVA_RELEASE_NOT_FOUND");
         expect((error as Error).message).toBe(
-          `No signed kind-8428 release from the pinned signer matches the attested image digest ${digest}`);
+          `No signed kind-8428 release from the pinned signer matches the attested image digest ${digest} and SNP measurement ${testPlatform.measurement}`);
       }
     }
   });
@@ -109,6 +118,7 @@ describe("composed verifier policy", () => {
       origins: [pin.origin], image_digests: [digest], application_ids: [testNode.applicationId],
       runtime_classes: [testPlatform.runtime_class], platform_release_versions: [testPlatform.platform_release_version],
     });
+    expect(parsed.amd.allowed_measurements).toEqual([testPlatform.measurement]);
     expect(parsed.trusted_org_keyring_sha256).toEqual([testNode.orgKeyringSha256]);
     expect(parsed.trusted_policy_signing_pubkeys).toEqual([testPlatform.policy_signing_pubkey]);
     expect(parsed.transport.require_tls_channel_spki).toBe(true);

@@ -17,7 +17,7 @@ import {
 import { DEFAULT_TTFB_TIMEOUT_MS } from "./deadlines";
 import { isEventStreamContentType } from "./sse";
 import { buildEnclavaPolicyForDigest, verifyEnclavaListingClaim, type EnclavaIdentityEvents } from "./EnclavaIdentityPolicy";
-import { readEnclavaBundleImageDigest } from "./EnclavaBundle";
+import { readEnclavaReleaseSelector } from "./EnclavaBundle";
 import {
   assertCanonicalOrigin, isEnclavaPolicyError, isEnclavaReleaseMissingError, resolveEnclavaRelease,
 } from "./EnclavaRelease";
@@ -53,13 +53,9 @@ export interface EnclavaProviderConfig {
   timeoutMs?: number;
   /** Independent budget for proof retrieval and for each appraiser invocation. */
   proofTimeoutMs?: number;
-  /**
-   * Reuse a PASS for this many ms, only after a local re-appraisal at the end
-   * of the window also passes and the new socket presents the same SPKI.
-   * Default 30 s; `0` disables reuse; capped at 300 s.
-   */
+  /** @deprecated Supplied proofs are appraised afresh for every request. */
   ttlMs?: number;
-  /** Backoff for a rejected/inconclusive appraisal. Proof/HTTP 429 failures are never cached. */
+  /** @deprecated Supplied proofs do not cache failures. */
   failureTtlMs?: number;
 }
 
@@ -302,9 +298,9 @@ export function createEnclavaProviderFetch(config: EnclavaProviderConfig): Provi
   if (typeof appraiser !== "function") throw new Error("A trusted Enclava appraiser is required");
   const explicitTimeoutMs = config.timeoutMs === undefined ? undefined : duration(config.timeoutMs, "request timeout", 1);
   const proofTimeoutMs = duration(config.proofTimeoutMs ?? DEFAULT_ENCLAVA_FETCH_TIMEOUT_MS, "proof timeout", 1);
-  const failureTtlMs = duration(config.failureTtlMs ?? 5_000, "failure TTL", 0);
-  const ttlMs = Math.min(duration(config.ttlMs ?? 30_000, "attestation TTL", 0), 300_000);
-  let proofBackoff = false;
+  // Still validate legacy config values, but never reuse an explicit proof.
+  duration(config.failureTtlMs ?? 0, "failure TTL", 0);
+  duration(config.ttlMs ?? 0, "attestation TTL", 0);
 
   const readVerifiedIdentity = () => {
     let identity: EnclavaIdentityEvents;
@@ -330,15 +326,9 @@ export function createEnclavaProviderFetch(config: EnclavaProviderConfig): Provi
     }
   };
 
-  /**
-   * Resolve the signed release for the digest the enclave attested and compose
-   * the verifier policy. The digest is a selector, never an expectation: the
-   * policy pins it and every other requirement comes from the release and SDK
-   * constants, so a lying descriptor fails image-policy or measurement.
-   */
-  const policyForDigest = (identity: ReturnType<typeof readVerifiedIdentity>, imageDigest: string) => {
+  const policyForProof = (identity: ReturnType<typeof readVerifiedIdentity>, selector: ReturnType<typeof readEnclavaReleaseSelector>) => {
     try {
-      const release = resolveEnclavaRelease({ releases: identity.releases, releasePubkey, imageRepository, imageDigest });
+      const release = resolveEnclavaRelease({ releases: identity.releases, releasePubkey, imageRepository, ...selector });
       return { release, ...buildEnclavaPolicyForDigest(identity.claim, release.imageDigest, release.platform) };
     } catch (error) {
       throw new EnclavaProviderPrewriteError(
@@ -353,8 +343,6 @@ export function createEnclavaProviderFetch(config: EnclavaProviderConfig): Provi
     }
   };
 
-  // These functions must be stable for the attestation cache/deduplication key.
-  // Neither may capture the abort signal or budget of a sensitive request.
   const fetchProof: typeof fetch = async (input, init) => {
     const url = sameOriginUrl(input, origin);
     const signal = init?.signal ?? AbortSignal.timeout(proofTimeoutMs);
@@ -374,7 +362,6 @@ export function createEnclavaProviderFetch(config: EnclavaProviderConfig): Provi
       const delay = retryAfter ?? Math.min(5_000, 500 * 2 ** (attempt - 1)) + Math.floor(Math.random() * 250);
       // Never sleep past the proof budget; surface the 429 instead of hanging.
       if (performance.now() + delay >= deadline) return response;
-      proofBackoff = true;
       await inTime(new Promise(resolve => setTimeout(resolve, delay)), signal);
     }
   };
@@ -425,50 +412,32 @@ export function createEnclavaProviderFetch(config: EnclavaProviderConfig): Provi
       checkBudget();
       const identity = readVerifiedIdentity();
       checkBudget();
-      // The digest that selects the signed release is only visible in the
-      // enclave's own proof, so fetch it before deciding what to accept. The
-      // same bytes are appraised below; nothing is fetched twice.
+      // Both selectors come from a fresh proof. They locate a signed release;
+      // the verifier still has to authenticate this proof against its expectations.
       const proof = await inTime(fetchEnclavaProofBundle(origin, {
         fetchImpl: fetchProof, timeoutMs: proofTimeoutMs, signal,
       }), signal);
       checkBudget();
-      const imageDigest = readEnclavaBundleImageDigest(proof.bundle);
-      const policy = policyForDigest(identity, imageDigest);
+      const selector = readEnclavaReleaseSelector(proof.bundle);
+      const policy = policyForProof(identity, selector);
       checkBudget();
       socket = await openSocket(url, ca, signal);
       const cert = socket.getPeerX509Certificate();
       if (!cert) throw new Error("TLS peer has no certificate");
       const spki = await inTime(spkiSha256FromPeerCertificate(cert), signal);
       const result = await inTime(attestEnclavaProvider({ origin, policy: policy.policy, channelSpkiSha256: spki,
-        listingId: identity.claim.announcementId,
-        proofBundle: { bundle: proof.bundle, nonce: proof.nonce, challengeNonce: proof.challengeNonce },
-        appraiser: boundedAppraiser, fetchImpl: fetchProof, timeoutMs: proofTimeoutMs,
-        // Cache only after the local oracle probe at the end of the window
-        // also passes; the cache key covers the listing, the effective policy
-        // (digest and platform profile included) and this socket's SPKI.
-        ttlMs, failureTtlMs, probeExpiry: true, dedupeInFlight: true,
+        proofBundle: proof, appraiser: boundedAppraiser, signal,
       }), signal);
       const appraisal = result.appraisal;
-      if (appraisal.challenge_nonce !== result.challengeNonce || appraisal.target_origin !== origin ||
+      if (appraisal.challenge_nonce !== proof.challengeNonce || appraisal.target_origin !== origin ||
           appraisal.bundle_sha256 !== result.bundleSha256 || appraisal.policy_sha256 !== result.policySha256 ||
           !appraisal.checks || [...policy.required].some(id => {
             const found = appraisal.checks!.filter(check => check?.id === id);
             return found.length !== 1 || found[0].outcome !== "PASS" ||
               (id === "transport.tls_channel_spki" && (found[0].observed !== spki || found[0].expected !== spki));
           })) throw new Error("Enclava appraisal lacks the required bindings or passing checks");
-      // A 429 backoff can outlive the idle paid socket. Reopen and require the
-      // replacement to present the same attested peer key; never re-attest to a
-      // different channel silently.
-      if (proofBackoff && (socket.destroyed || !socket.writable || socket.readableEnded)) {
-        socket = await openSocket(url, ca, signal);
-        const replacement = socket.getPeerX509Certificate();
-        if (!replacement) throw new Error("TLS peer has no certificate");
-        const replacementSpki = await inTime(spkiSha256FromPeerCertificate(replacement), signal);
-        if (replacementSpki !== spki) {
-          throw new EnclavaProviderPrewriteError("ENCLAVA_CHANNEL_UNVERIFIED",
-            "TLS channel changed while the attestation was cached");
-        }
-      }
+      // Proof retries finished before opening this socket. If it died during
+      // appraisal, send() must fail before writing, never substitute another.
       const response = await send(socket, url, {
         method: outbound.method, headers: wireHeaders, body,
         rejectRedirect: (init?.redirect ?? (input instanceof Request ? input.redirect : undefined)) === "error",
@@ -481,13 +450,19 @@ export function createEnclavaProviderFetch(config: EnclavaProviderConfig): Provi
             throw new EnclavaProviderPrewriteError("ENCLAVA_IDENTITY_MISMATCH", "Enclava identity changed during appraisal");
           }
           // Re-resolve against the current store so an expired or superseded
-          // release cannot authorize a write from a warm appraisal, and the
+          // release cannot authorize a write after appraisal, and the
           // release that authorized it is still the one selected now.
-          const currentPolicy = policyForDigest(current, imageDigest);
+          const currentPolicy = policyForProof(current, selector);
           if (currentPolicy.release.event.id !== policy.release.event.id) {
             throw new EnclavaProviderPrewriteError("ENCLAVA_IDENTITY_MISMATCH", "Enclava release changed during appraisal");
           }
           checkBudget();
+          // Scanning a paginated signing history and composing the policy can
+          // cross the expiry second after the selected record was checked.
+          const { notAfter } = currentPolicy.release;
+          if (notAfter !== undefined && Math.floor(Date.now() / 1000) >= notAfter) {
+            throw new EnclavaProviderPrewriteError("ENCLAVA_POLICY_MISMATCH", "Enclava release expired before write");
+          }
           submitted = true;
         },
       }, signal);

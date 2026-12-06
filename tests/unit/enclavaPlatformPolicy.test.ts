@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
+import { readEnclavaReleaseSelector } from "../../client/EnclavaBundle";
 import {
   buildEnclavaVerifierPolicy,
   parseEnclavaReleasePlatform,
@@ -113,6 +114,7 @@ describe("verifier policy built from release, node listing and SDK baseline", ()
         policy_signing_pubkey: archived.trusted_policy_signing_pubkeys[0], provenance_builder_id: archived.sigstore.provenance_builder_id,
       },
     };
+    expect(readEnclavaReleaseSelector(bundle)).toEqual({ imageDigest: real.imageDigest, measurement: real.platform.measurement });
     const context = JSON.stringify({
       challenge_nonce: "26b79b3d771eac08af8ce191379b56fdee189a202eb7e4fc04e62cb894e633e8",
       expected_target_origin: real.origin, now_unix_seconds: 1796019307,
@@ -133,6 +135,7 @@ describe("verifier policy built from release, node listing and SDK baseline", ()
       [{ applicationId: node.applicationId }, "DEPLOYMENT_IDENTITY_REJECTED"],
       [{ orgKeyringSha256: node.orgKeyringSha256 }, "CUSTOMER_AUTHORITY_UNTRUSTED"],
       [{ imageDigest: input.imageDigest }, "IMAGE_DIGEST_REJECTED"],
+      [{ platform: { ...real.platform, measurement: platform.measurement } }, "SNP_MEASUREMENT_REJECTED"],
       [{ platform: { ...real.platform, policy_signing_pubkey: platform.policy_signing_pubkey } }, "POLICY_SIGNER_UNTRUSTED"],
     ];
     for (const [change, reason] of controls) {

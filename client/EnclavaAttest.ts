@@ -199,7 +199,8 @@ export interface EnclavaAttestOptions extends EnclavaFetchOptions {
   /**
    * Proof bundle already fetched by the caller, e.g. to read the descriptor
    * digest that selects the release. These exact bytes are appraised instead of
-   * fetching again; `nonce`/`challengeNonce` must come from that fetch.
+   * fetching again or consulting any cache/in-flight appraisal; `nonce` and
+   * `challengeNonce` must come from that fetch.
    */
   proofBundle?: { bundle: Uint8Array; nonce: string; challengeNonce: string };
   /** SPKI of the connection being verified. A separate TLS probe does not bind later requests. */
@@ -671,8 +672,8 @@ async function readProofBody(
  * Attest an Enclava provider against the supplied verifier policy.
  *
  * Resolves only on `PASS`. Reuse is scoped to the origin, pinned policy,
- * observed channel SPKI, appraiser and fetch implementation. Caller-managed
- * nonces are never reused.
+ * observed channel SPKI, listing, appraiser and fetch implementation. Explicit
+ * bundles and caller-managed nonces never reuse another appraisal.
  */
 export async function attestEnclavaProvider(
   options: EnclavaAttestOptions
@@ -680,6 +681,18 @@ export async function attestEnclavaProvider(
   const generation = cacheGeneration;
   options = { ...options };
   const origin = enclavaOrigin(options.origin ?? options.baseUrl ?? missingOrigin());
+  if (options.proofBundle !== undefined) {
+    const { bundle, nonce, challengeNonce } = options.proofBundle;
+    if (bundle.byteLength > MAX_ENCLAVA_PROOF_BUNDLE_BYTES) {
+      throw new EnclavaAttestationError("ENCLAVA_BUNDLE_TOO_LARGE", "Supplied proof bundle exceeds the size limit", { origin });
+    }
+    if (bytesToHex(nonceToBytes(nonce)) !== challengeNonce ||
+        (options.nonce !== undefined && bytesToHex(nonceToBytes(options.nonce)) !== challengeNonce)) {
+      throw new EnclavaAttestationError("ENCLAVA_NONCE_INVALID", "Supplied proof challenge does not match the requested nonce", { origin });
+    }
+    // Snapshot caller-owned bytes before the first await (including Node Buffers).
+    options.proofBundle = { bundle: new Uint8Array(bundle), nonce, challengeNonce };
+  }
   const policyBytes = toBytes(options.policy);
   const policyJson = toJsonText(policyBytes);
   const observedSpki = validateChannelSpki(origin, policyJson, options.channelSpkiSha256);
@@ -692,6 +705,9 @@ export async function attestEnclavaProvider(
   const fetcher = options.fetchImpl ?? globalThis.fetch;
   const input = { origin, policyBytes, policyJson, policySha256, observedSpki, options, appraiser, ttlMs,
     probeExpiry: options.probeExpiry === true };
+  // An explicit proof asks about these exact bytes and this challenge. Never
+  // consult/populate a result cache, join other work, or probe a reuse window.
+  if (options.proofBundle !== undefined) return runAttestation({ ...input, ttlMs: 0, probeExpiry: false });
   if (generation !== cacheGeneration || options.nonce !== undefined || options.signal ||
       (!options.dedupeInFlight && ttlMs <= 0 && failureTtlMs <= 0)) {
     return runAttestation(input);

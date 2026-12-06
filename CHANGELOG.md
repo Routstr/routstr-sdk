@@ -2,30 +2,26 @@
 
 ## Unreleased
 
-### Enclava releases are resolved from the attested digest
+### Enclava releases are resolved from the image digest and SNP measurement
 
 - A kind-`38421` listing now carries only
   `["attestation","enclava-tee",origin]`. The legacy four-element tag with a
   release id is refused.
-- The transport reads the proof bundle first, uses the signed descriptor's
-  `image_digest` to select the newest non-expired kind-`8428` release from the
-  pinned signer (lowest event id breaks a tie), and composes the policy from
-  release, listing claim and SDK constants. The digest is only a selector: the
-  composed policy pins it, so a lying descriptor fails image-policy or
-  measurement checks.
-- Priming fetches the pinned signer's recent kind-`8428` events (author filter,
-  limit 50). Request-time resolution is store-only and fails closed when no
-  release matches the attested digest (`ENCLAVA_RELEASE_NOT_FOUND`, surfaced by
-  the transport as `ENCLAVA_POLICY_MISMATCH`).
+- The transport reads `descriptor_payload.image_digest` and the SNP report's
+  launch measurement as untrusted lookup hints. It selects the newest eligible
+  release matching **both** from the pinned signer (lowest event id breaks a tie).
+  The full verifier independently checks the release-approved digest and measurement.
+- Priming paginates the pinned signer's kind-`8428` events. Request-time
+  resolution is store-only and fails closed on a miss (`ENCLAVA_RELEASE_NOT_FOUND`,
+  surfaced by the transport as `ENCLAVA_POLICY_MISMATCH`).
 - `checkEnclavaPinIdentity` is now `checkEnclavaPinListing` (old name kept as a
   deprecated alias): readiness verifies only the stored signed listing and node
   claim, because the applicable release depends on the digest. It returns
   `listingId` instead of `imageDigest`.
-- The appraisal cache is scoped to listing id, effective policy hash and channel
-  SPKI; the release id is no longer part of the key because it is not known up
-  front and the policy hash covers the digest and platform profile.
-- `attestEnclavaProvider` accepts a pre-fetched `proofBundle` so the bytes whose
-  descriptor selected the release are the bytes appraised.
+- `attestEnclavaProvider` always appraises a supplied `proofBundle` independently:
+  no cached verdict, in-flight deduplication, or expiry probe. All sensitive
+  transport requests use this mode; metadata identifies that request's proof.
+  Standalone callers not supplying a bundle retain TTL reuse.
 
 ## 0.6.0
 

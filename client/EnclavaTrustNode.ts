@@ -49,7 +49,7 @@ export type EnclavaPinIdentityCheck =
 /**
  * Check that a loaded pin has a stored, review-admitted signed listing with a
  * valid `enclava-node-v1` claim. This is not release verification: which
- * release applies depends on the digest the enclave attests, so it is resolved
+ * release applies depends on the proof’s image digest and SNP measurement, so it is resolved
  * and enforced at the first request. This performs no I/O or appraisal.
  */
 export function checkEnclavaPinListing(modelManager: ModelManager, pin: EnclavaProviderPin): EnclavaPinIdentityCheck {

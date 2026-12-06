@@ -145,7 +145,7 @@ Deno, or workers. Browsers cannot inspect the TLS peer key.
 1. Pin the canonical HTTPS origin (no path or trailing slash), the full
    `38421:<hex node pubkey>:<d>` coordinate, the kind `8428` release signer's
    hex pubkey and the GHCR image repository. The listing does not name a
-   release; the client resolves one from the attested digest. Remove `policyPath` and
+   release; the client resolves one from the attested image digest and SNP measurement. Remove `policyPath` and
    `policySha256`: no local policy file is needed or accepted. Configure the trusted review
    signer on the shared manager if not using the default. An enabled review
    must match the pinned node's pubkey; another node's review at that URL is
@@ -210,15 +210,13 @@ peer's SPKI before writing inference (including streaming) or `/v1/wallet/info`,
 sent on that same socket. Sensitive provider calls do not follow redirects,
 including when the initial provider is unpinned: a redirect must never
 forward the prompt or replay a payment outside the selected transport.
-Configure the final canonical endpoint rather than a redirecting alias. Concurrent requests
-with the same pins and peer key can share an in-flight appraisal, without
-one caller's cancellation aborting it for others. A `PASS` is reused for at
-most `ttlMs` (default 30 s, `0` disables, capped at 300 s), and only after the
-same local verifier also returns `PASS` at the end of that window and the new
-socket presents the same SPKI. Proof-endpoint 429s are retried with bounded
-backoff and are never negatively cached. The first request after a miss incurs the
-latency of an extra oracle appraisal; a synchronous WASM appraisal can block the
-Node event loop even when over budget.
+Configure the final canonical endpoint rather than a redirecting alias.
+Each sensitive request gets a fresh proof and an independent appraisal, even
+on the same peer key. The bundle hash in response metadata belongs to that
+request. The transport does not use a positive or negative appraisal cache;
+`ttlMs` on existing pins is accepted but does not enable reuse. Proof-endpoint
+429s are retried with bounded backoff. A synchronous WASM appraisal can block
+the Node event loop even when over budget.
 
 This protects the outbound request to a node serving the approved release, not its upstream
 model vendor, traffic metadata (e.g. TLS SNI), or a malicious pinned image.
@@ -318,7 +316,7 @@ entrypoint.
 }
 ```
 
-Only `not_after` is optional: nonnegative integer Unix seconds through year 9999 (no milliseconds, strings, fractions or exponents). At `now >= not_after` the release is unusable, even on a cached PASS or when expiry falls during appraisal. Expiry has no grace period and depends on a trustworthy client clock. Publishing a replacement is **not revocation**: a stale listing may continue authorizing the old release until its expiry (indefinitely if omitted). No minimum-epoch/rollback rule is implemented.
+Only `not_after` is optional: nonnegative integer Unix seconds through year 9999 (no milliseconds, strings, fractions or exponents). At `now >= not_after` the release is unusable, including when expiry falls during appraisal. Expiry has no grace period and depends on a trustworthy client clock. Publishing a replacement is **not revocation**: an older team approval can remain eligible until its expiry (indefinitely if omitted). No minimum-epoch/rollback rule is implemented.
 
 **Node publisher wire format.** The operator includes both tags in the **same signed `38421`** listing, alongside its usual `d` identifier and `u` origin:
 
@@ -328,25 +326,25 @@ Only `not_after` is optional: nonnegative integer Unix seconds through year 9999
 ```
 
 The attestation tag is exactly these three elements. A listing no longer names
-a release: the client resolves one from the image digest the enclave attests.
+a release: the client resolves one from the image digest and SNP measurement in the proof.
 The legacy four-element tag (with a release id) is refused. Exactly one node
 tuple per selected origin; no extra tuple elements. Use the canonical HTTPS origin, lowercase hyphenated org/app UUIDs, and the 64-character lowercase hex SHA-256 fingerprint of the canonical org keyring (not the Nostr signing pubkey). The operator obtains those values from its own Enclava deployment. A tuple for another origin cannot be borrowed. The SDK never fills absent values from the proof. No `deploy_id` is required.
 
-**Migration.** CI prepares the v2 event using approved platform facts and the build's actual provenance. The Routstr team signs **once per image/profile, not once per node**. Each operator publishes the digest it deploys and adds its own `enclava-node-v1` tuple; no listing change is needed for a new team signature. Priming fetches the pinned signer's recent kind-`8428` events (author filter) so request-time resolution is store-only. Older four-field v1 releases and listings without the tuple fail closed. Replacing the deployment under the same app/keyring and release needs no signature change. If the org/app/keyring changes, the operator updates its listing without requesting a new team signature.
+**Migration.** CI prepares the v2 event using approved platform facts and the build's actual provenance. The Routstr team signs **once per image/profile, not once per node**. Each operator publishes its own `enclava-node-v1` tuple, not a release ID, digest or publisher key; no listing change is needed for a new team signature. Priming pages the pinned signer's kind-`8428` events so request-time resolution is store-only. Older four-field v1 releases and listings without the tuple fail closed. Replacing the deployment under the same app/keyring and release needs no signature change. If the org/app/keyring changes, the operator updates its listing without requesting a new team signature.
 
 **Verification.** The bundled v0.1.22 verifier checks the org/app identity and verifies descriptor signatures under the **operator-listed keyring**. Independently, the **team-approved platform signer**, image digest, platform facts, and the SDK’s mandatory checks still have to match. A node cannot authorize a different image, sidecar or platform signer by putting it in a listing. One archived production capture passed all 27 WASM checks when replayed at its capture time. Two-node and transport tests use synthetic signed events; this is not a live attestation of either node.
 
-**Digest selection.** At request time the transport reads the proof bundle first
-and takes `descriptor_payload.image_digest` from it. That value is a selector,
-not an expectation: the client resolves the newest non-expired team release for
-that digest (ties broken by the lowest event id), composes the policy from that
-release, the listing claim and SDK constants, and pins
-`target.image_digests` to the digest. A descriptor that lies therefore fails
-`supply_chain.image_policy` or `amd.measurement`, and an unapproved digest has no
-release at all and fails closed. Resolution never touches the network: if no
-matching release is stored, the request fails instead of fetching. The appraisal
-cache is scoped to the listing id, the effective policy hash (digest and
-platform profile included) and the channel SPKI.
+**Release selection.** Before sending a sensitive request, read the image digest
+from `workload_artifacts_json.descriptor_payload.image_digest` and the 48-byte
+launch measurement from the binary `snp_report`. These are **unverified lookup
+hints**, not trusted expectations. Among the pinned signer's stored, non-expired
+approvals for that repository and **both** values, select the newest (lowest
+event ID breaks a tie). Two measurements for the same image can have distinct
+approvals. No match means no write; resolution itself never contacts relays.
+Compose the verifier policy from the signed release, node listing and SDK rules,
+then appraise these exact proof bytes on the request's TLS peer key. The verifier
+must authenticate both the approved image and the hardware measurement. Only
+proof-only callers which let the SDK fetch the proof can reuse its TTL cache.
 
 **Readiness.** `checkEnclavaPinListing` (formerly `checkEnclavaPinIdentity`)
 checks only that a review-admitted signed listing with a valid

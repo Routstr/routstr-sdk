@@ -309,6 +309,31 @@ describe("attestEnclavaProvider", () => {
     expect(calls[0]?.bundle).toEqual(bundle);
   });
 
+  it("refuses an explicit proof with inconsistent nonce metadata", async () => {
+    const { appraiser, calls } = countingAppraiser();
+    const nonce = generateEnclavaNonce();
+    await expect(attestEnclavaProvider({ origin: ORIGIN, policy: POLICY, appraiser,
+      proofBundle: { bundle: bundleBytes(), nonce, challengeNonce: "11".repeat(32) } }))
+      .rejects.toMatchObject({ code: "ENCLAVA_NONCE_INVALID" });
+    expect(calls).toHaveLength(0);
+  });
+
+  it("never substitutes a warm or concurrent result for an explicit proof", async () => {
+    const { appraiser, calls } = countingAppraiser();
+    const base = { origin: ORIGIN, policy: POLICY, appraiser, fetchImpl: bundleFetch(), ttlMs: 10_000,
+      dedupeInFlight: true, probeExpiry: true };
+    await attestEnclavaProvider(base); // warm the SDK-fetched proof cache
+    const proofs = [72, 81].map(size => {
+      const nonce = generateEnclavaNonce();
+      return { nonce, challengeNonce: Buffer.from(nonce, "base64url").toString("hex"), bundle: bundleBytes(size) };
+    });
+    const results = await Promise.all(proofs.map(proofBundle => attestEnclavaProvider({ ...base, proofBundle })));
+    expect(results.map(r => [r.challengeNonce, r.bundle])).toEqual(proofs.map(p => [p.challengeNonce, p.bundle]));
+    expect(calls.map(c => c.context.challenge_nonce).slice(2)).toEqual(expect.arrayContaining(proofs.map(p => p.challengeNonce)));
+    expect(calls).toHaveLength(4); // warm + expiry probe, then each explicit proof once
+    expect(base.fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
   it("caches a PASS only when the expiry probe at the end of the window also passes", async () => {
     let nowMs = 1_000_000;
     const now = () => nowMs;
