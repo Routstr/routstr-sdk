@@ -189,13 +189,19 @@ export interface EnclavaAttestOptions extends EnclavaFetchOptions {
   policy: EnclavaPolicy;
   appraiser?: EnclavaAppraiser;
   /**
-   * Signed listing that named this release. Part of the reuse scope: a
-   * re-signed identical claim must not inherit a warm PASS and its old
-   * bundle evidence.
+   * Signed listing this appraisal was admitted under. Part of the reuse scope:
+   * a re-signed identical claim must not inherit a warm PASS and its old bundle
+   * evidence. The release id is not part of the scope because it is resolved
+   * from the attested digest; two releases that produce the same effective
+   * policy authorize identical expectations.
    */
   listingId?: string;
-  /** Signed release that authorized this policy; also part of the reuse scope. */
-  releaseId?: string;
+  /**
+   * Proof bundle already fetched by the caller, e.g. to read the descriptor
+   * digest that selects the release. These exact bytes are appraised instead of
+   * fetching again; `nonce`/`challengeNonce` must come from that fetch.
+   */
+  proofBundle?: { bundle: Uint8Array; nonce: string; challengeNonce: string };
   /** SPKI of the connection being verified. A separate TLS probe does not bind later requests. */
   channelSpkiSha256?: string | null;
   /** Override the challenge nonce (tests, or a caller-managed challenge). */
@@ -260,16 +266,15 @@ function attestationKey(
   appraiser: EnclavaAppraiser,
   clock: () => number,
   fetcher: typeof fetch | undefined,
-  listingId: string | undefined,
-  releaseId: string | undefined
+  listingId: string | undefined
 ): string {
   // The fetcher is part of the identity: a caller that pins its own transport
   // must not be satisfied by bytes another transport fetched. The signed
-  // listing and release ids are too: the same origin, policy and channel under
-  // a re-signed claim is a different authorization and needs its own evidence.
+  // listing id is too: the same origin, policy and channel under a re-signed
+  // claim is a different authorization and needs its own evidence.
   return JSON.stringify([
     origin, policySha256, spki, functionId(appraiser), functionId(clock),
-    fetcher ? functionId(fetcher) : null, listingId ?? null, releaseId ?? null,
+    fetcher ? functionId(fetcher) : null, listingId ?? null,
   ]);
 }
 
@@ -692,8 +697,7 @@ export async function attestEnclavaProvider(
     return runAttestation(input);
   }
 
-  const key = attestationKey(origin, policySha256, observedSpki, appraiser, clock, fetcher,
-    options.listingId, options.releaseId);
+  const key = attestationKey(origin, policySha256, observedSpki, appraiser, clock, fetcher, options.listingId);
   const nowMs = clock();
   const cached = attestationCache.get(key);
   if (cached) {
@@ -775,7 +779,7 @@ async function runAttestation(input: {
 }): Promise<EnclavaAttestation> {
   const { origin, policyBytes, policyJson, policySha256, observedSpki, options, appraiser, ttlMs, probeExpiry } = input;
 
-  const { bundle, nonce, challengeNonce } = await fetchEnclavaProofBundle(origin, {
+  const { bundle, nonce, challengeNonce } = options.proofBundle ?? await fetchEnclavaProofBundle(origin, {
     fetchImpl: options.fetchImpl,
     timeoutMs: options.timeoutMs,
     signal: options.signal,
@@ -938,7 +942,7 @@ export async function getCachedEnclavaAttestation(
   originOrBaseUrl: string,
   policy: EnclavaPolicy,
   options: Pick<EnclavaAttestOptions,
-    "channelSpkiSha256" | "appraiser" | "now" | "fetchImpl" | "listingId" | "releaseId"> = {}
+    "channelSpkiSha256" | "appraiser" | "now" | "fetchImpl" | "listingId"> = {}
 ): Promise<EnclavaAttestation | undefined> {
   let key: string;
   const clock = options.now ?? Date.now;
@@ -948,7 +952,7 @@ export async function getCachedEnclavaAttestation(
     const spki = validateChannelSpki(origin, toJsonText(bytes), options.channelSpkiSha256);
     key = attestationKey(
       origin, await enclavaSha256Hex(bytes), spki, options.appraiser ?? defaultAppraiser(), clock,
-      options.fetchImpl ?? globalThis.fetch, options.listingId, options.releaseId
+      options.fetchImpl ?? globalThis.fetch, options.listingId
     );
   } catch {
     return undefined;

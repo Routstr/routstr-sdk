@@ -144,7 +144,8 @@ Deno, or workers. Browsers cannot inspect the TLS peer key.
 
 1. Pin the canonical HTTPS origin (no path or trailing slash), the full
    `38421:<hex node pubkey>:<d>` coordinate, the kind `8428` release signer's
-   hex pubkey and the GHCR image repository. Remove `policyPath` and
+   hex pubkey and the GHCR image repository. The listing does not name a
+   release; the client resolves one from the attested digest. Remove `policyPath` and
    `policySha256`: no local policy file is needed or accepted. Configure the trusted review
    signer on the shared manager if not using the default. An enabled review
    must match the pinned node's pubkey; another node's review at that URL is
@@ -292,7 +293,7 @@ entrypoint.
 | Authority | Inputs |
 | --- | --- |
 | Routstr team, signed kind `8428` | Exact image digest, SNP measurement, platform release/runtime, sidecar image digests, Enclava platform signer, exact CI builder run, optional expiry. |
-| Node operator, signed kind `38421` | Pinned listing coordinate, `u` origin, release reference, and **the operator’s own** Enclava org ID, app ID and org keyring SHA-256 for this origin. These constrain the live proof to match the signed listing; the Routstr team does not approve or vouch for a tenant. |
+| Node operator, signed kind `38421` | Pinned listing coordinate, `u` origin, the enclave scheme (no release reference), and **the operator’s own** Enclava org ID, app ID and org keyring SHA-256 for this origin. These constrain the live proof to match the signed listing; the Routstr team does not approve or vouch for a tenant. |
 | Routstr SDK | AMD Genoa ARK, component-wise minimum TCB, CRL age limit, SNP guest-policy mask (DEBUG off), Sigstore public-good roots and Routstr workflow identity, mandatory checks and TLS channel binding. Changing these requires a reviewed SDK update. |
 | Node's live proof | Evidence, **never** the source of expected keys, measurements or other authorization inputs. |
 
@@ -322,17 +323,40 @@ Only `not_after` is optional: nonnegative integer Unix seconds through year 9999
 **Node publisher wire format.** The operator includes both tags in the **same signed `38421`** listing, alongside its usual `d` identifier and `u` origin:
 
 ```text
-["attestation", "enclava-tee", canonicalOrigin, releaseEventId]
+["attestation", "enclava-tee", canonicalOrigin]
 ["enclava-node-v1", canonicalOrigin, organizationId, applicationId, orgKeyringSha256]
 ```
 
-Exactly one node tuple per selected origin; no extra tuple elements. Use the canonical HTTPS origin, lowercase hyphenated org/app UUIDs, and the 64-character lowercase hex SHA-256 fingerprint of the canonical org keyring (not the Nostr signing pubkey). The operator obtains those values from its own Enclava deployment. A tuple for another origin cannot be borrowed. The SDK never fills absent values from the proof. No `deploy_id` is required.
+The attestation tag is exactly these three elements. A listing no longer names
+a release: the client resolves one from the image digest the enclave attests.
+The legacy four-element tag (with a release id) is refused. Exactly one node
+tuple per selected origin; no extra tuple elements. Use the canonical HTTPS origin, lowercase hyphenated org/app UUIDs, and the 64-character lowercase hex SHA-256 fingerprint of the canonical org keyring (not the Nostr signing pubkey). The operator obtains those values from its own Enclava deployment. A tuple for another origin cannot be borrowed. The SDK never fills absent values from the proof. No `deploy_id` is required.
 
-**Migration.** CI prepares the v2 event using approved platform facts and the build's actual provenance. The Routstr team signs **once per image/profile, not once per node**. Each operator updates its listing to reference that ID and add its own `enclava-node-v1` tuple. Older four-field v1 releases and listings without the tuple fail closed. Replacing the deployment under the same app/keyring and release needs no signature change. If the org/app/keyring changes, the operator updates its listing without requesting a new team signature.
+**Migration.** CI prepares the v2 event using approved platform facts and the build's actual provenance. The Routstr team signs **once per image/profile, not once per node**. Each operator publishes the digest it deploys and adds its own `enclava-node-v1` tuple; no listing change is needed for a new team signature. Priming fetches the pinned signer's recent kind-`8428` events (author filter) so request-time resolution is store-only. Older four-field v1 releases and listings without the tuple fail closed. Replacing the deployment under the same app/keyring and release needs no signature change. If the org/app/keyring changes, the operator updates its listing without requesting a new team signature.
 
 **Verification.** The bundled v0.1.22 verifier checks the org/app identity and verifies descriptor signatures under the **operator-listed keyring**. Independently, the **team-approved platform signer**, image digest, platform facts, and the SDK’s mandatory checks still have to match. A node cannot authorize a different image, sidecar or platform signer by putting it in a listing. One archived production capture passed all 27 WASM checks when replayed at its capture time. Two-node and transport tests use synthetic signed events; this is not a live attestation of either node.
 
-Readiness checks the stored signed listing and release, expiry, and construction of the verifier input. It does **not** make a connection or appraise evidence. `policy_sha256` hashes the exact **effective** policy bytes (including the lossless u64 mask), not the `8428` content. Retain the listing, release and SDK version to reproduce it.
+**Digest selection.** At request time the transport reads the proof bundle first
+and takes `descriptor_payload.image_digest` from it. That value is a selector,
+not an expectation: the client resolves the newest non-expired team release for
+that digest (ties broken by the lowest event id), composes the policy from that
+release, the listing claim and SDK constants, and pins
+`target.image_digests` to the digest. A descriptor that lies therefore fails
+`supply_chain.image_policy` or `amd.measurement`, and an unapproved digest has no
+release at all and fails closed. Resolution never touches the network: if no
+matching release is stored, the request fails instead of fetching. The appraisal
+cache is scoped to the listing id, the effective policy hash (digest and
+platform profile included) and the channel SPKI.
+
+**Readiness.** `checkEnclavaPinListing` (formerly `checkEnclavaPinIdentity`)
+checks only that a review-admitted signed listing with a valid
+`enclava-node-v1` claim is stored for the origin and coordinate. It cannot
+verify a release, because the digest is only known at request time, and it
+performs no I/O, no expiry check and no appraisal. Release expiry is enforced
+when the release is resolved for a request and again immediately before the paid
+write. `policy_sha256` hashes the exact **effective** policy bytes (including
+the lossless u64 mask), not the `8428` content. Retain the listing, release and
+SDK version to reproduce it.
 
 ## Exponential model cooldowns
 

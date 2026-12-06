@@ -1365,8 +1365,15 @@ export class ModelManager {
     return { kinds: [38421], authors: [match[1]], "#d": [match[2]] } satisfies Filter;
   }
 
-  /** Refresh the signed identity explicitly at startup or in a discovery refresh job. */
-  async primeEnclavaIdentity(coordinate: string, origin: string, forceRefresh = false): Promise<void> {
+  /**
+   * Refresh the signed listing and the pinned signer's recent releases so
+   * request-time release resolution is store-only. A listing no longer names a
+   * release: the client selects one from the digest the enclave attests, so
+   * priming fetches the signer's recent releases instead of following an id.
+   */
+  async primeEnclavaIdentity(
+    coordinate: string, origin: string, releasePubkey: string, forceRefresh = false,
+  ): Promise<void> {
     this.trackEnclavaCoordinate(coordinate);
     const filter = this.enclavaAnnouncementFilter(coordinate);
     const [announcements] = await Promise.all([
@@ -1375,23 +1382,19 @@ export class ModelManager {
         getReplaceableIdentifier(event) === filter["#d"][0]
       ),
       this.fetchReviewLabels(forceRefresh),
+      this.getNostrEvents({ kinds: [ENCLAVA_RELEASE_KIND], authors: [releasePubkey], limit: 50 }, forceRefresh,
+        undefined, event => event.kind === ENCLAVA_RELEASE_KIND && event.pubkey === releasePubkey),
     ]);
     const [announcement] = announcements;
     if (!announcement) throw new Error("Signed Enclava provider announcement not found");
-    const { releaseId } = verifyEnclavaListing(announcement, coordinate, origin);
-    const store = this.eventStore ?? this.memoryEventStore;
-    const releaseFilter = { kinds: [ENCLAVA_RELEASE_KIND], ids: [releaseId], limit: 1 };
-    // The release is immutable; a locally stored exact-ID match needs no refresh.
-    if (this.readStoredEvents(store, releaseFilter).length === 0) {
-      await this.getNostrEvents(releaseFilter, false, undefined, event =>
-        event.kind === ENCLAVA_RELEASE_KIND && event.id === releaseId
-      );
-    }
-    this.readEnclavaIdentity(coordinate, origin);
+    verifyEnclavaListing(announcement, coordinate, origin);
+    this.readEnclavaIdentity(coordinate, origin, releasePubkey);
   }
 
   /** Read signed discovery evidence only. Never initializes storage or contacts relays. */
-  readEnclavaIdentity(coordinate: string, origin: string): { announcement: NostrEvent; release: NostrEvent; releaseId: string } {
+  readEnclavaIdentity(
+    coordinate: string, origin: string, releasePubkey: string,
+  ): { announcement: NostrEvent; releases: NostrEvent[] } {
     const filter = this.enclavaAnnouncementFilter(coordinate);
     const store = this.eventStore ?? this.memoryEventStore;
     const url = this.normalizeUrl(origin);
@@ -1409,7 +1412,7 @@ export class ModelManager {
     if (!announcement) throw new Error("Signed Enclava provider announcement not found; prime Enclava discovery");
     // Check the current listing, not an older version that happens to have a
     // valid tuple. A new announcement can invalidate a previously usable pin.
-    const { releaseId } = verifyEnclavaListing(announcement, coordinate, origin);
+    verifyEnclavaListing(announcement, coordinate, origin);
     const labels = latestReviewLabelsByNode(this.readStoredEvents(store, {
       kinds: [38425], authors: [this.routstrPubkey],
     }));
@@ -1425,9 +1428,11 @@ export class ModelManager {
         (!manuallyEnabled && (!label || !this.getEnabledReviewLabels().includes(label)))) {
       throw new Error("Enclava provider is missing an enabled review or has a negative review");
     }
-    const [release] = this.readStoredEvents(store, { kinds: [ENCLAVA_RELEASE_KIND], ids: [releaseId] });
-    if (!release) throw new Error("Referenced Enclava release not found; prime Enclava discovery");
-    return { announcement, release, releaseId };
+    // Releases are stored per pinned signer and resolved by the attested digest
+    // at request time; a miss there fails closed instead of fetching.
+    const releases = [...this.readStoredEvents(store, { kinds: [ENCLAVA_RELEASE_KIND], authors: [releasePubkey], limit: 50 })]
+      .filter(event => event.pubkey === releasePubkey);
+    return { announcement, releases };
   }
 
   /**

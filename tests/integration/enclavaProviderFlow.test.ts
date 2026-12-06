@@ -12,7 +12,7 @@ import { createEnclavaTransport, ModelManager, RoutstrClient } from "../../node"
 import { createDiscoveryAdapterFromStore, createMemoryDriver, createSdkStore, createStorageAdapterFromStore } from "../../storage";
 import { createMemoryUsageTrackingDriver } from "../../storage/usageTracking/memory";
 import type { WalletAdapter } from "../../wallet/interfaces";
-import { nodeTag, enclavaReleaseContent, enclavaTestPolicy, passEnclavaTestAppraisal } from "../fixtures/enclavaAppraisal";
+import { nodeTag, enclavaProofBundle, enclavaReleaseContent, enclavaTestPolicy, listingTag, passEnclavaTestAppraisal } from "../fixtures/enclavaAppraisal";
 import { ENCLAVA_TEST_TLS_CERT as cert, ENCLAVA_TEST_TLS_KEY as key } from "../fixtures/enclavaTls";
 
 const relay = vi.hoisted(() => ({ events: [] as NostrEvent[], filters: [] as Filter[] }));
@@ -50,7 +50,7 @@ async function setup(failProof?: number, refreshOnProof?: number, ttlMs = 30_000
   const connections: TLSSocket[] = [];
   const httpBytes = new Map<TLSSocket, number>();
   const certBySocket = new Map<TLSSocket, Buffer>();
-  const proofs: { bundle: string; nonce: string | null; authorization?: string; socket: TLSSocket }[] = [];
+  const proofs: { bundle: Uint8Array; nonce: string | null; authorization?: string; socket: TLSSocket }[] = [];
   const paid: { path: string; auth?: string; body: string; socket: TLSSocket }[] = [];
   const appraised: { socket: TLSSocket; observedSpki: string | undefined }[] = [];
   let origin: string;
@@ -59,7 +59,7 @@ async function setup(failProof?: number, refreshOnProof?: number, ttlMs = 30_000
     const url = new URL(req.url!, origin);
     const socket = req.socket as TLSSocket;
     if (url.pathname === ENCLAVA_PROOF_BUNDLE_PATH) {
-      const bundle = `proof from loopback: ${proofs.length + 1}`;
+      const bundle = enclavaProofBundle(digest, origin);
       proofs.push({ bundle, nonce: url.searchParams.get("nonce"), authorization: req.headers.authorization, socket });
       res.writeHead(200, { "content-type": ENCLAVA_PROOF_BUNDLE_MEDIA_TYPE });
       res.end(bundle);
@@ -116,7 +116,7 @@ async function setup(failProof?: number, refreshOnProof?: number, ttlMs = 30_000
   }, releaseKey);
   eventStore.add(release);
   const announcement = finalizeEvent({ kind: 38421, created_at, content: "", tags: [
-    ["d", "loopback"], ["u", origin], nodeTag(origin), ["attestation", "enclava-tee", origin, release.id],
+    ["d", "loopback"], ["u", origin], nodeTag(origin), listingTag(origin),
   ] }, providerKey);
   eventStore.add(announcement);
   eventStore.add(finalizeEvent({ kind: 38425, created_at, content: "", tags: [
@@ -137,11 +137,13 @@ async function setup(failProof?: number, refreshOnProof?: number, ttlMs = 30_000
     getMintUnits: () => ({ [mintUrl]: "sat" }), getActiveMintUrl: () => mintUrl };
   const appraiser = async (input: EnclavaAppraiseInput) => {
     const proof = proofs.at(-1)!;
-    const paidSocket = connections.at(-2)!; // Real transport opens the paid TLS socket, then the proof socket.
+    // The transport reads the proof first (to learn the digest), then opens the
+    // paid socket; the paid socket is the newest connection at appraisal time.
+    const paidSocket = connections.at(-1)!;
     const observedSpki = input.context.observed_channel_spki_sha256;
-    expect(proof.socket).toBe(connections.at(-1));
+    expect(proof.socket).toBe(connections.at(-2));
     expect(httpBytes.get(paidSocket)).toBeUndefined();
-    expect(new TextDecoder().decode(input.bundle)).toBe(proof.bundle);
+    expect(input.bundle).toEqual(proof.bundle);
     expect(Buffer.from(proof.nonce!, "base64url").toString("hex")).toBe(input.context.challenge_nonce);
     expect(input.context.expected_target_origin).toBe(origin);
     expect(proof.authorization).toBeUndefined();
@@ -180,7 +182,9 @@ it("exchanges a bootstrap token, routes inference, and tops up on appraised HTTP
   // Wallet/info paid the appraisal; inference and top-up reuse it on the same
   // peer key, so the inference socket is never separately appraised.
   expect(t.appraised.find(entry => entry.socket === inference.socket)).toBeUndefined();
-  expect(t.proofs).toHaveLength(1);
+  // Each paid request reads one proof to learn the digest; the appraisal itself
+  // is reused on the same peer key.
+  expect(t.proofs).toHaveLength(3);
   expect(JSON.parse(inference.body)).toMatchObject({ messages: [{ content: prompt }] });
   const spki = new X509Certificate(t.certBySocket.get(inference.socket)!).publicKey.export({ type: "spki", format: "der" });
   const expectedAudit = { bundle_sha256: sha256(t.proofs[0].bundle), policy_sha256: sha256(enclavaTestPolicy(digest, t.origin)),
@@ -197,7 +201,8 @@ it("exchanges a bootstrap token, routes inference, and tops up on appraised HTTP
   expect(t.paid.find(request => request.path === "/v1/wallet/topup")).toMatchObject({
     auth: `Bearer ${canonicalKey}`, body: JSON.stringify({ cashu_token: "cashu-local-fixture-2" }),
   });
-  expect(t.proofs).toHaveLength(1);
+  // wallet/info, inference and top-up each read a proof for digest selection.
+  expect(t.proofs).toHaveLength(4);
   expect(t.ambient).not.toHaveBeenCalled();
 });
 

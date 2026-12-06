@@ -6,6 +6,7 @@ import { checkServerIdentity, connect, TLSSocket } from "node:tls";
 import type { NostrEvent } from "applesauce-core/helpers";
 import {
   attestEnclavaProvider,
+  fetchEnclavaProofBundle,
   createModuleEnclavaAppraiser,
   DEFAULT_ENCLAVA_FETCH_TIMEOUT_MS,
   MAX_ENCLAVA_PROOF_BUNDLE_BYTES,
@@ -15,8 +16,11 @@ import {
 } from "./EnclavaAttest";
 import { DEFAULT_TTFB_TIMEOUT_MS } from "./deadlines";
 import { isEventStreamContentType } from "./sse";
-import { verifyEnclavaIdentityPolicy } from "./EnclavaIdentityPolicy";
-import { assertCanonicalOrigin, isEnclavaPolicyError } from "./EnclavaRelease";
+import { buildEnclavaPolicyForDigest, verifyEnclavaListingClaim, type EnclavaIdentityEvents } from "./EnclavaIdentityPolicy";
+import { readEnclavaBundleImageDigest } from "./EnclavaBundle";
+import {
+  assertCanonicalOrigin, isEnclavaPolicyError, isEnclavaReleaseMissingError, resolveEnclavaRelease,
+} from "./EnclavaRelease";
 import { setAttestationMetadata } from "./attestationMetadata";
 import { EnclavaProviderPrewriteError } from "./EnclavaErrors";
 export { EnclavaProviderPrewriteError } from "./EnclavaErrors";
@@ -42,8 +46,8 @@ export interface EnclavaProviderConfig {
   releasePubkey: string;
   imageRepository: string;
   appraiser: EnclavaAppraiser;
-  /** Synchronously read current, already-loaded, review-admitted identity; throw if not admitted. */
-  resolveIdentity(): { announcement: NostrEvent; release: NostrEvent };
+  /** Synchronously read current, already-loaded, review-admitted listing and the pinned signer's stored releases. */
+  resolveIdentity(): EnclavaIdentityEvents;
   ca?: string;
   /** Optional additional budget through response headers. Otherwise use the caller's signal, or 180 s for standalone calls without one. */
   timeoutMs?: number;
@@ -303,7 +307,7 @@ export function createEnclavaProviderFetch(config: EnclavaProviderConfig): Provi
   let proofBackoff = false;
 
   const readVerifiedIdentity = () => {
-    let identity: ReturnType<typeof resolveIdentity>;
+    let identity: EnclavaIdentityEvents;
     try {
       identity = resolveIdentity();
     } catch (error) {
@@ -312,13 +316,38 @@ export function createEnclavaProviderFetch(config: EnclavaProviderConfig): Provi
       throw new EnclavaProviderPrewriteError("ENCLAVA_IDENTITY_UNAVAILABLE", "No admitted Enclava identity in discovery", error);
     }
     try {
-      return verifyEnclavaIdentityPolicy(identity, { coordinate, origin, releasePubkey, imageRepository });
+      // Only the listing is admitted here. The release that authorizes this
+      // request is resolved later, from the digest the enclave itself attests.
+      return { claim: verifyEnclavaListingClaim(identity.announcement, { coordinate, origin }), releases: identity.releases };
     } catch (error) {
       throw new EnclavaProviderPrewriteError(
         isEnclavaPolicyError(error) ? "ENCLAVA_POLICY_MISMATCH" : "ENCLAVA_IDENTITY_MISMATCH",
         isEnclavaPolicyError(error)
           ? `Enclava policy: ${error.message}`
           : "Enclava identity does not match the configured pins",
+        error,
+      );
+    }
+  };
+
+  /**
+   * Resolve the signed release for the digest the enclave attested and compose
+   * the verifier policy. The digest is a selector, never an expectation: the
+   * policy pins it and every other requirement comes from the release and SDK
+   * constants, so a lying descriptor fails image-policy or measurement.
+   */
+  const policyForDigest = (identity: ReturnType<typeof readVerifiedIdentity>, imageDigest: string) => {
+    try {
+      const release = resolveEnclavaRelease({ releases: identity.releases, releasePubkey, imageRepository, imageDigest });
+      return { release, ...buildEnclavaPolicyForDigest(identity.claim, release.imageDigest, release.platform) };
+    } catch (error) {
+      throw new EnclavaProviderPrewriteError(
+        isEnclavaPolicyError(error) || isEnclavaReleaseMissingError(error) ? "ENCLAVA_POLICY_MISMATCH" : "ENCLAVA_IDENTITY_MISMATCH",
+        isEnclavaReleaseMissingError(error)
+          ? error.message
+          : isEnclavaPolicyError(error)
+            ? `Enclava policy: ${error.message}`
+            : "Enclava release does not match the pinned signer or repository",
         error,
       );
     }
@@ -396,21 +425,33 @@ export function createEnclavaProviderFetch(config: EnclavaProviderConfig): Provi
       checkBudget();
       const identity = readVerifiedIdentity();
       checkBudget();
+      // The digest that selects the signed release is only visible in the
+      // enclave's own proof, so fetch it before deciding what to accept. The
+      // same bytes are appraised below; nothing is fetched twice.
+      const proof = await inTime(fetchEnclavaProofBundle(origin, {
+        fetchImpl: fetchProof, timeoutMs: proofTimeoutMs, signal,
+      }), signal);
+      checkBudget();
+      const imageDigest = readEnclavaBundleImageDigest(proof.bundle);
+      const policy = policyForDigest(identity, imageDigest);
+      checkBudget();
       socket = await openSocket(url, ca, signal);
       const cert = socket.getPeerX509Certificate();
       if (!cert) throw new Error("TLS peer has no certificate");
       const spki = await inTime(spkiSha256FromPeerCertificate(cert), signal);
-      const result = await inTime(attestEnclavaProvider({ origin, policy: identity.policy, channelSpkiSha256: spki,
-        listingId: identity.claim.announcementId, releaseId: identity.claim.releaseId,
+      const result = await inTime(attestEnclavaProvider({ origin, policy: policy.policy, channelSpkiSha256: spki,
+        listingId: identity.claim.announcementId,
+        proofBundle: { bundle: proof.bundle, nonce: proof.nonce, challengeNonce: proof.challengeNonce },
         appraiser: boundedAppraiser, fetchImpl: fetchProof, timeoutMs: proofTimeoutMs,
         // Cache only after the local oracle probe at the end of the window
-        // also passes; the cache key includes this socket's SPKI.
+        // also passes; the cache key covers the listing, the effective policy
+        // (digest and platform profile included) and this socket's SPKI.
         ttlMs, failureTtlMs, probeExpiry: true, dedupeInFlight: true,
       }), signal);
       const appraisal = result.appraisal;
       if (appraisal.challenge_nonce !== result.challengeNonce || appraisal.target_origin !== origin ||
           appraisal.bundle_sha256 !== result.bundleSha256 || appraisal.policy_sha256 !== result.policySha256 ||
-          !appraisal.checks || [...identity.required].some(id => {
+          !appraisal.checks || [...policy.required].some(id => {
             const found = appraisal.checks!.filter(check => check?.id === id);
             return found.length !== 1 || found[0].outcome !== "PASS" ||
               (id === "transport.tls_channel_spki" && (found[0].observed !== spki || found[0].expected !== spki));
@@ -436,15 +477,22 @@ export function createEnclavaProviderFetch(config: EnclavaProviderConfig): Provi
           // Admission may have changed while waiting for appraisal. Read the
           // current local state on the same stack as req.end(), without yielding.
           const current = readVerifiedIdentity();
-          if (current.claim.announcementId !== identity.claim.announcementId || current.claim.releaseId !== identity.claim.releaseId) {
+          if (current.claim.announcementId !== identity.claim.announcementId) {
             throw new EnclavaProviderPrewriteError("ENCLAVA_IDENTITY_MISMATCH", "Enclava identity changed during appraisal");
+          }
+          // Re-resolve against the current store so an expired or superseded
+          // release cannot authorize a write from a warm appraisal, and the
+          // release that authorized it is still the one selected now.
+          const currentPolicy = policyForDigest(current, imageDigest);
+          if (currentPolicy.release.event.id !== policy.release.event.id) {
+            throw new EnclavaProviderPrewriteError("ENCLAVA_IDENTITY_MISMATCH", "Enclava release changed during appraisal");
           }
           checkBudget();
           submitted = true;
         },
       }, signal);
       setAttestationMetadata(response, { bundle_sha256: result.bundleSha256, policy_sha256: result.policySha256,
-        channel_spki_sha256: spki, release_id: identity.claim.releaseId, listing_id: identity.claim.announcementId });
+        channel_spki_sha256: spki, release_id: policy.release.event.id, listing_id: identity.claim.announcementId });
       socket = undefined; // The response body now owns cleanup.
       return response;
     } catch (error) {

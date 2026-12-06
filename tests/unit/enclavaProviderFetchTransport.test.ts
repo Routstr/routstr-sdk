@@ -12,7 +12,7 @@ import { createDeadlineHandle } from "../../client/deadlines";
 import { ProviderDeadlineError, ProviderPrewriteError } from "../../client/ProviderFetch";
 import { ENCLAVA_TEST_TLS_CERT as cert, ENCLAVA_TEST_TLS_KEY as key } from "../fixtures/enclavaTls";
 
-import { nodeTag, enclavaReleaseContent, enclavaTestPolicy, passEnclavaTestAppraisal as pass } from "../fixtures/enclavaAppraisal";
+import { nodeTag, enclavaProofBundle, enclavaReleaseContent, enclavaTestPolicy, listingTag, passEnclavaTestAppraisal as pass } from "../fixtures/enclavaAppraisal";
 
 const nodeKey = new Uint8Array(32).fill(1);
 const teamKey = new Uint8Array(32).fill(2);
@@ -37,6 +37,7 @@ describe("Enclava attested fetch over loopback TLS", () => {
   let proofs: { socket: TLSSocket; nonce: string; headers: Record<string, unknown> }[];
   let reply: (res: ServerResponse) => void;
   let replyProof: (res: ServerResponse) => void;
+  let proofDigest: string;
   let appraiseHook: ((input: EnclavaAppraiseInput) => ReturnType<typeof pass>) | undefined;
 
   beforeEach(async () => {
@@ -45,9 +46,10 @@ describe("Enclava attested fetch over loopback TLS", () => {
     proofs = [];
     bytes = new Map();
     appraiseHook = undefined;
+    proofDigest = digest;
     replyProof = res => {
       res.writeHead(200, { "content-type": ENCLAVA_PROOF_BUNDLE_MEDIA_TYPE });
-      res.end("proof fixture");
+      res.end(enclavaProofBundle(proofDigest, origin));
     };
     reply = res => {
       res.writeHead(200, "provider status", { "x-routstr-request-id": "wallet-id", "bundle_sha256": "untrusted" });
@@ -85,15 +87,16 @@ describe("Enclava attested fetch over loopback TLS", () => {
     vi.unstubAllGlobals();
   });
 
-  function options(imageDigest = digest, signer = teamKey, extras: Record<string, unknown> = {}): EnclavaProviderConfig & { releaseId: string } {
+  function options(imageDigest = digest, signer = teamKey, extras: Record<string, unknown> = {}): EnclavaProviderConfig {
+    proofDigest = imageDigest;
     const release = finalizeEvent({ kind: 8428, created_at: 1, tags: [],
       content: enclavaReleaseContent(`${imageRepository}@${imageDigest}`, imageDigest, extras),
     }, signer);
     const announcement = finalizeEvent({ kind: 38421, created_at: 1, content: "", tags: [
-      ["d", "test"], ["u", origin], nodeTag(origin), ["attestation", "enclava-tee", origin, release.id],
+      ["d", "test"], ["u", origin], nodeTag(origin), listingTag(origin),
     ] }, nodeKey);
-    return { coordinate, origin, imageRepository, releasePubkey: getPublicKey(teamKey), ca: cert, releaseId: release.id,
-      appraiser: input => (appraiseHook ?? pass)(input), resolveIdentity: () => ({ announcement, release }) };
+    return { coordinate, origin, imageRepository, releasePubkey: getPublicKey(teamKey), ca: cert,
+      appraiser: input => (appraiseHook ?? pass)(input), resolveIdentity: () => ({ announcement, releases: [release] }) };
   }
 
   it("appraises the exact paid socket before writing and records trusted metadata", async () => {
@@ -101,11 +104,11 @@ describe("Enclava attested fetch over loopback TLS", () => {
     appraiseHook = async input => {
       expect(input.context.observed_channel_spki_sha256).toBe(spki);
       expect(input.context.challenge_nonce).toBe(Buffer.from(proofs[0].nonce, "base64url").toString("hex"));
-      expect(new TextDecoder().decode(input.bundle)).toBe("proof fixture");
+      expect(input.bundle).toEqual(enclavaProofBundle(digest, origin));
       expect(proofs[0].headers).toMatchObject({ accept: ENCLAVA_PROOF_BUNDLE_MEDIA_TYPE, "accept-encoding": "identity" });
       expect(proofs[0].headers).not.toHaveProperty("authorization");
-      expect(proofs[0].socket).not.toBe(connections[0]);
-      expect(bytes.get(connections[0])).toBeUndefined();
+      // The proof has its own connection, opened before the paid socket.
+      expect(proofs[0].socket).toBe(connections[0]);
       return pass(input);
     };
     const config = options();
@@ -114,12 +117,14 @@ describe("Enclava attested fetch over loopback TLS", () => {
     expect(response.statusText).toBe("provider status");
     expect(await response.text()).toBe("provider response");
     expect(requests[0]).toMatchObject({ path: "/custom?contains=query", body: paid.body, headers: paid.headers });
-    expect(requests[0].socket).toBe(connections[0]);
+    // The prompt travelled on the second connection, never the proof one.
+    expect(requests[0].socket).toBe(connections[1]);
     expect(connections).toHaveLength(2);
     expect(response.headers.get("x-routstr-request-id")).toBe("wallet-id");
     expect(getAttestationMetadata(response)).toEqual({
-      channel_spki_sha256: spki, bundle_sha256: await enclavaSha256Hex(new TextEncoder().encode("proof fixture")),
-      policy_sha256: await enclavaSha256Hex(new TextEncoder().encode(enclavaTestPolicy(digest, origin))), release_id: config.releaseId,
+      channel_spki_sha256: spki, bundle_sha256: await enclavaSha256Hex(enclavaProofBundle(digest, origin)),
+      policy_sha256: await enclavaSha256Hex(new TextEncoder().encode(enclavaTestPolicy(digest, origin))),
+      release_id: config.resolveIdentity().releases[0]!.id,
       listing_id: config.resolveIdentity().announcement.id,
     });
     expect(fetch).not.toHaveBeenCalled();
@@ -134,29 +139,53 @@ describe("Enclava attested fetch over loopback TLS", () => {
       return appraisal;
     } });
     await expect(providerFetch(`${origin}/v1/wallet/topup`, paid)).rejects.toBeInstanceOf(ProviderPrewriteError);
-    expect(bytes.get(connections[0])).toBeUndefined();
     expect(requests).toHaveLength(0);
     expect(proofs).toHaveLength(1);
   });
 
   it("checks final origin, policy and release signer before opening TLS", async () => {
     await expect(createEnclavaProviderFetch(options())("https://elsewhere.example/", paid)).rejects.toBeInstanceOf(ProviderPrewriteError);
+    // A different origin fails before any connection is opened.
+    expect(connections).toHaveLength(0);
     await expect(createEnclavaProviderFetch(options(digest, teamKey, { not_after: 1 }))(`${origin}/v1/wallet/info`))
       .rejects.toMatchObject({ code: "ENCLAVA_POLICY_MISMATCH" });
+    // A release from an unpinned signer is not selected at all.
     await expect(createEnclavaProviderFetch(options(digest, nodeKey))(`${origin}/v1/wallet/info`))
-      .rejects.toMatchObject({ code: "ENCLAVA_IDENTITY_MISMATCH" });
-    expect(connections).toHaveLength(0);
+      .rejects.toMatchObject({ code: "ENCLAVA_POLICY_MISMATCH", message: expect.stringContaining("No signed kind-8428 release") });
+    // The proof fetch reaches TLS to learn the digest, but no paid request does.
+    expect(requests).toHaveLength(0);
   });
 
   it("never reaches TLS with the bundled verifier if the node tuple is missing", async () => {
     const config = options();
-    const { announcement: original, release } = config.resolveIdentity();
+    const { announcement: original, releases } = config.resolveIdentity();
     const announcement = finalizeEvent({ ...original, tags: original.tags.filter(t => t[0] !== "enclava-node-v1") }, nodeKey);
-    const providerFetch = createEnclavaProviderFetch({ ...config, resolveIdentity: () => ({ release, announcement }), appraiser: createBundledEnclavaAppraiser() });
+    const providerFetch = createEnclavaProviderFetch({ ...config, resolveIdentity: () => ({ announcement, releases }), appraiser: createBundledEnclavaAppraiser() });
     await expect(providerFetch(`${origin}/`, paid)).rejects.toMatchObject({
       code: "ENCLAVA_POLICY_MISMATCH", message: expect.stringContaining("enclava-node-v1"),
     });
     expect(connections).toHaveLength(0);
+  });
+
+  it("a descriptor may only select an approved release, never widen trust", async () => {
+    const unapproved = `sha256:${"b".repeat(64)}`;
+    // No release authorizes the digest the bundle claims.
+    const missing = createEnclavaProviderFetch(options());
+    proofDigest = unapproved;
+    await expect(missing(`${origin}/`, paid)).rejects.toMatchObject({
+      code: "ENCLAVA_POLICY_MISMATCH", message: expect.stringContaining("No signed kind-8428 release"),
+    });
+    expect(requests).toHaveLength(0);
+
+    // With a matching release, the composed policy pins the attested digest, so
+    // a descriptor that lies cannot widen what the verifier accepts.
+    appraiseHook = async input => {
+      const parsed = JSON.parse(input.policyJson);
+      expect(parsed.target.image_digests).toEqual([digest]);
+      return pass(input);
+    };
+    await (await createEnclavaProviderFetch(options())(`${origin}/`, paid)).text();
+    expect(requests).toHaveLength(1);
   });
 
   it("rejects an injected verifier's PASS when it omits the deployment identity check", async () => {
@@ -169,10 +198,10 @@ describe("Enclava attested fetch over loopback TLS", () => {
     expect(requests).toHaveLength(0);
   });
 
-  it("refuses an embedded policy override and does not open TLS", async () => {
+  it("refuses an embedded policy override and writes nothing paid", async () => {
     await expect(createEnclavaProviderFetch(options(digest, teamKey, { policy: { required_checks: [] } }))(`${origin}/`))
       .rejects.toMatchObject({ code: "ENCLAVA_POLICY_MISMATCH" });
-    expect(connections).toHaveLength(0);
+    expect(requests).toHaveLength(0);
   });
 
   it("rechecks not_after at the actual write, including on a cached PASS", async () => {
@@ -190,7 +219,9 @@ describe("Enclava attested fetch over loopback TLS", () => {
       expect(proofs).toHaveLength(1);
       expireAtWrite = true;
       await expect(providerFetch(`${origin}/second`, paid)).rejects.toMatchObject({ code: "ENCLAVA_POLICY_MISMATCH" });
-      expect(proofs).toHaveLength(1);
+      // Each request reads a fresh proof to learn the digest, but no second
+      // paid request is written.
+      expect(proofs).toHaveLength(2);
       expect(requests.map(r => r.path)).toEqual(["/first"]);
     } finally { vi.restoreAllMocks(); }
   });
@@ -262,7 +293,6 @@ describe("Enclava attested fetch over loopback TLS", () => {
       code: "ENCLAVA_CHANNEL_UNVERIFIED", cause: expect.objectContaining({ message: expect.stringContaining("headers budget") }),
     });
     expect(proofs).toHaveLength(1);
-    expect(bytes.get(connections[0])).toBeUndefined();
     expect(requests).toHaveLength(0);
   });
 
@@ -352,7 +382,6 @@ describe("Enclava attested fetch over loopback TLS", () => {
     finish.resolve();
     await rejected;
     expect(requests).toHaveLength(0);
-    expect(bytes.get(connections[0])).toBeUndefined();
   });
 
   it("keeps SSE alive after the headers budget and aborts the socket mid-stream", async () => {
@@ -397,7 +426,8 @@ describe("Enclava attested fetch over loopback TLS", () => {
 
   it("never reconnects when the appraised socket dies before write", async () => {
     appraiseHook = async input => {
-      const socket = connections[0];
+      // connections[0] is the proof fetch; the paid socket is the second.
+      const socket = connections[1]!;
       const closed = new Promise(resolve => socket.once("close", resolve));
       socket.destroy();
       await closed;
@@ -420,7 +450,7 @@ describe("Enclava attested fetch over loopback TLS", () => {
         return;
       }
       res.writeHead(200, { "content-type": ENCLAVA_PROOF_BUNDLE_MEDIA_TYPE });
-      res.end("proof fixture");
+      res.end(enclavaProofBundle(digest, origin));
     };
     const providerFetch = createEnclavaProviderFetch({ ...options(), ttlMs: 0 });
     const response = await providerFetch(`${origin}/v1/chat/completions`, paid);
@@ -444,7 +474,8 @@ describe("Enclava attested fetch over loopback TLS", () => {
     const continued = providerFetch(`${origin}/v1/chat/completions`, { ...paid, signal: second.signal });
     const stopping = expect(stopped).rejects.toThrow("caller cancelled");
     await started.promise;
-    await vi.waitFor(() => expect(connections).toHaveLength(3));
+    // One proof fetch and one paid socket per concurrent request.
+    await vi.waitFor(() => expect(connections).toHaveLength(4));
     first.abort(new Error("caller cancelled"));
     await stopping;
     finish.resolve();
@@ -452,9 +483,11 @@ describe("Enclava attested fetch over loopback TLS", () => {
     expect(requests).toHaveLength(1);
     // One appraisal for the request, one oracle probe at the end of the window.
     expect(appraiser).toHaveBeenCalledTimes(2);
-    expect(proofs).toHaveLength(1);
+    expect(proofs).toHaveLength(2);
     expect(await (await providerFetch(`${origin}/v1/chat/completions`, paid)).text()).toBe("provider response");
-    expect(proofs).toHaveLength(1);
+    // Each request reads a fresh proof for digest selection; the warm PASS is
+    // still reused, so no third appraisal.
+    expect(proofs).toHaveLength(3);
     expect(appraiser).toHaveBeenCalledTimes(2);
   });
 
@@ -466,7 +499,8 @@ describe("Enclava attested fetch over loopback TLS", () => {
         .rejects.toBeInstanceOf(ProviderPrewriteError);
     }
     expect(appraiser).toHaveBeenCalledTimes(1);
-    expect(proofs).toHaveLength(1);
+    // A fresh proof is read per request, but the failed appraisal is cached.
+    expect(proofs).toHaveLength(2);
     expect(requests).toHaveLength(0);
   });
 

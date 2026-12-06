@@ -1,84 +1,134 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import { finalizeEvent, getPublicKey } from "applesauce-core/helpers";
-import { verifyEnclavaIdentityPolicy } from "../../client/EnclavaIdentityPolicy";
-import { enclavaReleaseContent, nodeTag, testNode, testPlatform } from "../fixtures/enclavaAppraisal";
+import { buildEnclavaPolicyForDigest, verifyEnclavaListingClaim } from "../../client/EnclavaIdentityPolicy";
+import { isEnclavaPolicyError, resolveEnclavaRelease, verifyEnclavaListing } from "../../client/EnclavaRelease";
+import { enclavaReleaseContent, listingTag, nodeTag, testNode, testPlatform } from "../fixtures/enclavaAppraisal";
 
-const teamKey = new Uint8Array(32).fill(7), nodeKey = new Uint8Array(32).fill(8);
-const imageRepository = "ghcr.io/routstr/core", digest = `sha256:${"a".repeat(64)}`;
-const content = (extras: Record<string, unknown> = {}) => enclavaReleaseContent(`${imageRepository}@${digest}`, digest, extras);
-const sign = (raw = content()) => finalizeEvent({ kind: 8428, created_at: 1, tags: [], content: raw }, teamKey);
-const pin = { origin: "https://one.example", coordinate: `38421:${getPublicKey(nodeKey)}:n`,
-  releasePubkey: getPublicKey(teamKey), imageRepository };
-const list = (id: string, origin = pin.origin, key = nodeKey, tags: string[][] = [nodeTag(origin)]) => finalizeEvent({
-  kind: 38421, created_at: 1, tags: [["d", "n"], ["u", origin], ["attestation", "enclava-tee", origin, id], ...tags], content: "",
-}, key);
-function verify(raw: string, override = {}) {
-  const release = sign(raw);
-  return verifyEnclavaIdentityPolicy({ release, announcement: list(release.id) }, { ...pin, ...override });
-}
+/**
+ * A listing names the enclave, not a release. The client picks the release that
+ * authorizes the digest the enclave attests, so these tests cover tag shape,
+ * release selection and the policy composed from listing + release + SDK rules.
+ */
 
-describe("portable release preflight (stored signed events, no live appraisal)", () => {
-  it("two independent operators reference the same team release but pin different tenant claims", () => {
-    const release = sign();
-    const otherKey = new Uint8Array(32).fill(9), origin = "https://two.example";
-    const node = { organizationId: testNode.applicationId, applicationId: testNode.organizationId, orgKeyringSha256: "f".repeat(64) };
-    const first = verifyEnclavaIdentityPolicy({ announcement: list(release.id), release }, pin);
-    const other = verifyEnclavaIdentityPolicy({ announcement: list(release.id, origin, otherKey, [nodeTag(origin, node), nodeTag(pin.origin)]), release },
-      { ...pin, origin, coordinate: `38421:${getPublicKey(otherKey)}:n` });
-    expect(first.claim.releaseId).toBe(other.claim.releaseId);
-    const p = JSON.parse(first.policy), q = JSON.parse(other.policy);
-    expect(p.target).toMatchObject({ origins: [pin.origin], application_ids: [testNode.applicationId] });
-    expect(q.target).toMatchObject({ origins: [origin], organization_ids: [node.organizationId], application_ids: [node.applicationId] });
-    expect(q.trusted_org_keyring_sha256).toEqual([node.orgKeyringSha256]);
-    expect(q.target).not.toHaveProperty("deployment_ids");
-    for (const policy of [p, q]) {
-      expect(policy.target.image_digests).toEqual([digest]);
-      expect(policy.trusted_policy_signing_pubkeys).toEqual([testPlatform.policy_signing_pubkey]);
-    }
+const teamKey = new Uint8Array(32).fill(7), nodeKey = new Uint8Array(32).fill(8), otherKey = new Uint8Array(32).fill(9);
+const imageRepository = "ghcr.io/routstr/core";
+const digest = `sha256:${"a".repeat(64)}`;
+const otherDigest = `sha256:${"b".repeat(64)}`;
+const releasePubkey = getPublicKey(teamKey);
+
+const release = (imageDigest = digest, extras: Record<string, unknown> = {}, created_at = 1, key = teamKey) =>
+  finalizeEvent({ kind: 8428, created_at, tags: [],
+    content: enclavaReleaseContent(`${imageRepository}@${imageDigest}`, imageDigest, extras) }, key);
+
+const listing = (origin = "https://one.example", key = nodeKey, tags: string[][] = [nodeTag(origin)], attestation = listingTag(origin)) =>
+  finalizeEvent({ kind: 38421, created_at: 1, tags: [["d", "n"], ["u", origin], ...tags, attestation], content: "" }, key);
+
+const pin = { origin: "https://one.example", coordinate: `38421:${getPublicKey(nodeKey)}:n`, releasePubkey, imageRepository };
+const resolve = (releases: ReturnType<typeof release>[], imageDigest = digest, now?: () => number) =>
+  resolveEnclavaRelease({ releases, releasePubkey, imageRepository, imageDigest, ...(now ? { now } : {}) });
+
+describe("listing attestation tag", () => {
+  it("accepts exactly the 3-element enclave tag for the selected origin", () => {
+    const claim = verifyEnclavaListingClaim(listing(), pin);
+    expect(claim).toMatchObject({ origin: pin.origin, coordinate: pin.coordinate, ...testNode });
+    expect(claim).not.toHaveProperty("releaseId");
   });
 
-  it("rejects missing, duplicate, malformed and cross-origin node claims", () => {
-    const release = sign(), tag = nodeTag(pin.origin);
-    for (const tags of [[], [tag, tag], [tag.slice(0, 4)], [[...tag, "extra"]], [nodeTag(pin.origin + "/")],
-      [nodeTag("https://other.example")], [nodeTag(pin.origin, { ...testNode, organizationId: "org" })],
-      [nodeTag(pin.origin, { ...testNode, applicationId: "app" })], [nodeTag(pin.origin, { ...testNode, orgKeyringSha256: "A".repeat(64) })]]) {
-      expect(() => verifyEnclavaIdentityPolicy({ release, announcement: list(release.id, pin.origin, nodeKey, tags) }, pin)).toThrow(/enclava-node-v1/);
-    }
+  it("rejects the legacy 4-element tag that named a release id", () => {
+    const event = listing("https://one.example", nodeKey, [nodeTag("https://one.example")],
+      ["attestation", "enclava-tee", "https://one.example", "c".repeat(64)]);
+    expect(() => verifyEnclavaListing(event, pin.coordinate, pin.origin)).toThrow(/Legacy 4-element attestation tag/);
   });
 
-  it("requires exact signed listing, reference, release signer and repository", () => {
-    const release = sign(), announcement = list(release.id);
-    expect(() => verify(content(), { coordinate: `38421:${pin.releasePubkey}:n` })).toThrow(/coordinate/);
-    expect(() => verify(content(), { releasePubkey: getPublicKey(nodeKey) })).toThrow(/signer/);
-    expect(() => verify(content(), { imageRepository: "ghcr.io/not/core" })).toThrow(/repository/);
-    expect(() => verifyEnclavaIdentityPolicy({ release, announcement: list("f".repeat(64)) }, pin)).toThrow(/referenced/);
-    expect(() => verifyEnclavaIdentityPolicy({ release, announcement: { ...announcement, tags: [...announcement.tags, ["other"]] } }, pin)).toThrow(/signature/);
-    expect(() => verify(content(), { origin: "https://other.example" })).toThrow(/origin/);
+  it("rejects a missing, duplicated or foreign-origin tag", () => {
+    const none = finalizeEvent({ kind: 38421, created_at: 1, content: "",
+      tags: [["d", "n"], ["u", pin.origin], nodeTag(pin.origin)] }, nodeKey);
+    expect(() => verifyEnclavaListing(none, pin.coordinate, pin.origin)).toThrow(/exactly one/);
+    const twice = finalizeEvent({ kind: 38421, created_at: 1, content: "",
+      tags: [["d", "n"], ["u", pin.origin], nodeTag(pin.origin), listingTag(pin.origin), listingTag(pin.origin)] }, nodeKey);
+    expect(() => verifyEnclavaListing(twice, pin.coordinate, pin.origin)).toThrow(/exactly one/);
+    const foreign = listing("https://one.example", nodeKey, [nodeTag("https://one.example")], listingTag("https://other.example"));
+    expect(() => verifyEnclavaListing(foreign, pin.coordinate, pin.origin)).toThrow(/exactly one/);
+  });
+});
+
+describe("release resolution by attested digest", () => {
+  it("selects the release whose signed digest matches, independent of creation order", () => {
+    const first = release(otherDigest, {}, 1);
+    const second = release(digest, {}, 2);
+    expect(resolve([first, second]).event.id).toBe(second.id);
   });
 
-  it("requires v2 signed platform and exact CI provenance (no v1 or proof-derived fallbacks)", () => {
-    expect(() => verify(content({ schema: "routstr.enclava-image-release.v1", platform: undefined }))).toThrow(/v2/);
-    for (const platform of [null, {}, { ...testPlatform, provenance_builder_id: undefined },
-      { ...testPlatform, runtime_class: "*" }, { ...testPlatform, trusted_org_keyring_sha256: ["1".repeat(64)] }]) {
-      expect(() => verify(content({ platform }))).toThrow(/platform/);
-    }
-    expect(() => verify(content({ policy: { required_checks: [] } }))).toThrow(/Unknown release field/);
-    expect(() => verify(content({ not_after: 123 }).replace('"not_after":123', '"not_after":123,"not_afte\\u0072":123'))).toThrow(/ambiguous/);
-    expect(() => verify(content().replace('"platform":{', '"platform":{"runtime_class":"other",'))).toThrow(/ambiguous/);
+  it("prefers the newest matching release", () => {
+    const older = release(digest, {}, 10);
+    const newer = release(digest, { not_after: 253402300799 }, 20);
+    expect(resolve([older, newer]).event.id).toBe(newer.id);
   });
 
-  it("rejects unsafe expiry formats; at the signed second (not one second later) the release is unusable", () => {
-    const now = 1_800_000_000;
-    const clock = vi.spyOn(Date, "now").mockReturnValue((now - 1) * 1000 + 999);
-    try {
-      expect(verify(content({ not_after: now })).imageDigest).toBe(digest);
-      clock.mockReturnValue(now * 1000);
-      expect(() => verify(content({ not_after: now }))).toThrow(/expired/);
-      for (const token of ['"1800000001"', "1800000001.00000000001", "1.8e9", "true", "null", "-1", "1800000000000", "9007199254740993"]) {
-        expect(() => verify(content({ not_after: now }).replace(`"not_after":${now}`, `"not_after":${token}`))).toThrow(/not_after/);
+  it("breaks an identical created_at by the lowest event id, deterministically", () => {
+    const one = release(digest, {}, 5);
+    const two = release(digest, { not_after: 253402300799 }, 5);
+    const lowest = [one, two].sort((a, b) => (a.id < b.id ? -1 : 1))[0]!;
+    expect(resolve([one, two]).event.id).toBe(lowest.id);
+    expect(resolve([two, one]).event.id).toBe(lowest.id);
+  });
+
+  it("ignores an expired release and falls back to a live one", () => {
+    const now = () => 1_000_000_000; // ms; not_after is Unix seconds
+    const expired = release(digest, { not_after: 999_999 }, 20);
+    const live = release(digest, {}, 10);
+    expect(resolve([expired, live], digest, now).event.id).toBe(live.id);
+  });
+
+  it("fails closed with a typed error when nothing matches the attested digest", () => {
+    for (const releases of [[], [release(otherDigest)], [release(digest, {}, 1, otherKey)]]) {
+      try {
+        resolve(releases);
+        throw new Error("expected resolution to fail");
+      } catch (error) {
+        expect(isEnclavaPolicyError(error)).toBe(true);
+        expect((error as { code?: string }).code).toBe("ENCLAVA_RELEASE_NOT_FOUND");
+        expect((error as Error).message).toBe(
+          `No signed kind-8428 release from the pinned signer matches the attested image digest ${digest}`);
       }
-      expect(verify(content()).imageDigest).toBe(digest);
-    } finally { clock.mockRestore(); }
+    }
+  });
+});
+
+describe("composed verifier policy", () => {
+  const composed = (imageDigest = digest, claimOrigin = pin.origin) => {
+    const claim = verifyEnclavaListingClaim(listing(claimOrigin), { coordinate: pin.coordinate, origin: claimOrigin });
+    const resolved = resolve([release(imageDigest)], imageDigest);
+    return { claim, ...buildEnclavaPolicyForDigest(claim, resolved.imageDigest, resolved.platform) };
+  };
+
+  it("pins the selected digest, platform profile and node claim", () => {
+    const { policy } = composed();
+    const parsed = JSON.parse(policy);
+    expect(parsed.target).toMatchObject({
+      origins: [pin.origin], image_digests: [digest], application_ids: [testNode.applicationId],
+      runtime_classes: [testPlatform.runtime_class], platform_release_versions: [testPlatform.platform_release_version],
+    });
+    expect(parsed.trusted_org_keyring_sha256).toEqual([testNode.orgKeyringSha256]);
+    expect(parsed.trusted_policy_signing_pubkeys).toEqual([testPlatform.policy_signing_pubkey]);
+    expect(parsed.transport.require_tls_channel_spki).toBe(true);
+    // The u64 mask survives as literal digits, not a rounded double.
+    expect(policy).toContain('"guest_policy_mask":18446744073709551615');
   });
 
+  it("two nodes, same release, different listings: tenancy comes from the listing", () => {
+    const origin = "https://two.example";
+    const node = { organizationId: testNode.applicationId, applicationId: testNode.organizationId, orgKeyringSha256: "f".repeat(64) };
+    const shared = release();
+    const first = composed();
+    const secondClaim = verifyEnclavaListingClaim(
+      listing(origin, otherKey, [nodeTag(origin, node)]), { coordinate: `38421:${getPublicKey(otherKey)}:n`, origin });
+    const second = buildEnclavaPolicyForDigest(secondClaim, digest, resolve([shared]).platform);
+    const p = JSON.parse(first.policy), q = JSON.parse(second.policy);
+    expect(p.target.origins).toEqual([pin.origin]);
+    expect(q.target.origins).toEqual([origin]);
+    expect(q.target.application_ids).toEqual([node.applicationId]);
+    expect(q.trusted_org_keyring_sha256).toEqual([node.orgKeyringSha256]);
+    expect(p.target.image_digests).toEqual(q.target.image_digests);
+  });
 });

@@ -25,7 +25,7 @@ import {
 import { RoutstrClient, createStorageAdapterFromStore, createMemoryUsageTrackingDriver } from "@routstr/sdk";
 import { createEnclavaTransport as createNodeTransport } from "@routstr/sdk/node";
 import { createNodeEnclavaAppraiser, type EnclavaProviderConfig } from "../../client/NodeEnclavaTransport";
-import { nodeTag, enclavaReleaseContent, enclavaTestPolicy, passEnclavaTestAppraisal as pass } from "../fixtures/enclavaAppraisal";
+import { enclavaProofBundle, listingTag, nodeTag, enclavaReleaseContent, enclavaTestPolicy, passEnclavaTestAppraisal as pass } from "../fixtures/enclavaAppraisal";
 import { ENCLAVA_TEST_TLS_CERT as cert, ENCLAVA_TEST_TLS_KEY as key } from "../fixtures/enclavaTls";
 
 /**
@@ -99,7 +99,7 @@ describe("Enclava attested transport on Bun", () => {
     appraiseHook = undefined;
     replyProof = res => {
       res.writeHead(200, { "content-type": ENCLAVA_PROOF_BUNDLE_MEDIA_TYPE });
-      res.end("proof fixture");
+      res.end(enclavaProofBundle(digest, origin));
     };
     reply = res => {
       res.writeHead(200, "provider status", { "x-routstr-request-id": "wallet-id" });
@@ -149,7 +149,7 @@ describe("Enclava attested transport on Bun", () => {
       content: enclavaReleaseContent(`${imageRepository}@${digest}`, digest),
     }, teamKey);
     const announcement = finalizeEvent({ kind: 38421, created_at: 1, content: "", tags: [
-      ["d", "test"], ["u", origin], nodeTag(origin), ["attestation", "enclava-tee", origin, release.id],
+      ["d", "test"], ["u", origin], nodeTag(origin), listingTag(origin),
     ] }, nodeKey);
     const nodePubkey = getPublicKey(nodeKey);
     const review = finalizeEvent({ kind: 38425, created_at: 1, content: "", tags: [
@@ -198,12 +198,14 @@ describe("Enclava attested transport on Bun", () => {
     let paidBytesBeforeAppraisal: number | undefined;
 
     appraiseHook = async input => {
-      paidBytesBeforeAppraisal = bytes.get(connections[0]);
+      // The proof is read first; the newest connection is the paid socket.
+      const paidSocket = connections.at(-1)!;
+      paidBytesBeforeAppraisal = bytes.get(paidSocket);
       expect(input.context.observed_channel_spki_sha256).toBe(expectedSpki);
       expect(input.context.challenge_nonce).toBe(Buffer.from(proofs[0].nonce, "base64url").toString("hex"));
-      expect(new TextDecoder().decode(input.bundle)).toBe("proof fixture");
-      // The proof must not travel on the connection that will carry the prompt.
-      expect(proofs[0].socket).not.toBe(connections[0]);
+      expect(input.bundle).toEqual(enclavaProofBundle(digest, origin));
+      // The proof never travels on the connection that carries the prompt.
+      expect(proofs[0].socket).not.toBe(paidSocket);
       return pass(input);
     };
 
@@ -217,11 +219,11 @@ describe("Enclava attested transport on Bun", () => {
     expect(requests).toHaveLength(1);
     expect(requests[0]).toMatchObject({ path: "/v1/chat/completions", body: paid.body });
     expect(requests[0].headers).toMatchObject(paid.headers);
-    expect(requests[0].socket).toBe(connections[0]);
+    expect(requests[0].socket).toBe(connections[1]);
     expect(connections).toHaveLength(2);
     expect((response as RoutstrResponse).attestation).toEqual({
       channel_spki_sha256: expectedSpki,
-      bundle_sha256: await enclavaSha256Hex(new TextEncoder().encode("proof fixture")),
+      bundle_sha256: await enclavaSha256Hex(enclavaProofBundle(digest, origin)),
       policy_sha256: await enclavaSha256Hex(new TextEncoder().encode(policy)),
       release_id: releaseId, listing_id: listingId,
     });
@@ -258,7 +260,7 @@ describe("Enclava attested transport on Bun", () => {
     await response.finalize?.();
     const expected = {
       channel_spki_sha256: await spkiSha256FromPeerCertificate(new X509Certificate(cert)),
-      bundle_sha256: await enclavaSha256Hex(new TextEncoder().encode("proof fixture")),
+      bundle_sha256: await enclavaSha256Hex(enclavaProofBundle(digest, origin)),
       policy_sha256: await enclavaSha256Hex(new TextEncoder().encode(policy)),
       release_id: releaseId, listing_id: listingId,
     };

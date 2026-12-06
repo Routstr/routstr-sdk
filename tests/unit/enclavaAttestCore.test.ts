@@ -272,33 +272,41 @@ describe("attestEnclavaProvider", () => {
     expect(fetchImpl).toHaveBeenCalledTimes(2);
   });
 
-  it("scopes a warm PASS to the signed listing and release that authorized it", async () => {
+  it("scopes a warm PASS to the signed listing that admitted the request", async () => {
     const { appraiser } = countingAppraiser();
     const fetchImpl = bundleFetch();
     const base = { origin: ORIGIN, policy: POLICY, appraiser, fetchImpl, ttlMs: 10_000,
-      listingId: "a".repeat(64), releaseId: "b".repeat(64) };
+      listingId: "a".repeat(64) };
     await attestEnclavaProvider(base);
     await attestEnclavaProvider(base);
     expect(fetchImpl).toHaveBeenCalledTimes(1);
 
-    // A re-signed release with identical content is a new authorization: its
-    // evidence must not inherit the previous bundle hash.
-    await attestEnclavaProvider({ ...base, releaseId: "c".repeat(64) });
-    expect(fetchImpl).toHaveBeenCalledTimes(2);
-    // Same for a new listing that names the same release.
+    // A re-signed listing is a new admission decision and must not inherit the
+    // previous bundle evidence. The release is not part of the scope: it is
+    // resolved from the attested digest, and the policy hash covers it.
     await attestEnclavaProvider({ ...base, listingId: "d".repeat(64) });
-    expect(fetchImpl).toHaveBeenCalledTimes(3);
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
   });
 
-  it("only returns an audit lookup for the same signed listing and release", async () => {
+  it("only returns an audit lookup for the same signed listing", async () => {
     const { appraiser } = countingAppraiser();
     const options = { origin: ORIGIN, policy: POLICY, appraiser, fetchImpl: bundleFetch(),
-      ttlMs: 10_000, listingId: "a".repeat(64), releaseId: "b".repeat(64) };
+      ttlMs: 10_000, listingId: "a".repeat(64) };
     await attestEnclavaProvider(options);
-    const context = { appraiser, fetchImpl: options.fetchImpl, listingId: options.listingId, releaseId: options.releaseId };
+    const context = { appraiser, fetchImpl: options.fetchImpl, listingId: options.listingId };
     expect(await getCachedEnclavaAttestation(ORIGIN, POLICY, context)).toBeDefined();
-    expect(await getCachedEnclavaAttestation(ORIGIN, POLICY, { ...context, releaseId: "c".repeat(64) })).toBeUndefined();
     expect(await getCachedEnclavaAttestation(ORIGIN, POLICY, { ...context, listingId: "d".repeat(64) })).toBeUndefined();
+  });
+
+  it("appraises caller-supplied bundle bytes instead of fetching again", async () => {
+    const { appraiser, calls } = countingAppraiser();
+    const fetchImpl = bundleFetch();
+    const bundle = bundleBytes(72);
+    const nonce = generateEnclavaNonce();
+    await attestEnclavaProvider({ origin: ORIGIN, policy: POLICY, appraiser, fetchImpl,
+      proofBundle: { bundle, nonce, challengeNonce: Buffer.from(nonce, "base64url").toString("hex") } });
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(calls[0]?.bundle).toEqual(bundle);
   });
 
   it("caches a PASS only when the expiry probe at the end of the window also passes", async () => {
