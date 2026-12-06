@@ -8,8 +8,14 @@ export const testPlatform = {
   policy_signing_pubkey: "4".repeat(64),
   provenance_builder_id: "https://github.com/Routstr/routstr-core/actions/runs/1234/attempts/1",
 };
+export const testNode = {
+  organizationId: "00000000-0000-4000-8000-000000000001", applicationId: "00000000-0000-4000-8000-000000000002",
+  orgKeyringSha256: "c".repeat(64),
+};
+export const nodeTag = (origin: string, node = testNode) =>
+  ["enclava-node-v1", origin, node.organizationId, node.applicationId, node.orgKeyringSha256];
 export const enclavaTestPolicy = (imageDigest: string, origin = "https://enclava.example") =>
-  buildEnclavaVerifierPolicy({ imageDigest, origin, platform: testPlatform });
+  buildEnclavaVerifierPolicy({ imageDigest, origin, platform: testPlatform, ...testNode });
 
 export const enclavaReleaseContent = (image: string, imageDigest: string, extras: Record<string, unknown> = {}) => JSON.stringify({
   schema: "routstr.enclava-image-release.v2", scheme: "enclava-tee", image, image_digest: imageDigest,

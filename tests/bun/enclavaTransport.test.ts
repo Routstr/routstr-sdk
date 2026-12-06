@@ -25,7 +25,7 @@ import {
 import { RoutstrClient, createStorageAdapterFromStore, createMemoryUsageTrackingDriver } from "@routstr/sdk";
 import { createEnclavaTransport as createNodeTransport } from "@routstr/sdk/node";
 import { createNodeEnclavaAppraiser, type EnclavaProviderConfig } from "../../client/NodeEnclavaTransport";
-import { enclavaReleaseContent, enclavaTestPolicy, passEnclavaTestAppraisal as pass } from "../fixtures/enclavaAppraisal";
+import { nodeTag, enclavaReleaseContent, enclavaTestPolicy, passEnclavaTestAppraisal as pass } from "../fixtures/enclavaAppraisal";
 import { ENCLAVA_TEST_TLS_CERT as cert, ENCLAVA_TEST_TLS_KEY as key } from "../fixtures/enclavaTls";
 
 /**
@@ -149,7 +149,7 @@ describe("Enclava attested transport on Bun", () => {
       content: enclavaReleaseContent(`${imageRepository}@${digest}`, digest),
     }, teamKey);
     const announcement = finalizeEvent({ kind: 38421, created_at: 1, content: "", tags: [
-      ["d", "test"], ["u", origin], ["attestation", "enclava-tee", origin, release.id],
+      ["d", "test"], ["u", origin], nodeTag(origin), ["attestation", "enclava-tee", origin, release.id],
     ] }, nodeKey);
     const nodePubkey = getPublicKey(nodeKey);
     const review = finalizeEvent({ kind: 38425, created_at: 1, content: "", tags: [

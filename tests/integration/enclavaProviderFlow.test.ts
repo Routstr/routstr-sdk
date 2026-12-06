@@ -12,7 +12,7 @@ import { createEnclavaTransport, ModelManager, RoutstrClient } from "../../node"
 import { createDiscoveryAdapterFromStore, createMemoryDriver, createSdkStore, createStorageAdapterFromStore } from "../../storage";
 import { createMemoryUsageTrackingDriver } from "../../storage/usageTracking/memory";
 import type { WalletAdapter } from "../../wallet/interfaces";
-import { enclavaReleaseContent, enclavaTestPolicy, passEnclavaTestAppraisal } from "../fixtures/enclavaAppraisal";
+import { nodeTag, enclavaReleaseContent, enclavaTestPolicy, passEnclavaTestAppraisal } from "../fixtures/enclavaAppraisal";
 import { ENCLAVA_TEST_TLS_CERT as cert, ENCLAVA_TEST_TLS_KEY as key } from "../fixtures/enclavaTls";
 
 const relay = vi.hoisted(() => ({ events: [] as NostrEvent[], filters: [] as Filter[] }));
@@ -116,7 +116,7 @@ async function setup(failProof?: number, refreshOnProof?: number, ttlMs = 30_000
   }, releaseKey);
   eventStore.add(release);
   const announcement = finalizeEvent({ kind: 38421, created_at, content: "", tags: [
-    ["d", "loopback"], ["u", origin], ["attestation", "enclava-tee", origin, release.id],
+    ["d", "loopback"], ["u", origin], nodeTag(origin), ["attestation", "enclava-tee", origin, release.id],
   ] }, providerKey);
   eventStore.add(announcement);
   eventStore.add(finalizeEvent({ kind: 38425, created_at, content: "", tags: [

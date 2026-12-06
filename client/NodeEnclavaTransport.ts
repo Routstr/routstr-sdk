@@ -308,10 +308,11 @@ export function createEnclavaProviderFetch(config: EnclavaProviderConfig): Provi
       identity = resolveIdentity();
     } catch (error) {
       if (isProviderPrewriteError(error)) throw error;
+      if (isEnclavaPolicyError(error)) throw new EnclavaProviderPrewriteError("ENCLAVA_POLICY_MISMATCH", error.message, error);
       throw new EnclavaProviderPrewriteError("ENCLAVA_IDENTITY_UNAVAILABLE", "No admitted Enclava identity in discovery", error);
     }
     try {
-      return verifyEnclavaIdentityPolicy(identity, { coordinate, origin, releasePubkey, imageRepository, appraiser });
+      return verifyEnclavaIdentityPolicy(identity, { coordinate, origin, releasePubkey, imageRepository });
     } catch (error) {
       throw new EnclavaProviderPrewriteError(
         isEnclavaPolicyError(error) ? "ENCLAVA_POLICY_MISMATCH" : "ENCLAVA_IDENTITY_MISMATCH",

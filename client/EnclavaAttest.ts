@@ -118,11 +118,9 @@ export interface EnclavaAppraiseInput {
  * Something that turns a bundle + policy into an appraisal. Async to allow the
  * wasm call, a CLI subprocess, or a remote appraiser service.
  */
-export interface EnclavaAppraiser {
-  (input: EnclavaAppraiseInput): Promise<EnclavaAppraisal> | EnclavaAppraisal;
-  /** A known-incompatible verifier cannot be used to route portable image releases. */
-  readonly portablePolicyUnsupported?: string;
-}
+export type EnclavaAppraiser = (
+  input: EnclavaAppraiseInput
+) => Promise<EnclavaAppraisal> | EnclavaAppraisal;
 
 export type EnclavaAttestationErrorCode =
   | "ENCLAVA_ORIGIN_INVALID"
@@ -1021,7 +1019,7 @@ let bundled: Promise<EnclavaAppraiser> | undefined;
 
 /** Use only the SDK's pinned verifier; never consult environment or provider input. */
 export function createBundledEnclavaAppraiser(): EnclavaAppraiser {
-  const appraise: EnclavaAppraiser = async input => {
+  return async input => {
     bundled ??= import("#enclava-verifier").then(createModuleEnclavaAppraiser).catch(cause => {
       bundled = undefined;
       throw new EnclavaAttestationError("ENCLAVA_VERIFIER_UNAVAILABLE",
@@ -1029,9 +1027,6 @@ export function createBundledEnclavaAppraiser(): EnclavaAppraiser {
     });
     return (await bundled)(input);
   };
-  return Object.defineProperty(appraise, "portablePolicyUnsupported", { value:
-    "Bundled Enclava verifier v0.1.22 requires per-organization keyring trust and cannot verify portable image releases. " +
-    "A reviewed verifier with operator-independent platform authorization is required; do not pin a node-supplied keyring." });
 }
 
 /** Use an explicit module, then the host environment override, otherwise the bundled verifier. */

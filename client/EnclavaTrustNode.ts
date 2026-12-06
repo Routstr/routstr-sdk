@@ -23,6 +23,7 @@ function makeIdentityReader(manager: ModelManager, pin: EnclavaProviderPin) {
     try {
       identity = manager.readEnclavaIdentity(coordinate, origin);
     } catch (cause) {
+      if (isEnclavaPolicyError(cause)) throw new EnclavaProviderPrewriteError("ENCLAVA_POLICY_MISMATCH", `Enclava policy for ${origin}: ${cause.message}`, cause);
       throw new EnclavaProviderPrewriteError("ENCLAVA_IDENTITY_UNAVAILABLE", `Enclava identity is not ready for ${origin}`, cause);
     }
     try {

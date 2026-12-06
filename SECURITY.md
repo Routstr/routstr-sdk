@@ -22,24 +22,26 @@ We will acknowledge your report and coordinate remediation and disclosure with y
 
 Security fixes are provided for the latest released version.
 
-## Enclava attestation trust model (proposed portable v2 release)
+## Enclava attestation trust model (v2 image release)
 
 - The independently pinned Routstr release key authorizes one image and its
   `platform` values (measurement, platform version, runtime, sidecars, platform
   signer and exact CI provenance). Compromise of this key can approve a harmful
   image/platform; the signed node listing must still reference that release.
-- The node operator signs the origin and release reference in `38421`, not the
-  hardware floor. No per-org keyring, app or deployment identity is required or
-  trusted. This design proves a release on a channel, **not tenant continuity**.
+- The pinned node operator signs the origin, release reference and its Enclava
+  org UUID, app UUID and org keyring fingerprint in `38421`. These three
+  tenant-specific inputs enforce **consistency with that operator’s listing**,
+  not an independent endorsement of a tenant by the Routstr team. A compromised
+  operator key can change its own listing/tenant selection but cannot change
+  the platform signer, image or hardware floor. Deployment IDs are not pinned.
 - The SDK owns AMD and Sigstore trust roots, the TCB floor, guest policy
   (DEBUG off), revocation freshness, workflow identity, checks, and TLS
   binding. The live node cannot supply expectations.
 - A signed `not_after` is an exclusive Unix-second deadline checked again
   before request bytes are sent, including cache hits. It limits stale-release
   exposure but does not revoke a listing before expiry or defeat clock rollback.
-- **Blocker:** bundled v0.1.22 requires a trusted org keyring and cannot
-  establish operator-independent platform authorization. Portable routing
-  refuses it. An updated independently reviewed verifier is required; never
-  derive a trusted org keyring from the node to make an appraisal pass.
+- The existing v0.1.22 verifier receives `enclava-trust-policy-v1`; there is no
+  custom verifier schema or new check name. Never take the expected keyring or
+  expected platform signer from live evidence, and never treat readiness as PASS.
 
 See the [publisher contract and verifier requirements](README.md#portable-release-contract-one-team-signature-many-node-operators).

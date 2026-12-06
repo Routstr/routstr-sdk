@@ -7,7 +7,7 @@ import { isProviderPrewriteError } from "../../client/ProviderFetch";
 import { noopLogger } from "../../core/types";
 import { checkEnclavaPinIdentity, createEnclavaTransport, ModelManager, type EnclavaProviderPin } from "../../node";
 import { createBundledEnclavaAppraiser } from "../../client/EnclavaAttest";
-import { enclavaReleaseContent } from "../fixtures/enclavaAppraisal";
+import { nodeTag, enclavaReleaseContent } from "../fixtures/enclavaAppraisal";
 import { createDiscoveryAdapterFromStore, createMemoryDriver, createSdkStore, createStorageAdapterFromStore } from "../../storage";
 import type { WalletAdapter } from "../../wallet/interfaces";
 
@@ -36,7 +36,7 @@ const release = (imageDigest = digest, signer = releaseSigner, created_at = now,
   content: enclavaReleaseContent(`${imageRepository}@${imageDigest}`, imageDigest, extras),
 }, signer);
 const announce = (reference: NostrEvent, created_at = now) => finalizeEvent({
-  kind: 38421, created_at, tags: [["d", "test-node"], ["u", origin], ["attestation", "enclava-tee", origin, reference.id]],
+  kind: 38421, created_at, tags: [["d", "test-node"], ["u", origin], nodeTag(origin), ["attestation", "enclava-tee", origin, reference.id]],
   content: "",
 }, author);
 const review = (node: Uint8Array, label = "lgtm", created_at = now) => finalizeEvent({
@@ -90,13 +90,23 @@ describe("Enclava discovery/client identity", () => {
     expect(relay.queries).toEqual([]);
   });
 
-  it("reports bundled-verifier incompatibility on stored v2 identity, without a socket or proof", async () => {
+  it("accepts a complete signed v2 release/listing at bundled-verifier readiness without appraising", async () => {
     const signedRelease = release();
     const { manager } = await setup([signedRelease, announce(signedRelease), review(author)]);
     expect(checkEnclavaPinIdentity(manager, { ...pin, appraiser: createBundledEnclavaAppraiser() })).toMatchObject({
-      ok: false, code: "ENCLAVA_POLICY_MISMATCH", reason: expect.stringContaining("v0.1.22 requires per-organization keyring"),
+      ok: true, imageDigest: digest,
     });
     expect(relay.queries).toEqual([]);
+  });
+
+  it("reports an actionable policy mismatch when the admitted listing lacks its signed node tuple", async () => {
+    const signedRelease = release();
+    const original = announce(signedRelease);
+    const staleListing = finalizeEvent({ ...original, tags: original.tags.filter(tag => tag[0] !== "enclava-node-v1") }, author);
+    const { manager } = await setup([signedRelease, staleListing, review(author)]);
+    expect(checkEnclavaPinIdentity(manager, pin)).toMatchObject({
+      ok: false, code: "ENCLAVA_POLICY_MISMATCH", reason: expect.stringContaining("enclava-node-v1"),
+    });
   });
 
   it("returns a policy reason instead of throwing for a legacy release", async () => {

@@ -1,6 +1,7 @@
 import { verifyEvent, type NostrEvent } from "applesauce-core/helpers";
 
 const HEX_ID = /^[0-9a-f]{64}$/;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const DIGEST = /^sha256:[0-9a-f]{64}$/;
 const REPOSITORY = /^ghcr\.io\/[a-z0-9]+(?:[._-][a-z0-9]+)*(?:\/[a-z0-9]+(?:[._-][a-z0-9]+)*)+$/;
 export const ENCLAVA_RELEASE_KIND = 8428;
@@ -31,6 +32,9 @@ export function validatePinIdentity(pin: { origin: string; coordinate: string; r
 export interface EnclavaListingClaim {
   readonly coordinate: string;
   readonly announcementId: string;
+  readonly organizationId: string;
+  readonly applicationId: string;
+  readonly orgKeyringSha256: string;
   readonly origin: string;
   readonly releaseId: string;
 }
@@ -66,7 +70,18 @@ export function verifyEnclavaListing(
   if (claims.length !== 1 || claims[0].length !== 4 || claims[0][1] !== "enclava-tee" || !HEX_ID.test(claims[0][3])) {
     throw new Error("Expected one Enclava release reference for the selected origin");
   }
-  return { coordinate: expectedCoordinate, announcementId: event.id, origin, releaseId: claims[0][3] };
+  // This is the operator's statement about its node, not an endorsement of
+  // the tenant by the release signer. Only use the selected origin's tuple.
+  const tuples = event.tags.filter(tag => tag[0] === "enclava-node-v1" && tag[1] === origin);
+  if (tuples.length !== 1 || tuples[0].length !== 5) {
+    throw new EnclavaPolicyError(`Expected exactly one 5-element enclava-node-v1 tag for ${origin}`);
+  }
+  const [, , organizationId, applicationId, orgKeyringSha256] = tuples[0];
+  if (!UUID.test(organizationId) || !UUID.test(applicationId) || !HEX_ID.test(orgKeyringSha256)) {
+    throw new EnclavaPolicyError("enclava-node-v1 requires canonical lowercase org/app UUIDs and a lowercase SHA-256 keyring fingerprint");
+  }
+  return { coordinate: expectedCoordinate, announcementId: event.id, origin, releaseId: claims[0][3],
+    organizationId, applicationId, orgKeyringSha256 };
 }
 
 // The v2 wire object contains only strings and objects, apart from

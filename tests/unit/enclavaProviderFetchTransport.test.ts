@@ -12,7 +12,7 @@ import { createDeadlineHandle } from "../../client/deadlines";
 import { ProviderDeadlineError, ProviderPrewriteError } from "../../client/ProviderFetch";
 import { ENCLAVA_TEST_TLS_CERT as cert, ENCLAVA_TEST_TLS_KEY as key } from "../fixtures/enclavaTls";
 
-import { enclavaReleaseContent, enclavaTestPolicy, passEnclavaTestAppraisal as pass } from "../fixtures/enclavaAppraisal";
+import { nodeTag, enclavaReleaseContent, enclavaTestPolicy, passEnclavaTestAppraisal as pass } from "../fixtures/enclavaAppraisal";
 
 const nodeKey = new Uint8Array(32).fill(1);
 const teamKey = new Uint8Array(32).fill(2);
@@ -90,7 +90,7 @@ describe("Enclava attested fetch over loopback TLS", () => {
       content: enclavaReleaseContent(`${imageRepository}@${imageDigest}`, imageDigest, extras),
     }, signer);
     const announcement = finalizeEvent({ kind: 38421, created_at: 1, content: "", tags: [
-      ["d", "test"], ["u", origin], ["attestation", "enclava-tee", origin, release.id],
+      ["d", "test"], ["u", origin], nodeTag(origin), ["attestation", "enclava-tee", origin, release.id],
     ] }, nodeKey);
     return { coordinate, origin, imageRepository, releasePubkey: getPublicKey(teamKey), ca: cert, releaseId: release.id,
       appraiser: input => (appraiseHook ?? pass)(input), resolveIdentity: () => ({ announcement, release }) };
@@ -148,18 +148,21 @@ describe("Enclava attested fetch over loopback TLS", () => {
     expect(connections).toHaveLength(0);
   });
 
-  it("fails closed with an actionable error before any proof fetch using the bundled verifier", async () => {
-    const providerFetch = createEnclavaProviderFetch({ ...options(), appraiser: createBundledEnclavaAppraiser() });
+  it("never reaches TLS with the bundled verifier if the node tuple is missing", async () => {
+    const config = options();
+    const { announcement: original, release } = config.resolveIdentity();
+    const announcement = finalizeEvent({ ...original, tags: original.tags.filter(t => t[0] !== "enclava-node-v1") }, nodeKey);
+    const providerFetch = createEnclavaProviderFetch({ ...config, resolveIdentity: () => ({ release, announcement }), appraiser: createBundledEnclavaAppraiser() });
     await expect(providerFetch(`${origin}/`, paid)).rejects.toMatchObject({
-      code: "ENCLAVA_POLICY_MISMATCH", message: expect.stringContaining("v0.1.22 requires per-organization keyring"),
+      code: "ENCLAVA_POLICY_MISMATCH", message: expect.stringContaining("enclava-node-v1"),
     });
     expect(connections).toHaveLength(0);
   });
 
-  it("rejects an injected verifier's PASS when it only reports the legacy tenant identity check", async () => {
+  it("rejects an injected verifier's PASS when it omits the deployment identity check", async () => {
     const providerFetch = createEnclavaProviderFetch({ ...options(), appraiser: async input => {
       const appraisal = await pass(input);
-      appraisal.checks.find(c => c.id === "deployment.platform_authorization")!.id = "deployment.identity";
+      appraisal.checks = appraisal.checks.filter(c => c.id !== "deployment.identity");
       return appraisal;
     } });
     await expect(providerFetch(`${origin}/`, paid)).rejects.toMatchObject({ code: "ENCLAVA_CHANNEL_UNVERIFIED" });
