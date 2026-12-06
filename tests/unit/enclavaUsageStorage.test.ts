@@ -12,7 +12,7 @@ const attestation = {
   policy_sha256: "b".repeat(64),
   channel_spki_sha256: "c".repeat(64),
 };
-const releasedAttestation = { ...attestation, release_id: "d".repeat(64) };
+const releasedAttestation = { ...attestation, release_id: "d".repeat(64), listing_id: "e".repeat(64) };
 const entry: UsageTrackingEntry = {
   id: "entry",
   timestamp: 100,
@@ -114,9 +114,9 @@ describe("usage attestation storage", () => {
 
       const usage = createSqliteUsageTrackingDriver({ dbPath });
       await usage.migrate();
-      await usage.append(entry);
+      await usage.append({ ...entry, attestation: releasedAttestation });
       const [row, legacy] = await createSqliteUsageTrackingDriver({ dbPath }).list();
-      expect(row).toMatchObject(entry);
+      expect(row).toMatchObject({ ...entry, attestation: releasedAttestation });
       expect(legacy).toMatchObject({ id: "legacy", satsCost: 2, totalTokens: 7 });
       expect(legacy).not.toHaveProperty("attestation");
     } finally {

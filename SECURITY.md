@@ -21,25 +21,25 @@ We will acknowledge your report and coordinate remediation and disclosure with y
 ## Supported Versions
 
 Security fixes are provided for the latest released version.
-## Enclava attestation trust model
 
-The Enclava trust policy travels inside the signed kind-8428 release, so the
-release signer is the authority for the accepted measurement, minimum TCB
-floor, deployment identity and image digest. The SDK separately pins what a
-signer must not be able to lower:
+## Enclava attestation trust model (proposed portable v2 release)
 
-- the AMD ARK allowlist (`ENCLAVA_TRUSTED_AMD_ARK_SHA256`); a new root needs an
-  SDK release,
-- the SEV-SNP guest-policy DEBUG bit must be forced off (bit 19 covered by the
-  mask and cleared by the value),
-- TLS channel binding required, exactly the released image digest, and every
-  baseline check present.
+- The independently pinned Routstr release key authorizes one image and its
+  `platform` values (measurement, platform version, runtime, sidecars, platform
+  signer and exact CI provenance). Compromise of this key can approve a harmful
+  image/platform; the signed node listing must still reference that release.
+- The node operator signs the origin and release reference in `38421`, not the
+  hardware floor. No per-org keyring, app or deployment identity is required or
+  trusted. This design proves a release on a channel, **not tenant continuity**.
+- The SDK owns AMD and Sigstore trust roots, the TCB floor, guest policy
+  (DEBUG off), revocation freshness, workflow identity, checks, and TLS
+  binding. The live node cannot supply expectations.
+- A signed `not_after` is an exclusive Unix-second deadline checked again
+  before request bytes are sent, including cache hits. It limits stale-release
+  exposure but does not revoke a listing before expiry or defeat clock rollback.
+- **Blocker:** bundled v0.1.22 requires a trusted org keyring and cannot
+  establish operator-independent platform authorization. Portable routing
+  refuses it. An updated independently reviewed verifier is required; never
+  derive a trusted org keyring from the node to make an appraisal pass.
 
-The SDK does not pin a TCB floor, because firmware and microcode revisions
-change often; the release signer's floor is used.
-
-Replacing a kind-8428 release is **not revocation**. A client that already
-holds a listing keeps accepting fresh proofs under the retired release and
-policy until it refreshes discovery. Signed expiry or a minimum release epoch
-would close that gap; neither is implemented, so recovery from a compromised
-release currently requires a client-side re-pin or a new pinned signer.
+See the [publisher contract and verifier requirements](README.md#portable-release-contract-one-team-signature-many-node-operators).

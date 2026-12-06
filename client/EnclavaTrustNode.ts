@@ -2,7 +2,8 @@ import { consoleLogger } from "../core/types";
 import type { ModelManager } from "../discovery/ModelManager";
 import type { DiscoveryAdapter } from "../discovery/interfaces";
 import { EnclavaProviderPrewriteError, isEnclavaPrewriteError } from "./EnclavaErrors";
-import { isEnclavaPolicyError, validatePinIdentity, verifyEnclavaRelease } from "./EnclavaRelease";
+import { verifyEnclavaIdentityPolicy } from "./EnclavaIdentityPolicy";
+import { isEnclavaPolicyError, validatePinIdentity } from "./EnclavaRelease";
 import type { EnclavaMode, EnclavaTransport } from "./EnclavaTrust";
 import { createEnclavaProviderFetch, type EnclavaProviderConfig } from "./NodeEnclavaTransport";
 import { ambientProviderFetch, ProviderPrewriteError, type ProviderFetch } from "./ProviderFetch";
@@ -16,7 +17,7 @@ type EnclavaEntry = {
 };
 
 function makeIdentityReader(manager: ModelManager, pin: EnclavaProviderPin) {
-  const { coordinate, origin, releasePubkey, imageRepository } = pin;
+  const { coordinate, origin } = pin;
   return () => {
     let identity: ReturnType<ModelManager["readEnclavaIdentity"]>;
     try {
@@ -25,14 +26,12 @@ function makeIdentityReader(manager: ModelManager, pin: EnclavaProviderPin) {
       throw new EnclavaProviderPrewriteError("ENCLAVA_IDENTITY_UNAVAILABLE", `Enclava identity is not ready for ${origin}`, cause);
     }
     try {
-      // The signed release carries the policy the appraisal must use, so this
-      // check covers the signer, the image digest and the policy together.
-      return verifyEnclavaRelease(identity.release, identity.releaseId, releasePubkey, imageRepository).imageDigest;
+      return verifyEnclavaIdentityPolicy(identity, pin).imageDigest;
     } catch (cause) {
       throw new EnclavaProviderPrewriteError(
         isEnclavaPolicyError(cause) ? "ENCLAVA_POLICY_MISMATCH" : "ENCLAVA_IDENTITY_MISMATCH",
         isEnclavaPolicyError(cause)
-          ? `Signed Enclava release policy is not acceptable for ${origin}`
+          ? `Enclava policy for ${origin}: ${cause.message}`
           : `Enclava release does not match pins for ${origin}`,
         cause,
       );

@@ -8,8 +8,10 @@ export interface AttestationMetadata {
   readonly bundle_sha256: string;
   readonly policy_sha256: string;
   readonly channel_spki_sha256: string;
-  /** Kind-8428 release whose signed policy authorized this appraisal. */
+  /** Kind-8428 release approving the image used for this appraisal. */
   readonly release_id?: string;
+  /** Signed kind-38421 listing linking this node origin to the release. */
+  readonly listing_id?: string;
 }
 
 export interface SdkLogger {

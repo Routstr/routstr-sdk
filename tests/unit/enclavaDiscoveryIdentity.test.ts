@@ -6,7 +6,8 @@ import { RoutstrClient } from "../../client/RoutstrClient";
 import { isProviderPrewriteError } from "../../client/ProviderFetch";
 import { noopLogger } from "../../core/types";
 import { checkEnclavaPinIdentity, createEnclavaTransport, ModelManager, type EnclavaProviderPin } from "../../node";
-import { enclavaReleaseContent, enclavaTestPolicy } from "../fixtures/enclavaAppraisal";
+import { createBundledEnclavaAppraiser } from "../../client/EnclavaAttest";
+import { enclavaReleaseContent } from "../fixtures/enclavaAppraisal";
 import { createDiscoveryAdapterFromStore, createMemoryDriver, createSdkStore, createStorageAdapterFromStore } from "../../storage";
 import type { WalletAdapter } from "../../wallet/interfaces";
 
@@ -30,9 +31,9 @@ const coordinate = `38421:${getPublicKey(author)}:test-node`;
 const origin = "https://enclave.invalid";
 const imageRepository = "ghcr.io/routstr/core";
 const digest = `sha256:${"e".repeat(64)}`;
-const release = (imageDigest = digest, signer = releaseSigner, created_at = now, policyDigest = imageDigest) => finalizeEvent({
+const release = (imageDigest = digest, signer = releaseSigner, created_at = now, extras: Record<string, unknown> = {}) => finalizeEvent({
   kind: 8428, created_at, tags: [],
-  content: enclavaReleaseContent(`${imageRepository}@${imageDigest}`, imageDigest, enclavaTestPolicy(policyDigest)),
+  content: enclavaReleaseContent(`${imageRepository}@${imageDigest}`, imageDigest, extras),
 }, signer);
 const announce = (reference: NostrEvent, created_at = now) => finalizeEvent({
   kind: 38421, created_at, tags: [["d", "test-node"], ["u", origin], ["attestation", "enclava-tee", origin, reference.id]],
@@ -73,9 +74,7 @@ describe("Enclava discovery/client identity", () => {
   it("checks a pin using only stored signed evidence", async () => {
     const good = release();
     const wrongSigner = release(digest, other);
-    // The release signs its own digest; a policy naming a different image is the
-    // mismatch, not a different (still self-consistent) release.
-    const wrongPolicy = release(digest, releaseSigner, now, `sha256:${"a".repeat(64)}`);
+    const wrongPolicy = release(digest, releaseSigner, now, { not_after: now });
     const cases = [
       [undefined, "ENCLAVA_IDENTITY_UNAVAILABLE"],
       [wrongSigner, "ENCLAVA_IDENTITY_MISMATCH"],
@@ -91,7 +90,16 @@ describe("Enclava discovery/client identity", () => {
     expect(relay.queries).toEqual([]);
   });
 
-  it("returns a policy reason instead of throwing for a malformed release policy", async () => {
+  it("reports bundled-verifier incompatibility on stored v2 identity, without a socket or proof", async () => {
+    const signedRelease = release();
+    const { manager } = await setup([signedRelease, announce(signedRelease), review(author)]);
+    expect(checkEnclavaPinIdentity(manager, { ...pin, appraiser: createBundledEnclavaAppraiser() })).toMatchObject({
+      ok: false, code: "ENCLAVA_POLICY_MISMATCH", reason: expect.stringContaining("v0.1.22 requires per-organization keyring"),
+    });
+    expect(relay.queries).toEqual([]);
+  });
+
+  it("returns a policy reason instead of throwing for a legacy release", async () => {
     const malformed = finalizeEvent({ kind: 8428, created_at: now, tags: [], content: JSON.stringify({
       schema: "routstr.enclava-image-release.v1", scheme: "enclava-tee",
       image: `${imageRepository}@${digest}`, image_digest: digest, policy: "not a policy",
@@ -133,8 +141,7 @@ describe("Enclava discovery/client identity", () => {
     await expect(transport.assertReady(origin, "auto")).rejects.toMatchObject({ code: "ENCLAVA_IDENTITY_UNAVAILABLE" });
     expect(relay.queries).toEqual([]);
     relay.events.push(announce(next, now + 1), next, review(author));
-    // Releasing a new image is not a policy change: its signed policy names its
-    // own digest, so loading it admits it without a local re-pin.
+    // A replacement team-signed release needs no local re-pin.
     expect((await client.primeEnclavaProviders()).get(origin)).toMatchObject({ status: "fulfilled" });
     await expect(transport.assertReady(origin, "auto")).resolves.toBeUndefined();
   });

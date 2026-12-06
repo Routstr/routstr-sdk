@@ -10,7 +10,7 @@ import { createNodeEnclavaAppraiser } from "./NodeEnclavaTransport";
 export interface EnclavaTrustSpec {
   /** Omit to use the SDK's packaged verifier; overrides must pin both files. */
   verifier?: { jsPath: string; jsSha256: string; wasmPath: string; wasmSha256: string };
-  /** Pins carry identity only: the signed release supplies the policy. */
+  /** Pins carry identity only: the signed release supplies the portable platform profile. */
   pins: Array<Pick<EnclavaProviderPin, "origin" | "coordinate" | "releasePubkey" | "imageRepository" | "ttlMs">>;
 }
 
@@ -31,7 +31,9 @@ export function validateEnclavaTrustSpec(spec: EnclavaTrustSpec): EnclavaTrustSp
     verifier = { jsPath, jsSha256, wasmPath, wasmSha256 };
   }
   const origins = new Set<string>();
-  const pins = spec.pins.map(({ origin, coordinate, releasePubkey, imageRepository, ttlMs }) => {
+  const pins = spec.pins.map(pin => {
+    if ("policyPath" in pin || "policySha256" in pin) throw new TypeError("Remove policyPath/policySha256: Enclava pins no longer use local policy files");
+    const { origin, coordinate, releasePubkey, imageRepository, ttlMs } = pin;
     const identity = { origin, coordinate, releasePubkey, imageRepository };
     validatePinIdentity(identity);
     if (origins.has(origin)) throw new TypeError(`Duplicate Enclava provider pin: ${origin}`);
@@ -63,7 +65,7 @@ async function loadVerifierOverride(verifier: NonNullable<EnclavaTrustSpec["veri
 
 /**
  * Resolve the verifier and return transport pins. Policies are not loaded here:
- * each pin's policy is read from the signed kind-8428 release at request time.
+ * the SDK combines its own baseline with the signed release profile at request time.
  * A leading ~/ in a verifier override uses the home directory; other relative
  * paths use process.cwd().
  */

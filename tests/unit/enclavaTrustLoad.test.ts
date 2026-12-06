@@ -69,6 +69,12 @@ describe("Enclava trust loader", () => {
     expect(validateEnclavaTrustSpec(spec)).toEqual(spec);
   });
 
+  it.each(["policyPath", "policySha256"])("does not silently ignore the retired %s pin", field => {
+    const spec = specFor();
+    const pins = [{ ...spec.pins[0], [field]: "old-policy" }];
+    expect(() => validateEnclavaTrustSpec({ pins })).toThrow(/Remove policyPath\/policySha256/);
+  });
+
   it("uses the packaged appraiser when a pin carries no verifier override", async () => {
     const { pins } = specFor();
     expect(validateEnclavaTrustSpec({ pins })).toEqual({ pins });

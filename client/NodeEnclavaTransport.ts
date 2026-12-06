@@ -15,7 +15,8 @@ import {
 } from "./EnclavaAttest";
 import { DEFAULT_TTFB_TIMEOUT_MS } from "./deadlines";
 import { isEventStreamContentType } from "./sse";
-import { assertCanonicalOrigin, isEnclavaPolicyError, verifyEnclavaListing, verifyEnclavaRelease } from "./EnclavaRelease";
+import { verifyEnclavaIdentityPolicy } from "./EnclavaIdentityPolicy";
+import { assertCanonicalOrigin, isEnclavaPolicyError } from "./EnclavaRelease";
 import { setAttestationMetadata } from "./attestationMetadata";
 import { EnclavaProviderPrewriteError } from "./EnclavaErrors";
 export { EnclavaProviderPrewriteError } from "./EnclavaErrors";
@@ -309,22 +310,17 @@ export function createEnclavaProviderFetch(config: EnclavaProviderConfig): Provi
       if (isProviderPrewriteError(error)) throw error;
       throw new EnclavaProviderPrewriteError("ENCLAVA_IDENTITY_UNAVAILABLE", "No admitted Enclava identity in discovery", error);
     }
-    let claim: ReturnType<typeof verifyEnclavaListing>;
-    let release: ReturnType<typeof verifyEnclavaRelease>;
     try {
-      claim = verifyEnclavaListing(identity.announcement, coordinate, origin);
-      release = verifyEnclavaRelease(identity.release, claim.releaseId, releasePubkey, imageRepository);
+      return verifyEnclavaIdentityPolicy(identity, { coordinate, origin, releasePubkey, imageRepository, appraiser });
     } catch (error) {
       throw new EnclavaProviderPrewriteError(
         isEnclavaPolicyError(error) ? "ENCLAVA_POLICY_MISMATCH" : "ENCLAVA_IDENTITY_MISMATCH",
         isEnclavaPolicyError(error)
-          ? "Signed Enclava release policy is not acceptable"
+          ? `Enclava policy: ${error.message}`
           : "Enclava identity does not match the configured pins",
         error,
       );
     }
-    return { claim, policy: release.policy,
-      required: new Set<string>([...release.requiredChecks, "transport.tls_channel_spki"]) };
   };
 
   // These functions must be stable for the attestation cache/deduplication key.
@@ -446,7 +442,7 @@ export function createEnclavaProviderFetch(config: EnclavaProviderConfig): Provi
         },
       }, signal);
       setAttestationMetadata(response, { bundle_sha256: result.bundleSha256, policy_sha256: result.policySha256,
-        channel_spki_sha256: spki, release_id: identity.claim.releaseId });
+        channel_spki_sha256: spki, release_id: identity.claim.releaseId, listing_id: identity.claim.announcementId });
       socket = undefined; // The response body now owns cleanup.
       return response;
     } catch (error) {

@@ -4,7 +4,7 @@ import type { ServerResponse } from "node:http";
 import { TLSSocket } from "node:tls";
 import { finalizeEvent, getPublicKey } from "applesauce-core/helpers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ENCLAVA_PROOF_BUNDLE_MEDIA_TYPE, enclavaSha256Hex, spkiSha256FromPeerCertificate,
+import { createBundledEnclavaAppraiser, ENCLAVA_PROOF_BUNDLE_MEDIA_TYPE, enclavaSha256Hex, spkiSha256FromPeerCertificate,
   type EnclavaAppraiseInput } from "../../client/EnclavaAttest";
 import { createEnclavaProviderFetch, type EnclavaProviderConfig } from "../../client/NodeEnclavaTransport";
 import { getAttestationMetadata } from "../../client/attestationMetadata";
@@ -19,7 +19,6 @@ const teamKey = new Uint8Array(32).fill(2);
 const coordinate = `38421:${getPublicKey(nodeKey)}:test`;
 const imageRepository = "ghcr.io/routstr/core";
 const digest = `sha256:${"a".repeat(64)}`;
-const policy = enclavaTestPolicy(digest);
 
 function deferred() {
   let resolve!: () => void;
@@ -86,9 +85,9 @@ describe("Enclava attested fetch over loopback TLS", () => {
     vi.unstubAllGlobals();
   });
 
-  function options(imageDigest = digest, signer = teamKey, policyDigest = imageDigest): EnclavaProviderConfig & { releaseId: string } {
+  function options(imageDigest = digest, signer = teamKey, extras: Record<string, unknown> = {}): EnclavaProviderConfig & { releaseId: string } {
     const release = finalizeEvent({ kind: 8428, created_at: 1, tags: [],
-      content: enclavaReleaseContent(`${imageRepository}@${imageDigest}`, imageDigest, enclavaTestPolicy(policyDigest)),
+      content: enclavaReleaseContent(`${imageRepository}@${imageDigest}`, imageDigest, extras),
     }, signer);
     const announcement = finalizeEvent({ kind: 38421, created_at: 1, content: "", tags: [
       ["d", "test"], ["u", origin], ["attestation", "enclava-tee", origin, release.id],
@@ -120,7 +119,8 @@ describe("Enclava attested fetch over loopback TLS", () => {
     expect(response.headers.get("x-routstr-request-id")).toBe("wallet-id");
     expect(getAttestationMetadata(response)).toEqual({
       channel_spki_sha256: spki, bundle_sha256: await enclavaSha256Hex(new TextEncoder().encode("proof fixture")),
-      policy_sha256: await enclavaSha256Hex(new TextEncoder().encode(policy)), release_id: config.releaseId,
+      policy_sha256: await enclavaSha256Hex(new TextEncoder().encode(enclavaTestPolicy(digest, origin))), release_id: config.releaseId,
+      listing_id: config.resolveIdentity().announcement.id,
     });
     expect(fetch).not.toHaveBeenCalled();
   });
@@ -141,30 +141,55 @@ describe("Enclava attested fetch over loopback TLS", () => {
 
   it("checks final origin, policy and release signer before opening TLS", async () => {
     await expect(createEnclavaProviderFetch(options())("https://elsewhere.example/", paid)).rejects.toBeInstanceOf(ProviderPrewriteError);
-    // The signed policy must name the released digest; a policy for another
-    // image is refused before any socket is opened.
-    await expect(createEnclavaProviderFetch(options(digest, teamKey, `sha256:${"b".repeat(64)}`))(`${origin}/v1/wallet/info`))
+    await expect(createEnclavaProviderFetch(options(digest, teamKey, { not_after: 1 }))(`${origin}/v1/wallet/info`))
       .rejects.toMatchObject({ code: "ENCLAVA_POLICY_MISMATCH" });
     await expect(createEnclavaProviderFetch(options(digest, nodeKey))(`${origin}/v1/wallet/info`))
       .rejects.toMatchObject({ code: "ENCLAVA_IDENTITY_MISMATCH" });
     expect(connections).toHaveLength(0);
   });
 
-  it("refuses a signed policy that drops a baseline check", async () => {
-    const weak = JSON.parse(enclavaTestPolicy(digest));
-    weak.required_checks = weak.required_checks.filter((check: string) => check !== "amd.measurement");
-    const config = { ...options(), resolveIdentity: () => {
-      const release = finalizeEvent({ kind: 8428, created_at: 1, tags: [],
-        content: enclavaReleaseContent(`${imageRepository}@${digest}`, digest, JSON.stringify(weak)),
-      }, teamKey);
-      const announcement = finalizeEvent({ kind: 38421, created_at: 1, content: "", tags: [
-        ["d", "test"], ["u", origin], ["attestation", "enclava-tee", origin, release.id],
-      ] }, nodeKey);
-      return { announcement, release };
-    } };
-    await expect(createEnclavaProviderFetch(config)(`${origin}/v1/wallet/info`))
+  it("fails closed with an actionable error before any proof fetch using the bundled verifier", async () => {
+    const providerFetch = createEnclavaProviderFetch({ ...options(), appraiser: createBundledEnclavaAppraiser() });
+    await expect(providerFetch(`${origin}/`, paid)).rejects.toMatchObject({
+      code: "ENCLAVA_POLICY_MISMATCH", message: expect.stringContaining("v0.1.22 requires per-organization keyring"),
+    });
+    expect(connections).toHaveLength(0);
+  });
+
+  it("rejects an injected verifier's PASS when it only reports the legacy tenant identity check", async () => {
+    const providerFetch = createEnclavaProviderFetch({ ...options(), appraiser: async input => {
+      const appraisal = await pass(input);
+      appraisal.checks.find(c => c.id === "deployment.platform_authorization")!.id = "deployment.identity";
+      return appraisal;
+    } });
+    await expect(providerFetch(`${origin}/`, paid)).rejects.toMatchObject({ code: "ENCLAVA_CHANNEL_UNVERIFIED" });
+    expect(requests).toHaveLength(0);
+  });
+
+  it("refuses an embedded policy override and does not open TLS", async () => {
+    await expect(createEnclavaProviderFetch(options(digest, teamKey, { policy: { required_checks: [] } }))(`${origin}/`))
       .rejects.toMatchObject({ code: "ENCLAVA_POLICY_MISMATCH" });
     expect(connections).toHaveLength(0);
+  });
+
+  it("rechecks not_after at the actual write, including on a cached PASS", async () => {
+    const expiry = Math.floor(Date.now() / 1000) + 60;
+    const config = options(digest, teamKey, { not_after: expiry });
+    const read = config.resolveIdentity;
+    let expireAtWrite = false, calls = 0;
+    config.resolveIdentity = () => {
+      if (expireAtWrite && ++calls === 2) vi.spyOn(Date, "now").mockReturnValue(expiry * 1000);
+      return read();
+    };
+    const providerFetch = createEnclavaProviderFetch(config);
+    try {
+      await (await providerFetch(`${origin}/first`, paid)).text();
+      expect(proofs).toHaveLength(1);
+      expireAtWrite = true;
+      await expect(providerFetch(`${origin}/second`, paid)).rejects.toMatchObject({ code: "ENCLAVA_POLICY_MISMATCH" });
+      expect(proofs).toHaveLength(1);
+      expect(requests.map(r => r.path)).toEqual(["/first"]);
+    } finally { vi.restoreAllMocks(); }
   });
 
   it("refuses a runtime that cannot expose the TLS peer certificate", () => {
