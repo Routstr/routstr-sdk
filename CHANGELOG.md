@@ -37,6 +37,7 @@
   the node out of the rest of the failing request, so failover never comes back
   to its other routes. Any successful request or newer model discovery clears
   the strike count along with the hold.
+
 ## 0.6.0
 
 ### Enclava v2 release and node identity
