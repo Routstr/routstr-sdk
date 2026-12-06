@@ -561,6 +561,40 @@ describe("Enclava attested fetch over loopback TLS", () => {
     } finally { vi.restoreAllMocks(); }
   });
 
+  it("evicts a superseded PASS so the next request re-appraises", async () => {
+    const base = options();
+    const first = base.resolveIdentity().releases[0]!;
+    const releases = [first];
+    const appraiser = vi.fn(async input => pass(input));
+    const providerFetch = createEnclavaProviderFetch({
+      ...base, appraiser,
+      resolveIdentity: () => ({ announcement: base.resolveIdentity().announcement, releases: [...releases] }),
+    });
+    const warm = await providerFetch(`${origin}/first`, paid);
+    expect(await warm.text()).toBe("provider response");
+    expect(getAttestationMetadata(warm)).toMatchObject({ release_id: first.id });
+    expect(proofs).toHaveLength(1);
+
+    // A newer release for the same digest and measurement supersedes the one
+    // that authorized the warm PASS: that request is refused, but the stale
+    // entry is evicted rather than poisoning the rest of the TTL.
+    const newer = finalizeEvent({ kind: 8428, created_at: first.created_at + 1, tags: [],
+      content: enclavaReleaseContent(`${imageRepository}@${digest}`, digest) }, teamKey);
+    releases.push(newer);
+    await expect(providerFetch(`${origin}/second`, paid)).rejects.toMatchObject({
+      code: "ENCLAVA_IDENTITY_MISMATCH", message: expect.stringContaining("changed"),
+    });
+    expect(proofs).toHaveLength(1);
+
+    // The following request is a miss: it appraises the new release.
+    const refreshed = await providerFetch(`${origin}/third`, paid);
+    expect(await refreshed.text()).toBe("provider response");
+    expect(getAttestationMetadata(refreshed)).toMatchObject({ release_id: newer.id });
+    expect(proofs).toHaveLength(2);
+    expect(appraiser).toHaveBeenCalledTimes(2);
+    expect(requests.map(r => r.path)).toEqual(["/first", "/third"]);
+  });
+
   it("misses the reuse cache when the signed listing changes", async () => {
     const config = options();
     const appraiser = vi.fn(async input => pass(input));

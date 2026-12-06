@@ -380,21 +380,29 @@ export function createEnclavaProviderFetch(config: EnclavaProviderConfig): Provi
     releaseId: string,
     selector: ReturnType<typeof readEnclavaReleaseSelector>,
     phase: string,
+    evict: () => void,
   ) => {
+    // A cached PASS is only good while the release that authorized it is still
+    // the current selection. Removal, expiry and supersession are permanent for
+    // this entry: evict it so the next request takes the miss path and
+    // re-appraises, instead of failing for the rest of the TTL.
     const stored = identity.releases.find(event => event.id === releaseId);
     if (!stored) {
+      evict();
       throw new EnclavaProviderPrewriteError("ENCLAVA_POLICY_MISMATCH",
         `Enclava release that authorized this request is no longer stored (${phase})`);
     }
     try {
       verifyEnclavaRelease(stored, releaseId, releasePubkey, imageRepository);
     } catch (error) {
+      evict();
       throw new EnclavaProviderPrewriteError("ENCLAVA_POLICY_MISMATCH",
         `Enclava release that authorized this request is no longer usable (${phase}): ${
           error instanceof Error ? error.message : String(error)}`, error);
     }
     const currentPolicy = policyForProof(identity, selector);
     if (currentPolicy.release.event.id !== releaseId) {
+      evict();
       throw new EnclavaProviderPrewriteError("ENCLAVA_IDENTITY_MISMATCH",
         `Enclava release changed during ${phase}`);
     }
@@ -492,7 +500,10 @@ export function createEnclavaProviderFetch(config: EnclavaProviderConfig): Provi
         // within ttlMs. It is not a claim that these proof bytes were just
         // appraised: the recorded hashes are the ones that passed.
         selector = cachedPass.selector;
-        policy = revalidatedPolicy(identity, cachedPass.releaseId, selector, "the reuse window");
+        policy = revalidatedPolicy(identity, cachedPass.releaseId, selector, "the reuse window", () => {
+          passCache.delete(reuseKey);
+          failureCache.delete(reuseKey);
+        });
         bundleSha256 = cachedPass.bundleSha256;
         policySha256 = cachedPass.policySha256;
       } else {
@@ -551,7 +562,10 @@ export function createEnclavaProviderFetch(config: EnclavaProviderConfig): Provi
           // release cannot authorize a write, on a cache hit as much as after a
           // fresh appraisal. The release that authorized this request must
           // still be the one selected now.
-          revalidatedPolicy(current, policy.release.event.id, selector, "appraisal");
+          revalidatedPolicy(current, policy.release.event.id, selector, "appraisal", () => {
+            passCache.delete(reuseKey);
+            failureCache.delete(reuseKey);
+          });
           checkBudget();
           submitted = true;
         },
