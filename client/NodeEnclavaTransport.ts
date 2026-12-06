@@ -401,6 +401,7 @@ export function createEnclavaProviderFetch(config: EnclavaProviderConfig): Provi
       if (!cert) throw new Error("TLS peer has no certificate");
       const spki = await inTime(spkiSha256FromPeerCertificate(cert), signal);
       const result = await inTime(attestEnclavaProvider({ origin, policy: identity.policy, channelSpkiSha256: spki,
+        listingId: identity.claim.announcementId, releaseId: identity.claim.releaseId,
         appraiser: boundedAppraiser, fetchImpl: fetchProof, timeoutMs: proofTimeoutMs,
         // Cache only after the local oracle probe at the end of the window
         // also passes; the cache key includes this socket's SPKI.

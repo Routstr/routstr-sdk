@@ -98,6 +98,13 @@ fingerprint it claims for its own origin. The SDK supplies the global security
 baseline and passes the assembled v1 policy to its bundled verifier.
 Neither provider metadata nor request input may select executable verifier code.
 
+A v2 kind `8428` carries the image facts plus a `platform` profile, not a
+finished policy document. The SDK composes the effective verifier policy from
+three signed-or-pinned inputs: the verified release, the node's signed
+`enclava-node-v1` claim, and SDK constants (AMD root, TCB, guest policy, Sigstore
+roots, workflow identity, mandatory checks). It is therefore not a byte-exact
+copy of any team-authored policy file, by design rather than by regression.
+
 | Mode | Eligible origins | Enclava attestation |
 | --- | --- | --- |
 | `off` | All otherwise eligible origins | None, even if an origin is pinned |

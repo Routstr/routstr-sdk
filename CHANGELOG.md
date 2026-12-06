@@ -9,6 +9,11 @@
   inputs with its global hardware, Sigstore and TLS requirements into a v1
   policy for bundled Enclava v0.1.22. Missing or ambiguous inputs fail closed.
   No local policy file or per-node team approval required.
+
+  A v2 `8428` carries image facts plus a `platform` profile, not a finished
+  policy: the effective verifier policy is composed from the verified release,
+  the node's signed `enclava-node-v1` claim, and SDK constants, so it is not a
+  byte-exact copy of a team-authored policy document.
 - Enforce optional signed `not_after` at readiness and immediately before write,
   even for cached appraisals. Usage provenance records both `release_id` and
   `listing_id`; `policy_sha256` hashes the effective, lossless verifier input.
