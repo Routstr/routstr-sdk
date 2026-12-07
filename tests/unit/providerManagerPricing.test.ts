@@ -710,6 +710,127 @@ describe("ProviderManager", () => {
       ).toBe("https://output-heavy.example.com/");
     });
 
+    it("ranks a model that only makes pictures by what one picture costs", () => {
+      const painter = (image_output: number, image_pricing?: object) =>
+        makeModel({
+          architecture: { output_modalities: ["image"] },
+          sats_pricing: { prompt: 0, completion: 0, image_output, max_cost: image_output },
+          image_pricing,
+        } as unknown as Partial<Model>);
+      const registry = createRegistry({
+        getCachedModels: () => ({
+          "https://a-flat.example.com/": [painter(1013)],
+          "https://b-tiered.example.com/": [
+            painter(1525, {
+              max_usd: 0.98,
+              tiers: [{ resolution: "1K", quality: null, usd: 0.12 }],
+              default_resolution: "1K",
+              resolutions: ["1K", "2K", "4K"],
+              unit: "image",
+            }),
+          ],
+        }),
+      });
+
+      const manager = new ProviderManager(registry);
+      expect(
+        manager.getProviderPriceRankingForModel("gpt-4o-mini").map((r) => r.baseUrl)
+      ).toEqual(["https://b-tiered.example.com/", "https://a-flat.example.com/"]);
+    });
+
+    it("ranks a picture route priced the old way by its picture price, and an unpriced one last", () => {
+      const painter = (sats_pricing: object, image_pricing?: object) =>
+        makeModel({
+          architecture: { output_modalities: ["image"] },
+          sats_pricing: { prompt: 0, completion: 0, ...sats_pricing },
+          image_pricing,
+        } as unknown as Partial<Model>);
+      const registry = createRegistry({
+        getCachedModels: () => ({
+          "https://a-unpriced.example.com/": [painter({})],
+          "https://b-legacy.example.com/": [painter({ image: 1013 })],
+          "https://c-tiered.example.com/": [
+            painter(
+              { image_output: 1525, max_cost: 1525 },
+              {
+                max_usd: 0.98,
+                tiers: [{ resolution: "1K", quality: null, usd: 0.12 }],
+                default_resolution: "1K",
+                resolutions: ["1K", "2K", "4K"],
+                unit: "image",
+              }
+            ),
+          ],
+        }),
+      });
+
+      const manager = new ProviderManager(registry);
+      const ranking = manager.getProviderPriceRankingForModel("gpt-4o-mini");
+      expect(ranking.map((r) => r.baseUrl)).toEqual([
+        "https://c-tiered.example.com/",
+        "https://b-legacy.example.com/",
+        "https://a-unpriced.example.com/",
+      ]);
+      expect(ranking.map((r) => r.pictureSats)).toEqual([1525 * (0.12 / 0.98), 1013, Infinity]);
+      expect(ranking.map((r) => r.cost)).toEqual(ranking.map((r) => r.pictureSats));
+    });
+
+    it("ranks a legacy image ceiling by its book's default tier", () => {
+      const manager = new ProviderManager(createRegistry({
+        getCachedModels: () => ({
+          "https://flat.example.com/": [makeModel({
+            architecture: { output_modalities: ["image"] } as Model["architecture"],
+            sats_pricing: { image: 50 } as Model["sats_pricing"],
+          })],
+          "https://venice.example.com/": [makeModel({
+            architecture: { output_modalities: ["image"] },
+            sats_pricing: { prompt: 0, completion: 0, image: 100 },
+            image_pricing: {
+              max_usd: 1,
+              default_resolution: "1K",
+              tiers: [{ resolution: "1K", usd: 0.2 }],
+            },
+          } as unknown as Partial<Model>)],
+        }),
+      }));
+
+      const ranking = manager.getProviderPriceRankingForModel("gpt-4o-mini");
+      expect(ranking.map(({ baseUrl, pictureSats }) => [baseUrl, pictureSats])).toEqual([
+        ["https://venice.example.com/", 20],
+        ["https://flat.example.com/", 50],
+      ]);
+    });
+
+    it("quotes the cheapest OpenRouter endpoint that accepts a default picture", () => {
+      const manager = new ProviderManager(createRegistry({
+        getCachedModels: () => ({
+          "https://flat.example.com/": [makeModel({
+            architecture: { output_modalities: ["image"] } as Model["architecture"],
+            sats_pricing: { prompt: 0, completion: 0, image_output: 50 } as Model["sats_pricing"],
+          })],
+          "https://openrouter.example.com/": [makeModel({
+            architecture: { output_modalities: ["image"] },
+            sats_pricing: { prompt: 0, completion: 0, image_output: 100 },
+            image_pricing: {
+              max_usd: 1,
+              unit: "image",
+              endpoints: {
+                batchOnly: { max_usd: 0.1, parameters: { n: { type: "range", min: 2, max: 4 } } },
+                cheap: { max_usd: 0.2, parameters: { n: { type: "range", min: 1, max: 4 } } },
+                expensive: { max_usd: 1 },
+              },
+            },
+          } as unknown as Partial<Model>)],
+        }),
+      }));
+
+      const ranking = manager.getProviderPriceRankingForModel("gpt-4o-mini");
+      expect(ranking.map(({ baseUrl, pictureSats }) => [baseUrl, pictureSats])).toEqual([
+        ["https://openrouter.example.com/", 20],
+        ["https://flat.example.com/", 50],
+      ]);
+    });
+
     it("picks the same provider the price ranking puts first", () => {
       const registry = createRegistry({
         getCachedModels: () => ({
@@ -1684,6 +1805,33 @@ describe("ProviderManager", () => {
       });
       expect(excluded).toEqual([]);
       expect(fetch.mock.calls.length).toBe(callsAfterFirst);
+    });
+
+    it("ranks auto-pinned pictures by their own image prices, not token prices", async () => {
+      const registry = pathRegistry();
+      const catalogs = registry.getCachedModels();
+      for (const models of Object.values(catalogs)) {
+        models[0]!.architecture = { output_modalities: ["image"] } as Model["architecture"];
+        models[0]!.sats_pricing = { prompt: 0, completion: 0, image: 1 } as Model["sats_pricing"];
+      }
+      registry.getCachedModels = () => catalogs;
+      stubPathsFetch({
+        [NODE_A]: pricedPathsPayload([
+          [DEEPSEEK_SELECTOR, { prompt: 0, completion: 0, image_output: 100 }],
+          [FIREWORKS_SELECTOR, { image_output: 20 }],
+        ]),
+        [NODE_B]: pricedPathsPayload([
+          [FIREWORKS_SELECTOR, { prompt: 0, completion: 0 }],
+          [DEEPSEEK_SELECTOR, { image: 50 }],
+        ]),
+      });
+
+      const ranking = await new ProviderManager(registry).getModelPathProviderRanking(MODEL_ID);
+      expect(ranking.map(({ selector, cost }) => [selector, cost])).toEqual([
+        [FIREWORKS_SELECTOR, 20],
+        [DEEPSEEK_SELECTOR, 50],
+        [DEEPSEEK_SELECTOR, 100],
+      ]);
     });
 
     it("ranks whitelisted routes by their own warm-basket cost", async () => {
@@ -2771,6 +2919,28 @@ describe("ProviderManager", () => {
       max_completion_cost: 161.6,
       max_cost: 161.6,
     });
+    const gptImageTokens = picture(
+      {
+        prompt: 0.0187,
+        completion: 0.0187,
+        image_output: 1974,
+        max_completion_cost: 7896,
+        max_cost: 7896,
+      },
+      {
+        max_usd: 0.844,
+        tiers: [
+          { resolution: "1K", quality: "low", usd: 0.006 },
+          { resolution: "1K", quality: "auto", usd: 0.211 },
+        ],
+        default_resolution: "1K",
+        default_quality: "auto",
+        resolutions: ["1K"],
+        qualities: ["low", "medium", "high", "auto"],
+        unit: "token",
+        input_text_token_usd: 8e-6,
+      }
+    );
 
     it.each([
       ["the default tier", nanoBanana, {}, 249.7 * (0.1 / 0.19)],
@@ -2792,6 +2962,12 @@ describe("ProviderManager", () => {
         157.7 * ((0.262144 * 0.03) / 0.12),
       ],
       ["the listed price without a book", flat, {}, 40.4],
+      [
+        "a per-token book's tier and the most its prompt can meter",
+        gptImageTokens,
+        { quality: "low" },
+        1974 * (0.006 / 0.844) + (1974 / 0.844) * 13 * 8e-6,
+      ],
       [
         "the envelope when reference images make it unbounded",
         nanoBanana,

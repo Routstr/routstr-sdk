@@ -17,13 +17,12 @@ async function fixture() {
   let resolve!: (value: any) => void;
   const read = new Promise((done) => { resolve = done; });
   const client: any = Object.create(RoutstrClient.prototype);
-  client.mode = "apikeys";
   client._log = () => {};
   client.storageAdapter = storage;
   client.balanceManager = { getTokenBalance: vi.fn(() => read) };
   client._trackResponseUsage = vi.fn(async () => {});
   const pending = client._handlePostResponseBalanceUpdate({
-    token, baseUrl, initialTokenBalance: 7,
+    token, baseUrl,
     usage: { reportedSatsCost: 0.25 },
   });
   return { storage, client, pending, resolve: () => resolve({

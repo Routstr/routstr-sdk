@@ -13,7 +13,10 @@ import { describe, expect, it, vi, afterEach } from "vitest";
 import { of } from "rxjs";
 import { finalizeEvent, getPublicKey } from "applesauce-core/helpers";
 import type { NostrEvent } from "applesauce-core/helpers";
-import { ModelManager, DEFAULT_ENABLED_REVIEW_LABELS } from "../../discovery/ModelManager";
+import {
+  ModelManager,
+  DEFAULT_ENABLED_REVIEW_LABELS,
+} from "../../discovery/ModelManager";
 import {
   createMemoryDriver,
   createSdkStore,
@@ -46,13 +49,16 @@ const nowUnix = () => Math.floor(Date.now() / 1000);
 
 // ─── Relay mock (kind-aware) ────────────────────────────────────────────────
 
-const { relayEvents } = vi.hoisted(() => ({
+const { relayEvents, relayQueries } = vi.hoisted(() => ({
   relayEvents: { current: [] as NostrEvent[] },
+  // Every relay request, so tests can assert a code path stayed local.
+  relayQueries: { current: [] as Array<{ kinds?: number[] }> },
 }));
 
 vi.mock("applesauce-relay", () => ({
   RelayPool: class {
     request(_relays: unknown, filter: { kinds?: number[] }) {
+      relayQueries.current.push(filter);
       const kinds = filter?.kinds;
       const events = kinds
         ? relayEvents.current.filter((e) => kinds.includes(e.kind))
@@ -321,4 +327,92 @@ describe("review-label policy — matching and index", () => {
     expect(index.reviewEvents.length).toBe(2);
     expect(index.latestLabelByNode.size).toBe(2);
   });
+});
+
+// ─── Relay round-trips ──────────────────────────────────────────────────────
+
+describe("review sync — relay round-trips", () => {
+  afterEach(() => {
+    relayEvents.current = [];
+    relayQueries.current = [];
+  });
+
+  async function makeManager(): Promise<{
+    adapter: DiscoveryAdapter;
+    manager: ModelManager;
+  }> {
+    const driver = createMemoryDriver();
+    const adapter = await createShardedDiscoveryAdapter({ driver });
+    const manager = new ModelManager(adapter, {
+      routstrPubkey: ANCHOR_PK,
+      logger: silentLogger,
+    });
+    return { adapter, manager };
+  }
+
+  /** Relay requests for kind 38421 — the provider/review index. */
+  const announcementQueries = () =>
+    relayQueries.current.filter((filter) => filter.kinds?.includes(38421))
+      .length;
+
+  it("does not query relays for an unannounced base URL when allowNetworkRefresh is false", async () => {
+    relayEvents.current = [
+      makeProviderEvent([PROVIDER_URL]),
+      makeReview("lgtm", [PROVIDER_PK]),
+    ];
+    const { adapter, manager } = await makeManager();
+    const ghost = "https://ghost.example.com/";
+
+    // Warm the store: the default path resolves the miss with one refresh.
+    await manager.syncReviewedProvidersFromNostr([PROVIDER_URL, ghost]);
+    const before = announcementQueries();
+
+    const disabled = await manager.syncReviewedProvidersFromNostr(
+      [PROVIDER_URL, ghost],
+      undefined,
+      false,
+      { allowNetworkRefresh: false },
+    );
+
+    expect(announcementQueries()).toBe(before);
+    // Unresolved is unreviewed: the URL fails closed, it is never enabled.
+    expect(disabled).toContain(ghost);
+    expect(disabled).not.toContain(PROVIDER_URL);
+    expect(adapter.getDisabledProviders()).toContain(ghost);
+  });
+
+  it("resolves a newly announced base URL from relays by default", async () => {
+    const ghost = "https://ghost.example.com/";
+    // The ghost's review is already known; only its announcement is missing.
+    relayEvents.current = [
+      makeProviderEvent([PROVIDER_URL]),
+      makeReview("lgtm", [PROVIDER_PK]),
+      makeReview("lgtm", [SANDBOX_PK]),
+    ];
+    const { manager } = await makeManager();
+    await manager.syncReviewedProvidersFromNostr([PROVIDER_URL]);
+
+    // The ghost provider announces only on the relay, after the index was read.
+    relayEvents.current.push(
+      finalizeEvent(
+        {
+          kind: 38421,
+          created_at: nowUnix(),
+          tags: [["u", ghost]],
+          content: "",
+        },
+        SANDBOX_SK,
+      ),
+    );
+    const before = announcementQueries();
+
+    const disabled = await manager.syncReviewedProvidersFromNostr([
+      PROVIDER_URL,
+      ghost,
+    ]);
+
+    expect(announcementQueries()).toBeGreaterThan(before);
+    expect(disabled).not.toContain(ghost);
+  });
+
 });

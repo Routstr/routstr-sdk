@@ -1,3 +1,4 @@
+import { EnclavaNotEligibleError } from "./EnclavaErrors";
 import { awaitWithAbort } from "./abortable";
 import { beginRequestLifecycle, type RequestLifecycleContext, type RequestLifecycleDriver } from "../storage/requestLifecycle";
 import type { Message, Model, StreamingResult, SdkLogger } from "../core/types";
@@ -9,8 +10,10 @@ import type {
 import type { DiscoveryAdapter } from "../discovery/interfaces";
 import { StreamProcessor } from "./StreamProcessor";
 import type {
+  EnclavaOperation,
   AlertLevel,
   ModelPathPin,
+  RoutstrClient,
   RoutstrClientMode,
 } from "./RoutstrClient";
 import { parseCoreError, summarizeCoreError } from "../core/errorTypes";
@@ -44,6 +47,8 @@ export type { ResolveContextInput, ResolvedContext } from "./resolveRequestConte
  *    resolves a mint, and builds a RoutstrClient internally.
  */
 export interface FetchOptions {
+  sessionId?: string;
+  logger?: SdkLogger;
   requestLifecycleDriver?: RequestLifecycleDriver;
   lifecycle?: RequestLifecycleContext;
   trackLifecycle?: boolean;
@@ -76,8 +81,8 @@ export interface FetchOptions {
   routstrPubkey?: string;
   /** Nostr pubkey for routstr-21 models (38423) and model ID mappings (38426). Falls back to routstrPubkey. */
   routstrModelsPubkey?: string;
-  /** Client mode (xcashu or apikeys) */
-  mode?: "xcashu" | "apikeys";
+  /** @deprecated Only `"apikeys"` is accepted. */
+  mode?: RoutstrClientMode;
 
   /** Optional: max tokens for the completion */
   maxTokens?: number;
@@ -118,6 +123,8 @@ export interface FetchOptions {
 
 interface FetchAIResponseClient {
   routeRequest(params: {
+    sessionId?: string;
+    logger?: SdkLogger;
     lifecycle?: RequestLifecycleContext;
     requestLifecycleDriver?: RequestLifecycleDriver;
     trackLifecycle?: boolean;
@@ -134,8 +141,12 @@ interface FetchAIResponseClient {
     autoModelPath?: ModelPathPin;
     /** Caller forced a provider: never fail over to another node. */
     pinnedProvider?: boolean;
-  }): Promise<Response>;
+  }, operation?: EnclavaOperation): Promise<Response>;
   getMode(): RoutstrClientMode;
+  beginEnclavaOperation?(): EnclavaOperation;
+  isEnclavaPinned?(baseUrl: string): boolean;
+  getProviderManager?(): ProviderManager;
+  setDebugLevel?: RoutstrClient["setDebugLevel"];
   getRequestLifecycleDriver?(): RequestLifecycleDriver | undefined;
 }
 
@@ -176,7 +187,12 @@ export async function fetchAIResponse(
     headers,
   } = options;
 
-  const lifecycle = options.lifecycle ?? (options.trackLifecycle !== false ? await beginRequestLifecycle({ driver: options.requestLifecycleDriver ?? deps.client?.getRequestLifecycleDriver?.(), method: "POST", path: "/v1/chat/completions", modelId: options.modelId ?? options.selectedModel?.id, stream: true, mode: options.mode, logger: deps.logger }) : undefined);
+  const logger = options.logger ?? deps.logger;
+  const routingClient = deps.client;
+  const discoveryClient = routingClient?.getProviderManager && routingClient.setDebugLevel
+    ? routingClient as RoutstrClient : undefined;
+  let operation = routingClient?.beginEnclavaOperation?.();
+  const lifecycle = options.lifecycle ?? (options.trackLifecycle !== false ? await beginRequestLifecycle({ driver: options.requestLifecycleDriver ?? deps.client?.getRequestLifecycleDriver?.(), method: "POST", path: "/v1/chat/completions", modelId: options.modelId ?? options.selectedModel?.id, stream: true, mode: options.mode, logger }) : undefined);
   try {
     await lifecycle?.updateRequest({ modelId: options.modelId ?? options.selectedModel?.id, stream: true });
     // ── Resolve selectedModel / baseUrl / mintUrl / client ────────────
@@ -192,15 +208,15 @@ export async function fetchAIResponse(
     // client derives it from the selected model).
     let requestedModelId: string | undefined;
 
-    if (options.selectedModel && options.baseUrl && options.mintUrl && deps.client) {
+    if (options.selectedModel && options.baseUrl && options.mintUrl && routingClient) {
       // Pre-resolved path (backward-compatible)
       selectedModel = options.selectedModel;
       baseUrl = options.baseUrl;
       mintUrl = options.mintUrl;
-      client = deps.client;
+      client = routingClient;
     } else if (options.modelId) {
       // Auto-discovery path
-      if (!deps.logger) {
+      if (!logger) {
         throw new Error(
           "fetchAIResponse auto-discovery requires a logger in deps"
         );
@@ -236,17 +252,19 @@ export async function fetchAIResponse(
         mode: options.mode,
         routstrPubkey: options.routstrPubkey,
         routstrModelsPubkey: options.routstrModelsPubkey,
-        logger: deps.logger,
+        logger,
         modelManager: options.modelManager,
         providerManager: options.providerManager,
+        client: discoveryClient,
         usageTrackingDriver: options.usageTrackingDriver,
         sdkStore: options.sdkStore,
-      }), options.abortSignal);
+      }, discoveryClient ? operation : undefined), options.abortSignal);
 
       selectedModel = resolved.selectedModel;
       baseUrl = resolved.baseUrl;
       mintUrl = resolved.mintUrl;
       client = resolved.client;
+      operation = resolved.operation;
       modelPath = resolved.modelPath;
       pinnedProvider = resolved.pinnedProvider;
       requestedModelId = resolved.requestedModelId;
@@ -256,6 +274,9 @@ export async function fetchAIResponse(
       );
     }
 
+    const enclavaMode = operation?.mode ?? "off";
+    if (enclavaMode === "required" && !client.isEnclavaPinned?.(baseUrl)) throw new EnclavaNotEligibleError(enclavaMode, "not-pinned", baseUrl);
+    if (enclavaMode === "exclude" && client.isEnclavaPinned?.(baseUrl)) throw new EnclavaNotEligibleError(enclavaMode, "pinned-excluded", baseUrl);
     const apiMessages = await convertMessages(messageHistory);
 
     callbacks.onPaymentProcessing?.(true);
@@ -293,6 +314,7 @@ export async function fetchAIResponse(
       : headers;
 
     const response = await client.routeRequest({
+      sessionId: options.sessionId, logger,
       lifecycle,
       requestLifecycleDriver: options.requestLifecycleDriver,
       trackLifecycle: options.trackLifecycle,
@@ -309,7 +331,7 @@ export async function fetchAIResponse(
       autoModelPath: modelPath
         ? { selector: modelPath.selector, satsPricing: modelPath.satsPricing }
         : undefined,
-    });
+    }, operation);
 
     if (response.status !== 200) {
       // Parse the structured error envelope from routstr-core instead of
@@ -384,7 +406,7 @@ export async function fetchAIResponse(
       });
       return;
     }
-    handleError(error, callbacks, deps.alertLevel, deps.logger);
+    handleError(error, callbacks, deps.alertLevel, logger);
   } finally {
     if (lifecycle) callbacks.onRequestId?.(lifecycle.requestId);
     callbacks.onPaymentProcessing?.(false);

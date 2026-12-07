@@ -95,7 +95,6 @@ const createStorage = (): StorageAdapter =>
 /** A client with every collaborator stubbed, built without running the ctor. */
 function makeClient(deps: { usageTrackingDriver?: unknown; sdkStore?: unknown } = {}) {
   const client = Object.create(RoutstrClient.prototype) as any;
-  client.mode = "apikeys";
   client.debugLevel = "ERROR";
   client.logger = {
     log: () => {},
@@ -264,7 +263,7 @@ describe("client attribution for Anthropic-transport requests", () => {
       response: Response.json({ usage: {} }),
       modelId: model.id,
       satsSpent: 5,
-      requestId: "req-1",
+      lifecycleRequestId: "req-1",
       /**
        * -1 prompt tokens is a sentinel: usage-tracking records are the only
        * thing under test here, and a fake id keeps them out of any store.
@@ -307,7 +306,7 @@ describe("provider attribution from response headers", () => {
       modelId: model.id,
       satsSpent: 5,
       usage,
-      requestId: usage ? "req-stream" : undefined,
+      lifecycleRequestId: usage ? "req-stream" : undefined,
     });
     expect(append).toHaveBeenCalledTimes(1);
     return append.mock.calls[0][0];

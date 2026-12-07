@@ -1,3 +1,16 @@
+import { eligibleForMode } from "./EnclavaTrust";
+import type { EnclavaMode, EnclavaOptions, EnclavaTransport } from "./EnclavaTrust";
+import { EnclavaNotEligibleError } from "./EnclavaErrors";
+import {
+  guardedProviderFetch,
+  ambientProviderFetch,
+  ProviderDeadlineError,
+  ProviderPrewriteError,
+  isProviderDeadlineError,
+  isProviderPrewriteError,
+  type ProviderFetch,
+} from "./ProviderFetch";
+import { copyAttestationMetadata, setAttestationMetadata, usageAttestationMetadata, type AttestationMetadata } from "./attestationMetadata";
 import { FundingCallers, throwIfFundingAborted } from "../wallet/fundingCancellation";
 import { awaitWithAbort } from "./abortable";
 import { providerKey } from "../utils/providerKey";
@@ -19,15 +32,19 @@ import type { SdkLogger, TopUpResult } from "../core/types";
 import type { Model } from "../core/types";
 import { consoleLogger } from "../core/types";
 import { redactCredentials } from "../core/redact";
+import { markError, matchesError } from "../core/errorBrand";
 import type {
+  RecoveryCredential,
   WalletAdapter,
   StorageAdapter,
 } from "../wallet/interfaces";
 import type { DiscoveryAdapter } from "../discovery/interfaces";
+import { describeProviderReachability } from "../discovery/providerReachability";
+import { safeUrl } from "../storage/requestLifecycle/privacy";
 import type { UsageTrackingDriver } from "../storage/usageTracking";
 import type { SdkStore } from "../storage/store";
 import { CashuSpender } from "../wallet/CashuSpender";
-import { BalanceManager } from "../wallet/BalanceManager";
+import { BalanceManager, ProviderTopUpUnresolvedError, isProviderTopUpUnresolvedError } from "../wallet/BalanceManager";
 import { ProviderManager, completionCapFromBody } from "./ProviderManager";
 import { MODEL_PATH_HEADER, canonicalModelPath, modelPathCandidateKey, selectorModelId } from "../utils/modelPaths";
 import type { ModelPathSatsPricing } from "../utils/modelPaths";
@@ -37,6 +54,7 @@ import {
   InsufficientBalanceError,
   toInsufficientBalanceError,
   ProviderMintBalanceError,
+  isProviderMintBalanceError,
   TokenAlreadySpentError,
   MintError,
   InvalidTokenError,
@@ -83,7 +101,7 @@ import {
   extractUsageFromResponseHeaders,
   type UsageTrackingData,
 } from "./usage";
-import { inspectSSEWebStream } from "./sse";
+import { inspectSSEWebStream, isEventStreamContentType } from "./sse";
 import { createDeadlineHandle, withProgress, type InferenceDeadlines } from "./deadlines";
 import type {
   ConfidentialFetchParams,
@@ -104,13 +122,19 @@ import {
   fetchTinfoilPreservingPlaintextErrors,
 } from "./TinfoilSecure";
 import { applyTinfoilReasoningEffort } from "./TinfoilReasoning";
+import { applyAttemptReasoningReplay } from "./ReasoningReplay";
 import { isOpenAiJsonBodyPath } from "../utils/openAiEndpoints";
 
 /**
  * RoutstrClient is the main SDK entry point
  */
 export type AlertLevel = "max" | "min";
-export type RoutstrClientMode = "xcashu" | "apikeys";
+/**
+ * @deprecated The client always settles with API keys. The `"xcashu"`
+ * per-request mode was removed; the alias remains so existing call sites
+ * still typecheck while they drop the argument.
+ */
+export type RoutstrClientMode = "apikeys";
 export type DebugLevel = "DEBUG" | "WARN" | "ERROR";
 
 const TOPUP_MARGIN = 1.4;
@@ -171,11 +195,32 @@ const MAX_NETWORK_RETRIES_PER_PROVIDER = 1;
 const REDACTED_CREDENTIAL = "[REDACTED]";
 
 /** This provider cannot be used without replacing its only refund credential. */
-class RefundPendingKeyError extends Error {
+export class RefundPendingKeyError extends Error {
   constructor(baseUrl: string) {
     super(`API key for ${baseUrl} is unusable but its refund is unresolved; refusing to replace it`);
     this.name = "RefundPendingKeyError";
+    markError(this, "RefundPendingKeyError");
   }
+}
+
+/** Entrypoint-safe identity check: the class is duplicated by tsup `splitting: false`. */
+export function isRefundPendingKeyError(e: unknown): e is RefundPendingKeyError {
+  return matchesError(e, "RefundPendingKeyError");
+}
+
+// Only the preflight funding block may hand these failures to its failover
+// loop. A typed error from exhausted inference failover must not restart it.
+class PreflightFundingError extends Error {
+  constructor(readonly failure: ProviderPrewriteError | ProviderMintBalanceError | RefundPendingKeyError) {
+    super("Provider funding failed before inference", { cause: failure });
+  }
+}
+
+function providerRequestUrl(baseUrl: string, path: string): string {
+  if (!path.startsWith("/") || path.startsWith("//") || path.includes("\\") || path.includes("#")) {
+    throw new ProviderPrewriteError("Expected an absolute path on the selected provider");
+  }
+  return `${baseUrl.replace(/\/$/, "")}${path}`;
 }
 
 interface RequestFailures {
@@ -348,6 +393,7 @@ export interface ModelPathPin {
 }
 
 export interface RoutstrResponse extends Response {
+  readonly attestation?: AttestationMetadata;
   requestId?: string;
   nodeRequestId?: string;
   upstreamResponseId?: string;
@@ -376,7 +422,7 @@ function rewrapBody(response: Response, body: ReadableStream<Uint8Array>): Respo
   });
   for (const key of Object.keys(response)) {
     const value = (response as any)[key];
-    if (value !== undefined) (target as any)[key] = value;
+    if (key !== "attestation" && value !== undefined) (target as any)[key] = value;
   }
   const source = response as any;
   for (const key of [
@@ -385,6 +431,7 @@ function rewrapBody(response: Response, body: ReadableStream<Uint8Array>): Respo
   ]) {
     if (source[key] !== undefined) (target as any)[key] = source[key];
   }
+  copyAttestationMetadata(response, target);
   return target;
 }
 
@@ -406,9 +453,8 @@ function rewrapRoutstrResponse(
   for (const key of [
     "requestId", "nodeRequestId", "upstreamResponseId", "satsSpent", "usage",
     "usageEntryId", "usagePromise", "baseUrl", "token", "selectedMintUrl",
-    "requestResponseLogId", "lifecycleAttemptId", "initialTokenBalanceInSats",
-    "initialTokenBalanceUnknown", "passthrough", "streamError",
-    // A confidential session's settlement (receipt check and xcashu change).
+    "requestResponseLogId", "lifecycleAttemptId", "passthrough", "streamError",
+    // A confidential session's settlement (receipt check and charge).
     "confidentialSettled",
   ]) {
     Object.defineProperty(target, key, {
@@ -421,6 +467,7 @@ function rewrapRoutstrResponse(
   // finalize is deliberately independent: the client-facing wrapper adds a
   // terminal-flush wait without replacing the inspector's accounting function.
   if (source.finalize) target.finalize = source.finalize;
+  copyAttestationMetadata(source, target);
   return target;
 }
 
@@ -774,6 +821,8 @@ export function confidentialRequiredSats(
 }
 
 export interface RouteRequestParams {
+  sessionId?: string;
+  logger?: SdkLogger;
   lifecycle?: RequestLifecycleContext;
   requestLifecycleDriver?: RequestLifecycleDriver;
   trackLifecycle?: boolean;
@@ -856,6 +905,7 @@ export interface RequestResponseLogSink {
 }
 
 export interface RoutstrClientConfig {
+  enclava?: EnclavaOptions;
   requestLifecycleDriver?: RequestLifecycleDriver;
   usageTrackingDriver?: UsageTrackingDriver;
   sdkStore?: SdkStore;
@@ -880,12 +930,30 @@ export interface RoutstrClientConfig {
   tinfoilCacheSecretPath?: string;
 }
 
+// The private field cannot be copied (even by spreading a genuine handle).
+const operationIssuer = Symbol("Enclava operation issuer");
+class RoutingOperation {
+  readonly #owner: RoutstrClient;
+  constructor(issuer: typeof operationIssuer, owner: RoutstrClient, readonly mode: EnclavaMode) {
+    if (issuer !== operationIssuer) throw new TypeError("Invalid operation issuer");
+    this.#owner = owner;
+    Object.freeze(this);
+  }
+  static modeFor(operation: RoutingOperation, owner: RoutstrClient): EnclavaMode {
+    if (operation.#owner !== owner) throw new TypeError("Operation belongs to another client");
+    return operation.mode;
+  }
+}
+export type EnclavaOperation = RoutingOperation;
+
 export class RoutstrClient {
+  private enclavaMode: EnclavaMode = "off";
+  private readonly transport?: EnclavaTransport;
+  private readonly warnedModes = new Set<EnclavaMode>();
   private cashuSpender: CashuSpender;
   private balanceManager: BalanceManager;
   private providerManager: ProviderManager;
   private alertLevel: AlertLevel;
-  private mode: RoutstrClientMode;
   private debugLevel: DebugLevel = "WARN";
   private usageTrackingDriver?: UsageTrackingDriver;
   private requestLifecycleDriver?: RequestLifecycleDriver;
@@ -905,26 +973,36 @@ export class RoutstrClient {
     private storageAdapter: StorageAdapter,
     private discoveryAdapter: DiscoveryAdapter,
     alertLevel: AlertLevel,
-    mode: RoutstrClientMode = "xcashu",
+    /** @deprecated Only `"apikeys"` is accepted; kept for signature compatibility. */
+    _mode: RoutstrClientMode = "apikeys",
     options: RoutstrClientConfig = {}
   ) {
+    const enclava = options.enclava;
+    if (enclava !== undefined && (!enclava || typeof enclava !== "object" || Array.isArray(enclava))) {
+      throw new TypeError("enclava must be a configuration object");
+    }
+    this.transport = enclava?.transport;
     this.logger = (options.logger ?? consoleLogger).child("RoutstrClient");
+    this.setEnclavaMode(enclava?.mode === undefined ? (this.transport ? "auto" : "off") : enclava.mode);
+    if (enclava && enclava.mode === undefined && !this.transport) this.logger.warn("Empty enclava configuration; attestation inactive");
     this.balanceManager = new BalanceManager(
       walletAdapter,
       storageAdapter,
       discoveryAdapter,
       undefined,
-      this.logger
+      this.logger,
+      (baseUrl, mode) => this.providerFetch(baseUrl, mode),
+      () => this.getEnclavaMode()
     );
     this.cashuSpender = new CashuSpender(
       walletAdapter,
       storageAdapter,
       discoveryAdapter,
       this.balanceManager,
-      this.logger
+      this.logger,
+      () => this.getEnclavaMode(),
     );
     this.alertLevel = alertLevel;
-    this.mode = mode;
     this.usageTrackingDriver = options.usageTrackingDriver;
     this.requestLifecycleDriver = options.requestLifecycleDriver;
     this.sdkStore = options.sdkStore;
@@ -937,11 +1015,55 @@ export class RoutstrClient {
       new ProviderManager(discoveryAdapter, this.sdkStore, this.logger);
   }
 
+  /** @internal Host-only snapshot; never derive from request data. */
+  beginEnclavaOperation(): EnclavaOperation { return new RoutingOperation(operationIssuer, this, this.getEnclavaMode()); }
+
+  getEnclavaMode(): EnclavaMode { return this.enclavaMode; }
+
+  setEnclavaMode(mode: EnclavaMode): void {
+    if (!["off", "auto", "required", "exclude"].includes(mode)) throw new TypeError("Invalid Enclava mode");
+    if (mode === "required" && !this.transport) throw new TypeError("Required Enclava mode needs a transport");
+    if ((mode === "auto" || mode === "exclude") && !this.transport?.pinnedOrigins().length && !this.warnedModes.has(mode)) {
+      this.warnedModes.add(mode);
+      this.logger.warn(mode === "auto" ? "no pins configured; attestation inactive" : "no pins configured; nothing to exclude");
+    }
+    this.enclavaMode = mode;
+  }
+
+  isEnclavaPinned(baseUrl: string): boolean {
+    if (!this.transport) return false;
+    let origin: string;
+    try { origin = new URL(baseUrl).origin; } catch { return false; }
+    return this.transport.isPinned(origin);
+  }
+
+  async primeEnclavaProviders(force = false): Promise<Map<string, PromiseSettledResult<void>>> {
+    return this.transport?.prime(force) ?? new Map();
+  }
+
+  protected providerFetch(baseUrl: string, mode: EnclavaMode): ProviderFetch {
+    return mode === "off" || !this.transport ? ambientProviderFetch(baseUrl) : this.transport.fetch(new URL(baseUrl).origin, mode);
+  }
+
+  private treatAsTee(baseUrl: string, mode: EnclavaMode): boolean {
+    return (mode === "auto" || mode === "required") && this.isEnclavaPinned(baseUrl);
+  }
+
+  private _assertModeAllowsProvider(baseUrl: string, mode: EnclavaMode): void {
+    if (mode === "required" && !this.isEnclavaPinned(baseUrl)) throw new EnclavaNotEligibleError(mode, "not-pinned", baseUrl);
+    if (mode === "exclude" && this.isEnclavaPinned(baseUrl)) throw new EnclavaNotEligibleError(mode, "pinned-excluded", baseUrl);
+  }
+
+  protected async _assertFundingReady(baseUrl: string, mode: EnclavaMode, signal?: AbortSignal): Promise<void> {
+    if (this.treatAsTee(baseUrl, mode)) await this.transport!.assertReady(new URL(baseUrl).origin, mode, signal);
+    throwIfFundingAborted(signal);
+  }
+
   /**
-   * Get the current client mode
+   * @deprecated The client has a single payment mode.
    */
   getMode(): RoutstrClientMode {
-    return this.mode;
+    return "apikeys";
   }
 
   /** The configured lifecycle driver, for wrappers creating an ingress context. */
@@ -957,7 +1079,8 @@ export class RoutstrClient {
     this.debugLevel = level;
   }
 
-  private _log(level: "DEBUG" | "WARN" | "ERROR", ...args: unknown[]): void {
+  private _log(callLogger: SdkLogger | undefined, level: "DEBUG" | "WARN" | "ERROR", ...args: unknown[]): void {
+    const logger = callLogger ?? this.logger;
     const levelPriority: Record<DebugLevel, number> = {
       DEBUG: 0,
       WARN: 1,
@@ -967,13 +1090,13 @@ export class RoutstrClient {
     if (levelPriority[level] >= levelPriority[this.debugLevel]) {
       switch (level) {
         case "DEBUG":
-          this.logger.log(...args);
+          logger.log(...args);
           break;
         case "WARN":
-          this.logger.warn(...args);
+          logger.warn(...args);
           break;
         case "ERROR":
-          this.logger.error(...args);
+          logger.error(...args);
           break;
       }
     }
@@ -1017,19 +1140,20 @@ export class RoutstrClient {
    *
    * Accounting runs behind the response (`finalize()`), never in front of it.
    */
-  async routeRequest(params: RouteRequestParams): Promise<RoutstrResponse> {
+  async routeRequest(params: RouteRequestParams, operation?: EnclavaOperation): Promise<RoutstrResponse> {
+    const mode = operation === undefined ? this.getEnclavaMode() : RoutingOperation.modeFor(operation, this);
     const eligible = shouldTrackRequestLifecycle(params.method, params.path);
     const lifecycle = params.lifecycle ?? (params.trackLifecycle !== false && eligible
       ? await beginRequestLifecycle({ driver: params.requestLifecycleDriver ?? this.requestLifecycleDriver,
           method: params.method, path: params.path, modelId: params.modelId,
-          stream: Boolean((params.body as any)?.stream), mode: this.mode, logger: this.logger })
+          stream: Boolean((params.body as any)?.stream), mode: "apikeys", logger: params.logger ?? this.logger })
       : undefined);
     const controller = new AbortController();
     const abort = () => controller.abort(params.signal?.reason);
     if (lifecycle) params.signal?.addEventListener("abort", abort, { once: true });
     if (params.signal?.aborted) abort();
     const transportState: { nodeRequestId?: string; baseUrl?: string; attemptId?: string; errorType?: string; errorCode?: string } = {};
-    const local = { ...params, lifecycle, signal: lifecycle ? controller.signal : params.signal, transportState };
+    const local = { ...params, mode, lifecycle, signal: lifecycle ? controller.signal : params.signal, transportState };
     try {
       let response = await this._routeRequest(local) as RoutstrResponse;
       if (!lifecycle) { params.signal?.removeEventListener("abort", abort); return response; }
@@ -1052,7 +1176,7 @@ export class RoutstrClient {
             endedAt: Date.now(), ...(outcome === "failed" && original.ok ? { failurePhase: "stream" as const } : {}),
             upstreamResponseId: original.upstreamResponseId,
           });
-          await lifecycle.event(original.headers.get("content-type")?.includes("text/event-stream")
+          await lifecycle.event(isEventStreamContentType(original.headers.get("content-type"))
             ? outcome === "succeeded" ? "stream_completed" : outcome === "aborted" ? "stream_cancelled" : "stream_error"
             : "response_completed");
           await lifecycle.finish({ outcome, httpStatus: original.status,
@@ -1070,17 +1194,17 @@ export class RoutstrClient {
       let accountingPromise: Promise<number> | undefined;
       const accounting = () => accountingPromise ??= Promise.resolve().then(() => original.finalize?.() ?? 0);
       let settlement: Promise<void> | undefined;
-      const logSettlementError = (error: unknown) => this._log("ERROR", "[RoutstrClient] stream settlement failed:", error);
+      const logSettlementError = (error: unknown) => this._log(params.logger, "ERROR", "[RoutstrClient] stream settlement failed:", error);
       let streamController: ReadableStreamDefaultController<Uint8Array> | undefined;
       let streamReader: ReadableStreamDefaultReader<Uint8Array> | undefined;
       const onAbort = () => {
         if (transportComplete) return;
         void finish("aborted").then(() => {
-          try { streamController?.error(new DOMException("Request aborted", "AbortError")); } catch { /* already closed */ }
+          try { streamController?.error(params.signal?.reason); } catch { /* already closed */ }
           void streamReader?.cancel().catch(() => {});
         });
       };
-      if (!original.ok || !original.headers.get("content-type")?.includes("text/event-stream") || !original.body) {
+      if (!original.ok || !isEventStreamContentType(original.headers.get("content-type")) || !original.body) {
         await finish(params.signal?.aborted ? "aborted" : original.ok ? "succeeded" : "failed");
         // No stream to release it later, and no per-chunk re-arm to drive it.
         (original as any).releaseDeadline?.();
@@ -1152,13 +1276,12 @@ export class RoutstrClient {
   }
 
   /**
-   * The usage row (and, with an API key, the balance) of an upstream error a
-   * confidential session returned: the charge is the verified receipt's
-   * (`confidentialSettled`, also in `x-routstr-cost-msats`). A one-off
-   * bearer's change was taken where the error was returned.
+   * The usage row and the key balance of an upstream error a confidential
+   * session returned: the charge is the verified receipt's
+   * (`confidentialSettled`, also in `x-routstr-cost-msats`).
    */
   private async _accountConfidentialUpstreamError(
-    params: RouteRequestParams,
+    params: RouteRequestParams & { mode: EnclavaMode },
     prepared: Awaited<ReturnType<RoutstrClient["_prepareRoutedRequest"]>>
   ): Promise<number> {
     const source = prepared.response;
@@ -1172,40 +1295,27 @@ export class RoutstrClient {
       headers.set("x-routstr-cost-msats", String(cost));
     }
     const response = new Response(null, { status: source.status, headers });
-    const requestId = params.lifecycle?.requestId;
-    let satsSpent: number;
-    if (this.mode === "xcashu") {
-      satsSpent = extractUsageFromResponseHeaders(headers)?.reportedSatsCost ?? 0;
-      await this._trackResponseUsage({
-        token: prepared.tokenUsed,
-        baseUrl: prepared.baseUrlUsed,
-        response,
-        responseBody: null,
-        modelId: prepared.modelId,
-        satsSpent,
-        requestId,
-        clientApiKey: prepared.clientApiKey,
-      });
-    } else {
-      satsSpent = await this._handlePostResponseBalanceUpdate({
-        token: prepared.tokenUsed,
-        baseUrl: prepared.baseUrlUsed,
-        initialTokenBalance: prepared.tokenBalanceInSats,
-        response,
-        responseBody: null,
-        modelId: prepared.modelId,
-        requestId,
-        clientApiKey: prepared.clientApiKey,
-      });
-    }
+    const satsSpent = await this._handlePostResponseBalanceUpdate({
+      sessionId: params.sessionId,
+      logger: params.logger,
+      mode: params.mode,
+      token: prepared.tokenUsed,
+      baseUrl: prepared.baseUrlUsed,
+      response,
+      responseBody: null,
+      modelId: prepared.modelId,
+      lifecycleRequestId: params.lifecycle?.requestId,
+      clientApiKey: prepared.clientApiKey,
+    });
     (source as any).satsSpent = satsSpent;
     if ((response as any).usageEntryId !== undefined) (source as any).usageEntryId = (response as any).usageEntryId;
     return satsSpent;
   }
 
-  private async _routeRequest(params: RouteRequestParams): Promise<Response> {
+  private async _routeRequest(params: RouteRequestParams & { mode: EnclavaMode }): Promise<Response> {
     // Refuse before any credential or deposit: the confidential transport
-    // only speaks chat completions, and must never fall back to plaintext.
+    // only speaks chat completions and image generation, and must never
+    // fall back to plaintext.
     if (params.confidential && !isConfidentialEndpoint(params.method, params.path)) {
       throw new Error(
         `confidential mode supports only POST /v1/chat/completions and /v1/images/generations, not ${params.method} ${params.path}`
@@ -1223,7 +1333,7 @@ export class RoutstrClient {
     try {
       const contentType =
         prepared.response.headers.get("content-type") || "";
-      const isSSE = contentType.includes("text/event-stream");
+      const isSSE = isEventStreamContentType(contentType);
 
       // Error payment recovery is handled in _handleErrorResponse. There is no
       // successful usage to account for; keep finalization off passthrough errors.
@@ -1234,11 +1344,10 @@ export class RoutstrClient {
         // like any settled request.
         if (prepared.response.headers.has("x-routstr-confidential-sid")) {
           const accounting = this._accountConfidentialUpstreamError(params, prepared).catch((error) => {
-            this._log("ERROR", "[RoutstrClient] accounting a confidential upstream error failed:", error);
+            this._log(params.logger, "ERROR", "[RoutstrClient] accounting a confidential upstream error failed:", error);
             return 0;
           });
-          const change = (prepared.response as any).confidentialChangeReceived as Promise<unknown> | undefined;
-          (prepared.response as any).finalize = () => (change ? change.then(() => accounting) : accounting);
+          (prepared.response as any).finalize = () => accounting;
         }
         return prepared.response;
       }
@@ -1270,7 +1379,7 @@ export class RoutstrClient {
           // legitimate read failures (EHBP/encrypted payloads, non-JSON
           // bodies). Handing back a response whose body is already dead would
           // report success for a request that failed, and record no fault.
-          if (prepared.deadlineExpired?.()) throw error;
+          if (prepared.deadlineExpired?.() || isProviderDeadlineError(error)) throw error;
           // Encrypted (EHBP/Tinfoil) or non-JSON body: usage then comes from the
           // response headers, exactly as when accounting read the body itself.
           jsonBody = undefined;
@@ -1279,6 +1388,7 @@ export class RoutstrClient {
       const accountingResponse = isSSE || isImage
         ? prepared.response
         : prepared.response.clone();
+      copyAttestationMetadata(prepared.response, accountingResponse);
 
       // `requestId` is documented as immediately available, so publish it before
       // the response leaves: the SDK UUID when the request is tracked, otherwise
@@ -1296,18 +1406,17 @@ export class RoutstrClient {
         // (usage proof + charge); balance accounting must read it afterwards.
         // A failed settlement check already errored the response stream; the
         // balance is still re-read, since the node may have charged.
-        // A one-off bearer's change comes with the settlement (a stream's
-        // wrapper copied the headers before the transport could set it).
         const settlement = (await (prepared.response as any).confidentialSettled?.catch((error: unknown) => {
-          // The message only: the error may carry a one-off bearer's change
-          // token (`cashuChange`), which must never reach a log.
+          // The message only: never the error object, whose fields are the
+          // transport's.
           this._log(
+            params.logger,
             "ERROR",
             "[RoutstrClient] confidential settlement check failed:",
             error instanceof Error ? `${error.name}: ${error.message}` : String(error)
           );
-          return { change: (error as { cashuChange?: unknown } | undefined)?.cashuChange };
-        })) as { change?: unknown; costMsats?: unknown } | undefined;
+          return undefined;
+        })) as { costMsats?: unknown } | undefined;
         // The node's charge from the verified receipt. A confidential chat
         // response carries no cost of its own (the provider's usage event
         // has none, and a stream's headers left before the receipt existed):
@@ -1334,16 +1443,15 @@ export class RoutstrClient {
         }
         const requestId = params.lifecycle?.requestId ?? upstreamResponseId;
         const satsSpent = await this._handlePostResponseBalanceUpdate({
+          sessionId: params.sessionId,
+          logger: params.logger, mode: params.mode,
           token: prepared.tokenUsed,
           baseUrl: prepared.baseUrlUsed,
-          initialTokenBalance: prepared.tokenBalanceInSats,
           response: accountingResponse,
           responseBody: jsonBody,
-          refundToken:
-            typeof settlement?.change === "string" ? settlement.change : undefined,
           modelId: prepared.modelId,
           usage,
-          requestId,
+          lifecycleRequestId: params.lifecycle?.requestId,
           clientApiKey: prepared.clientApiKey,
         });
         (prepared.response as any).satsSpent = satsSpent;
@@ -1358,7 +1466,7 @@ export class RoutstrClient {
       // caller ignores it. `satsSpent` and `usage` are filled in when it settles.
       const finalizePromise = runFinalize()
         .catch((error) => {
-          this._log("ERROR", "[RoutstrClient] response finalize failed:", error);
+          this._log(params.logger, "ERROR", "[RoutstrClient] response finalize failed:", error);
           return 0;
         })
         .finally(() => {
@@ -1382,7 +1490,7 @@ export class RoutstrClient {
    * an unresolved refund prevents funding this one.
    */
   private async _prepareRoutedRequestWithMintFailover(
-    params: RouteRequestParams
+    params: RouteRequestParams & { mode: EnclavaMode }
   ): Promise<Awaited<ReturnType<RoutstrClient["_prepareRoutedRequest"]>>> {
     let current = params;
     let previousPreflightBaseUrl = params.baseUrl;
@@ -1398,8 +1506,9 @@ export class RoutstrClient {
       try {
         if (current !== params) await current.lifecycle?.event("preflight_provider_failover", { from: previousPreflightBaseUrl, to: current.baseUrl, reason: failoverReason });
         previousPreflightBaseUrl = current.baseUrl;
-        return await this._prepareRoutedRequest(current);
-      } catch (error) {
+        return await this._prepareRoutedRequest(current, attempted);
+      } catch (caught) {
+        throwIfFundingAborted(current.signal);
         // A node whose signed offer does not qualify (unreachable, not signed
         // by a pinned key, another upstream host, the model not priced, the
         // request not one it can pin): nothing was spent on it, so the next
@@ -1407,17 +1516,17 @@ export class RoutstrClient {
         // candidates. Never for a caller-pinned provider or model path, and
         // never for a failure that is this client's own.
         if (
-          error !== null &&
-          typeof error === "object" &&
-          confidentialQualifyFailures.has(error) &&
+          caught !== null &&
+          typeof caught === "object" &&
+          confidentialQualifyFailures.has(caught) &&
           current.confidential
         ) {
           // A probe's own failure replaces the cooldown error that skipped
           // the node earlier: the probe did ask it.
-          if (current.confidentialOfferProbe === current.baseUrl) firstQualifyError = error;
-          firstQualifyError ??= error;
-          if (isLocalConfidentialFailure(error)) throw firstQualifyError;
-          if (current.confidentialOfferProbe !== current.baseUrl) noteConfidentialCooling(cooling, current.baseUrl, error);
+          if (current.confidentialOfferProbe === current.baseUrl) firstQualifyError = caught;
+          firstQualifyError ??= caught;
+          if (isLocalConfidentialFailure(caught)) throw firstQualifyError;
+          if (current.confidentialOfferProbe !== current.baseUrl) noteConfidentialCooling(cooling, current.baseUrl, caught);
           const pinnedSelector = this._findModelPathHeader(current.headers ?? {});
           let next: string | null = null;
           if (current.modelId && !current.pinnedProvider && !(pinnedSelector && !current.autoModelPath)) {
@@ -1427,6 +1536,7 @@ export class RoutstrClient {
               current.baseUrl,
               attempted,
               await this._fundedMintUrls(),
+              current.mode,
               true
             );
             if (next && attempted.has(next)) next = null;
@@ -1439,10 +1549,10 @@ export class RoutstrClient {
           }
           next ??= probe ?? null;
           if (!next) throw firstQualifyError;
-          this._log(
+          this._log(params.logger,
             "WARN",
             `[RoutstrClient] routeRequest: ${current.baseUrl} does not qualify for a confidential session; trying ${next}`,
-            error instanceof Error ? error.message : String(error)
+            caught instanceof Error ? caught.message : String(caught)
           );
           failoverReason = "confidential_not_qualified";
           // An SDK-chosen model path belongs to the node it was chosen for.
@@ -1459,9 +1569,12 @@ export class RoutstrClient {
           };
           continue;
         }
-        if (!(error instanceof ProviderMintBalanceError || error instanceof RefundPendingKeyError)) throw error;
+        if (!(caught instanceof PreflightFundingError)) throw caught;
+        const error = caught.failure;
         failoverReason = "preflight_funding";
-        const reason = error instanceof RefundPendingKeyError ? "refund_pending" : "provider_mint_balance";
+        if (isProviderPrewriteError(error)) this.providerManager.markFailed(current.baseUrl, error.name);
+        const reason = isProviderPrewriteError(error) ? "provider_prewrite"
+          : isRefundPendingKeyError(error) ? "refund_pending" : "provider_mint_balance";
         await current.lifecycle?.event("preflight_funding_failed", { reason }, { baseUrl: current.baseUrl });
         const selector = this._findModelPathHeader(current.headers ?? {});
         if (current.pinnedProvider || (selector && !current.autoModelPath)) {
@@ -1469,6 +1582,9 @@ export class RoutstrClient {
         }
         attempted.add(current.baseUrl);
         if (!current.modelId) throw error;
+        // Prefer providers the funded mints can already pay. A provider that
+        // needs a fresh bootstrap key is still a candidate: the deposit is
+        // sized by this request, exactly as for any other provider.
         const fundedMints = await this._fundedMintUrls();
         if (current.autoModelPath) {
           triedModelPaths.add(modelPathCandidateKey(
@@ -1480,6 +1596,7 @@ export class RoutstrClient {
               excludeBaseUrls: attempted,
               excludeModelPaths: triedModelPaths,
               acceptableMintUrls: fundedMints,
+              ...this._enclavaRankingOptions(current.mode),
             }
           );
           const nextSelector = next?.selector;
@@ -1496,10 +1613,11 @@ export class RoutstrClient {
               current.baseUrl,
               attempted,
               fundedMints,
+              current.mode,
               Boolean(current.confidential)
             );
             if (!fallback || attempted.has(fallback)) throw error;
-            this._log(
+            this._log(params.logger,
               "WARN",
               `[RoutstrClient] routeRequest: ${reason} on ${current.baseUrl} and no model-path route left; failing over unpinned to ${fallback}`
             );
@@ -1527,10 +1645,11 @@ export class RoutstrClient {
           current.baseUrl,
           attempted,
           fundedMints,
+          current.mode,
           Boolean(current.confidential)
         );
         if (!nextProvider || attempted.has(nextProvider)) throw error;
-        this._log(
+        this._log(params.logger,
           "WARN",
           `[RoutstrClient] routeRequest: ${reason} on ${current.baseUrl}; failing over to ${nextProvider}`
         );
@@ -1546,12 +1665,10 @@ export class RoutstrClient {
       .map(([mintUrl]) => (mintUrl.endsWith("/") ? mintUrl.slice(0, -1) : mintUrl));
   }
 
-  private async _prepareRoutedRequest(params: RouteRequestParams): Promise<{
+  private async _prepareRoutedRequest(params: RouteRequestParams & { mode: EnclavaMode }, priorExclusions?: ReadonlySet<string>): Promise<{
     response: Response;
     tokenUsed: string;
     baseUrlUsed: string;
-    tokenBalanceInSats: number;
-    tokenBalanceUnknown: boolean;
     modelId?: string;
     capturedUsage?: UsageTrackingData;
     capturedResponseId?: string;
@@ -1578,14 +1695,14 @@ export class RoutstrClient {
       userCacheSecret: providedUserCacheSecret,
     } = params;
 
+    this._assertModeAllowsProvider(baseUrl, params.mode);
+    providerRequestUrl(baseUrl, requestPath);
     const userCacheSecret = providedUserCacheSecret ?? this.userCacheSecret;
 
     // Extract clientApiKey for tracking. Only explicitly allowed routing headers
     // may be forwarded; client credentials must never replace SDK payment auth.
     const clientApiKey =
       providedClientApiKey ?? this._extractClientApiKey(headers);
-
-    await this._checkBalance(baseUrl);
 
     let requiredSats = 1;
     let selectedModel: Model | undefined;
@@ -1641,7 +1758,7 @@ export class RoutstrClient {
           ? callerMaxTokens(requestBodyForPricing)
           : completionCapFromBody(requestBodyForPricing);
 
-        this._log(
+        this._log(params.logger,
           "DEBUG",
           "[RoutstrClient] generic request pricing input",
           {
@@ -1670,6 +1787,9 @@ export class RoutstrClient {
       }
     }
 
+    if ((params.mode === "required" || params.mode === "exclude") && modelId && !selectedModel) {
+      throw new EnclavaNotEligibleError(params.mode, "no-eligible-provider");
+    }
     // A confidential image request: the deposit is the signed per-image price.
     if (confidentialImages) {
       const imageSats = confidentialImageRequiredSats(
@@ -1696,7 +1816,7 @@ export class RoutstrClient {
     // failover is disabled for caller-pinned requests in _handleErrorResponse.
     // An SDK auto-pin (params.autoModelPath) may fail over, with the selector
     // swapped for one the next node advertised.
-    // Never spread incoming headers: Authorization, X-Cashu, cookies, etc. belong
+    // Never spread incoming headers: Authorization, cookies, etc. belong
     // to the caller, not the upstream payment connection.
     const baseHeaders = this._buildBaseHeaders();
     const modelPathSelector = this._findModelPathHeader(headers);
@@ -1713,7 +1833,7 @@ export class RoutstrClient {
       if (!FORWARDED_INFERENCE_HEADERS.has(lower)) continue;
       const text = String(value);
       if (!isForwardableHeaderValue(text)) {
-        this._log(
+        this._log(params.logger,
           "WARN",
           `[RoutstrClient] dropping ${lower}: not a forwardable header value`
         );
@@ -1755,14 +1875,14 @@ export class RoutstrClient {
     const tinfoilEnabled = Boolean(modelId && isTinfoilModel(modelId));
 
     if (tinfoilEnabled) {
-      this._log(
+      this._log(params.logger,
         "DEBUG",
         `[RoutstrClient] Attesting Tinfoil model ${modelId} before spend`
       );
 
       const { verification } = await prepareTinfoilClient({ baseUrl });
 
-      this._log(
+      this._log(params.logger,
         "DEBUG",
         `[RoutstrClient] Tinfoil attestation passed, enclave=${verification.enclaveHost}, codeFingerprint=${verification.codeFingerprint.slice(0, 16)}...`
       );
@@ -1780,37 +1900,34 @@ export class RoutstrClient {
 
     throwIfFundingAborted(params.signal);
 
-    // Spend tokens for the actual request
-    const spendResult = await this._spendToken({
-      mintUrl,
-      amount: requiredSats,
-      baseUrl,
-      signal: params.signal,
-    });
+    const { token, selectedMintUrl } = await (async () => {
+      try {
+        await this._assertFundingReady(baseUrl, params.mode, params.signal);
+        // Surface an unresolved TEE top-up before an empty local wallet masks
+        // it and prevents fallback to a provider that already holds credit.
+        if (this.treatAsTee(baseUrl, params.mode) && !this.storageAdapter.getApiKey(baseUrl)) {
+          this.balanceManager.assertNoUnresolvedTopUp(baseUrl);
+        }
+        await this._checkBalance(baseUrl);
+        const spendResult = await this._spendToken({
+          logger: params.logger, mode: params.mode,
+          mintUrl, amount: requiredSats, baseUrl, signal: params.signal,
+        });
 
-    const {
-      token,
-      tokenBalance,
-      tokenReserved,
-      tokenBalanceUnit,
-      tokenBalanceUnknown,
-      selectedMintUrl,
-    } = spendResult;
-
-    // Wait for a topup when the stored available balance cannot cover this
-    // request. Within the margin, refill in the background without delaying
-    // a request that can already succeed.
-    await this._topUpIfNeeded({
-      token,
-      baseUrl,
-      mintUrl,
-      requiredSats,
-      tokenBalance,
-      tokenReserved,
-      tokenBalanceUnit,
-      tokenBalanceUnknown,
-      signal: params.signal,
-    });
+        // Wait for a necessary top-up; ordinary providers may refill the
+        // margin in the background when the key can cover the request.
+        await this._topUpIfNeeded({
+          logger: params.logger, mode: params.mode,
+          ...spendResult, baseUrl, mintUrl, requiredSats, signal: params.signal,
+        });
+        return spendResult;
+      } catch (error) {
+        if (isProviderPrewriteError(error) || isProviderMintBalanceError(error) || isRefundPendingKeyError(error)) {
+          throw new PreflightFundingError(error);
+        }
+        throw error;
+      }
+    })();
 
     // Build final request headers (auth + Tinfoil model hint)
     const finalHeaders = this._withAuthAndTinfoilHeaders(
@@ -1848,29 +1965,19 @@ export class RoutstrClient {
       // it can get lost.
       autoModelPath: params.autoModelPath,
       pinnedProvider: params.pinnedProvider,
+      logger: params.logger, mode: params.mode,
       requestedModelId: modelId,
       confidential: params.confidential,
+      ...(priorExclusions?.size ? { failures: {
+        attemptedProviders: new Set(priorExclusions),
+        providerWideExclusions: new Set(priorExclusions),
+        statuses: [], errors: [],
+      } } : {}),
     });
 
     try {
-      let tokenBalanceInSats = getBalanceInSats(tokenBalance, tokenBalanceUnit);
-      let initialTokenBalanceUnknown = tokenBalanceUnknown;
       const baseUrlUsed = (response as any).baseUrl || baseUrl;
       const tokenUsed = (response as any).token || token;
-
-      // If failover occurred, use the initial balance captured when the
-      // failover token was created. Do not query here: by the time fetch returns,
-      // the provider may already have charged the request.
-      if (baseUrlUsed !== baseUrl || tokenUsed !== token) {
-        if (typeof (response as any).initialTokenBalanceInSats === "number") {
-          tokenBalanceInSats = (response as any).initialTokenBalanceInSats;
-          initialTokenBalanceUnknown = Boolean(
-            (response as any).initialTokenBalanceUnknown
-          );
-        } else {
-          initialTokenBalanceUnknown = true;
-        }
-      }
 
       const contentType = response.headers.get("content-type") || "";
       let processedResponse = response;
@@ -1883,7 +1990,7 @@ export class RoutstrClient {
 
       if (
         !(response as any).passthrough &&
-        contentType.includes("text/event-stream") &&
+        isEventStreamContentType(contentType) &&
         response.body
       ) {
         // Tee the upstream Web stream: one branch goes untouched to the client,
@@ -1899,11 +2006,34 @@ export class RoutstrClient {
           ? undefined
           : this.requestResponseLogSink;
 
-        processedResponse = new Response(clientStream, {
+        const stopInspection = new AbortController();
+        const reader = clientStream.getReader();
+        const finishStream = () => (response as any).releaseDeadline?.();
+        const callerStream = new ReadableStream<Uint8Array>({
+          async pull(controller) {
+            try {
+              const { done, value } = await reader.read();
+              if (done) { finishStream(); controller.close(); }
+              else controller.enqueue(value);
+            } catch (error) {
+              finishStream();
+              controller.error(error);
+            }
+          },
+          cancel(reason) {
+            // A tee only cancels its source once both branches stop. Cancel
+            // accounting too, even without request lifecycle tracking.
+            stopInspection.abort(reason);
+            finishStream();
+            return reader.cancel(reason);
+          },
+        }, { highWaterMark: 0 });
+        processedResponse = new Response(callerStream, {
           status: response.status,
           statusText: response.statusText,
           headers: response.headers,
         });
+        copyAttestationMetadata(response, processedResponse);
 
         (processedResponse as any).lifecycleAttemptId = (response as any).lifecycleAttemptId;
         (processedResponse as any).baseUrl = (response as any).baseUrl;
@@ -1932,6 +2062,7 @@ export class RoutstrClient {
             (processedResponse as any).upstreamResponseId = responseId;
           },
           {
+            signal: stopInspection.signal,
             onErrorEnvelope: () => { (processedResponse as any).streamError = true; },
             onRawChunk: (_chunk, sequence, text) => {
               void logSink?.logResponseChunk?.(
@@ -1956,8 +2087,6 @@ export class RoutstrClient {
         response: processedResponse,
         tokenUsed,
         baseUrlUsed,
-        tokenBalanceInSats,
-        tokenBalanceUnknown: initialTokenBalanceUnknown,
         modelId,
         capturedUsage,
         capturedResponseId,
@@ -2045,6 +2174,8 @@ export class RoutstrClient {
     autoModelPath?: ModelPathPin;
     /** Caller forced a provider: never fail over to another node. */
     pinnedProvider?: boolean;
+    mode: EnclavaMode;
+    logger?: SdkLogger;
     /**
      * The model id the caller originally requested. Cooldown keys, failover
      * candidate search and per-provider model lookup are all keyed by this
@@ -2060,6 +2191,7 @@ export class RoutstrClient {
     attemptKind?: "mint_retry";
   }): Promise<Response> {
     const { path, method, body, baseUrl, token, headers, tinfoilEnabled, signal } = params;
+    this._assertModeAllowsProvider(baseUrl, params.mode);
 
     // Bail out early if already aborted.
     if (signal?.aborted) {
@@ -2090,17 +2222,18 @@ export class RoutstrClient {
     });
     const attemptSignal = deadline.signal;
 
-      // EHBP seals the body end to end, so the proxy cannot translate a
-      // reasoning effort for us: map the caller's level onto the exact value
-      // the target model accepts before the request is encrypted. Applied per
-      // attempt, because a failover target publishes its own effort map.
-      const attemptBody = tinfoilEnabled
-        ? applyTinfoilReasoningEffort(body, params.selectedModel?.reasoning)
+    // Wire-only transforms belong here: params.body stays intact for retries.
+    // EHBP attempts use their enclave's advertised effort map. Ordinary chat
+    // attempts adapt replay only for an explicitly identified upstream.
+    const attemptBody = tinfoilEnabled
+      ? applyTinfoilReasoningEffort(body, params.selectedModel?.reasoning)
+      : method === "POST"
+        ? applyAttemptReasoningReplay(body, path, this._findModelPathHeader(params.baseHeaders))
         : body;
-      const requestBodyText =
-        attemptBody === undefined || method === "GET"
-          ? undefined
-          : JSON.stringify(attemptBody);
+    const requestBodyText =
+      attemptBody === undefined || method === "GET"
+        ? undefined
+        : JSON.stringify(attemptBody);
     const previousUrl = params.transportState?.baseUrl;
     if (previousUrl) await params.lifecycle?.event(previousUrl !== baseUrl ? "provider_failover" : "retry_decision", {
       from: previousUrl, to: baseUrl, reason: params.attemptKind ?? (previousUrl !== baseUrl ? "provider_error" : "same_provider_retry"),
@@ -2120,7 +2253,22 @@ export class RoutstrClient {
     let headersReceived = false;
     const releaseHold = trackInFlight(providerKey(baseUrl, token), signal);
     try {
-      const url = `${baseUrl.replace(/\/$/, "")}${path}`;
+      const url = providerRequestUrl(baseUrl, path);
+      if (this.getDebugLevel() === "DEBUG") {
+        let lastModelFetchAt: number | null | undefined;
+        try {
+          lastModelFetchAt = this.discoveryAdapter?.getProviderLastUpdate?.(baseUrl);
+        } catch {
+          // A diagnostic lookup must not prevent the attempt.
+        }
+        const modelId = params.requestedModelId ?? params.selectedModel?.id;
+        const label = modelId ? ` for ${modelId}` : "";
+        // safeUrl drops userinfo, query and fragment; never log auth headers.
+        this._log(params.logger, "DEBUG", redactCredentials(
+          `Attempting provider${label}: ${safeUrl(url)} (${describeProviderReachability(lastModelFetchAt)})`,
+          [token, params.userCacheSecret],
+        ));
+      }
       // A confidential request exists so that its prompt and response stay
       // on this machine and out of every log: the raw request/response sink
       // is skipped for it unless the caller opted in (`logPlaintext`).
@@ -2140,36 +2288,42 @@ export class RoutstrClient {
         headers,
         body: attemptBody,
         rawBody: requestBodyText,
-      }); } catch { this._log("ERROR", "Request response log sink failed"); }
+      }); } catch { this._log(params.logger, "ERROR", "Request response log sink failed"); }
 
       if (attempt) await params.lifecycle?.updateAttempt(attempt.attemptId, { requestLogId });
 
-      // Request headers contain bearer credentials / x-cashu tokens. The
+      // Request headers contain bearer payment credentials. The
       // request-response sink has its own header redaction; do not log raw headers.
 
       let response: Response;
       try {
+        // A confidential request never goes through `providerFetch` (plain
+        // or Enclava-attested): its transport is the TLS relay, and there is
+        // no plaintext fallback.
+        const dispatch = params.confidential
+          ? undefined
+          : guardedProviderFetch(baseUrl, this.providerFetch(baseUrl, params.mode));
         response = params.confidential
           ? await requireConfidentialTransport()({
               baseUrl,
               body,
               bearer: token,
               options: params.confidential,
-            // Requests of different scopes never share a connection to the provider.
-            reuseScope: params.confidential.reuseScope,
-            // Chat: the node's announced reservation may not exceed what its
-            // own formula gives for this model on this node (none when the
-            // client cannot compute that bound).
-            maxReservationMsat: confidentialCeiling(params.selectedModel),
+              // Requests of different scopes never share a connection to the provider.
+              reuseScope: params.confidential.reuseScope,
+              // Chat: the node's announced reservation may not exceed what its
+              // own formula gives for this model on this node (none when the
+              // client cannot compute that bound).
+              maxReservationMsat: confidentialCeiling(params.selectedModel),
               method,
               path,
-              returnChange: this.mode === "xcashu",
               signal,
             })
           : tinfoilEnabled
           ? await fetchTinfoilPreservingPlaintextErrors(
               {
                 baseUrl,
+                providerFetch: dispatch!,
                 userCacheSecret: params.userCacheSecret,
                 tinfoilCacheSecretPath: params.tinfoilCacheSecretPath,
               },
@@ -2181,7 +2335,7 @@ export class RoutstrClient {
                 signal: attemptSignal,
               }
             )
-          : await fetch(url, {
+          : await dispatch!(url, {
               method,
               headers,
               body: requestBodyText,
@@ -2190,7 +2344,7 @@ export class RoutstrClient {
       } catch (error) {
         // A local deadline that expires before headers must not be mistaken
         // for a caller abort: the caller did not cancel, the provider stalled.
-        if (deadline.timedOut()) throw deadline.reason();
+        if (deadline.timedOut() && !isProviderPrewriteError(error)) throw deadline.reason();
         throw error;
       }
       headersReceived = true;
@@ -2200,7 +2354,7 @@ export class RoutstrClient {
       // or an optional overall budget for a non-streaming body, where silence
       // until the complete body is expected.
       if (deadline.timedOut()) throw deadline.reason();
-      const isEventStream = (response.headers.get("content-type") || "").includes("text/event-stream");
+      const isEventStream = isEventStreamContentType(response.headers.get("content-type"));
 
       // Bound only the window in which the upstream is actually being waited on
       // (see withProgress): a consumer that stops reading is backpressure, not a
@@ -2235,7 +2389,7 @@ export class RoutstrClient {
               // must never cool a healthy provider down.
               if (!deadline.timedOut()) return;
               const reason = deadline.reason();
-              this._log("ERROR", "[RoutstrClient] Stream stalled after headers; cooling down provider", {
+              this._log(params.logger, "ERROR", "[RoutstrClient] Stream stalled after headers; cooling down provider", {
                 baseUrl,
                 path,
                 timeoutMs: (reason as { timeoutMs?: number })?.timeoutMs,
@@ -2273,8 +2427,6 @@ export class RoutstrClient {
         });
         await params.lifecycle?.event("response_received", { httpStatus: response.status }, { attemptId: attempt.attemptId, baseUrl });
       }
-      if (this.mode === "xcashu") this._log("DEBUG", "response,", response);
-
       (response as any).baseUrl = baseUrl;
       (response as any).token = token;
       (response as any).selectedMintUrl = params.selectedMintUrl;
@@ -2293,41 +2445,11 @@ export class RoutstrClient {
         // same request again on another node and pay for it twice, and the
         // refund/cooldown logic below was written for node-originated errors.
         if (params.confidential && response.headers.has("x-routstr-confidential-sid")) {
-          this._log("WARN", "[RoutstrClient] confidential upstream error; returned as is (no failover)", {
+          this._log(params.logger, "WARN", "[RoutstrClient] confidential upstream error; returned as is (no failover)", {
             baseUrl,
             status: response.status,
           });
           (response as any).passthrough = true;
-          // A one-off bearer's change is taken here: the transport withdrew
-          // what the node left of the deposit, and the bearer's stored copy
-          // is spent. A stream's settlement resolves after its body; a failed
-          // check still carries the change. The receive is kept on the
-          // response: its finalize() resolves only once the change is in the
-          // wallet (a caller may exit right after it).
-          if (this.mode === "xcashu") {
-            const headerChange = response.headers.get("x-cashu") ?? undefined;
-            const settled = (response as any).confidentialSettled as
-              | Promise<{ change?: unknown } | undefined>
-              | undefined;
-            (response as any).confidentialChangeReceived = Promise.resolve(settled)
-              .then(
-                (s) => s?.change,
-                (e: { cashuChange?: unknown } | undefined) => e?.cashuChange
-              )
-              .then((change) => {
-                const changeToken = typeof change === "string" ? change : headerChange;
-                return changeToken
-                  ? this._receiveConfidentialChange(baseUrl, token, changeToken)
-                  : undefined;
-              })
-              .catch((e: unknown) =>
-                this._log(
-                  "ERROR",
-                  "[xcashu] Failed to receive the change of a confidential upstream error:",
-                  e instanceof Error ? e.message : String(e)
-                )
-              );
-          }
           return response;
         }
         const requestId =
@@ -2337,6 +2459,7 @@ export class RoutstrClient {
           status: response.status,
           statusText: response.statusText,
           headers: forwardableErrorHeaders(response.headers),
+          ...usageAttestationMetadata(response),
         };
         let bodyText: string | undefined;
         try {
@@ -2353,7 +2476,7 @@ export class RoutstrClient {
         if (attempt) await params.lifecycle?.updateAttempt(attempt.attemptId, {
           errorType: diagnostic.type, errorCode: diagnostic.code === undefined ? undefined : String(diagnostic.code),
         });
-        this._log("ERROR", "[RoutstrClient] Upstream error response", {
+        this._log(params.logger, "ERROR", "[RoutstrClient] Upstream error response", {
           baseUrl,
           url,
           path,
@@ -2373,9 +2496,6 @@ export class RoutstrClient {
           token,
           response.status,
           requestId,
-          this.mode === "xcashu"
-            ? (response.headers.get("x-cashu") ?? undefined)
-            : undefined,
           bodyText,
           params.retryCount ?? 0,
           upstream
@@ -2407,7 +2527,7 @@ export class RoutstrClient {
         this.providerManager.recordSuccess(baseUrl, modelId, modelPath);
       }
 
-      if (!contentType.includes("text/event-stream")) {
+      if (!isEventStreamContentType(contentType)) {
         void logSink?.logResponseBody?.(requestLogId, response.clone());
       }
 
@@ -2426,14 +2546,6 @@ export class RoutstrClient {
         endedAt: Date.now(), outcome: signal?.aborted || error?.name === "AbortError" ? "aborted" : "failed",
         failurePhase: "network", errorType: error?.name,
       });
-      // A failed confidential session hands back a one-off bearer's change.
-      if (
-        params.confidential &&
-        this.mode === "xcashu" &&
-        typeof error?.cashuChange === "string"
-      ) {
-        await this._receiveConfidentialChange(baseUrl, token, error.cashuChange);
-      }
       if (params.confidential) {
         // The body was released: the provider may have run the request. No
         // retry, top-up or failover may send it again, whatever the error says.
@@ -2443,7 +2555,7 @@ export class RoutstrClient {
         if (confidentialErrorCode(error) !== undefined) {
           if (!headersReceived && !signal?.aborted && confidentialFailoverError(error)) {
             const code = confidentialErrorCode(error);
-            this._log("ERROR", "[RoutstrClient] confidential connection failed before release", {
+            this._log(params.logger, "ERROR", "[RoutstrClient] confidential connection failed before release", {
               baseUrl,
               code,
               error: error instanceof Error ? error.message : String(error),
@@ -2453,19 +2565,10 @@ export class RoutstrClient {
               token,
               -1, // a connection failure: no status
               undefined,
-              undefined,
               // A fixed text: nothing of the node's reaches the error parser.
               `confidential connection failed before release (${code})`,
               params.retryCount ?? 0
             );
-          }
-          if (
-            this.mode === "xcashu" &&
-            !headersReceived &&
-            typeof error?.cashuChange !== "string" &&
-            token.startsWith("cashu")
-          ) {
-            await this._reclaimUnsentConfidentialToken(baseUrl, token);
           }
           throw error;
         }
@@ -2474,16 +2577,42 @@ export class RoutstrClient {
       // the system error code the runtime attaches (Bun: `error.code`, undici:
       // `error.cause.code`) so a reworded runtime message cannot silently send
       // a transport failure back to the caller as-is.
-      const transportMessage = error?.message || String(error);
+      const transportMessage = typeof error?.message === "string" ? error.message : String(error);
       const transportCode =
         (error as { code?: unknown })?.code ??
         (error as { cause?: { code?: unknown } })?.cause?.code;
       // A local deadline is a provider stall, not a caller abort: it must reach
       // the failover path even though the composed signal is now aborted.
       const localTimeout = deadline.timedOut();
+      const networkFailure = isNetworkErrorMessage(transportMessage) || isNetworkErrorCode(transportCode);
+      if (!headersReceived && !signal?.aborted && isProviderPrewriteError(error)) {
+        deadline.dispose();
+        return await this._handleErrorResponse(params, token, -1, undefined, undefined,
+          params.retryCount ?? 0, undefined, error);
+      }
+      // Even a request using GET can be financially stateful when it carries
+      // a bootstrap token. No ambiguous TEE failure can authorize replay or
+      // bootstrap-token recovery (only the typed no-write error above can fail over).
+      if (this.treatAsTee(baseUrl, params.mode)) {
+        // Keep future routing healthy without reusing this paid attempt.
+        // Once headers have arrived, a transport rejection can belong to a
+        // nested failover attempt, which records its own failure.
+        const providerTimeout = localTimeout || isProviderDeadlineError(error);
+        if (!headersReceived && !signal?.aborted && error?.name !== "AbortError" && (providerTimeout || networkFailure)) {
+          this.providerManager.markFailed(
+            baseUrl,
+            providerTimeout ? "Inference deadline expired" : "Inference transport failed",
+            undefined,
+            undefined,
+            true
+          );
+        }
+        deadline.dispose();
+        throw error;
+      }
       if (localTimeout) {
         const timedOutPhase = deadline.timedOutPhase();
-        this._log("ERROR", "[RoutstrClient] Inference deadline expired", {
+        this._log(params.logger, "ERROR", "[RoutstrClient] Inference deadline expired", {
           baseUrl,
           url: `${baseUrl.replace(/\/$/, "")}${path}`,
           path,
@@ -2498,15 +2627,14 @@ export class RoutstrClient {
         });
         deadline.dispose();
         // Deliberately the same status -1 path as a network failure, so the
-        // existing recovery semantics apply unchanged: in xcashu mode that
-        // includes trying to reclaim the token, exactly as a socket reset
-        // already did. A local deadline is a transport failure, not a new
-        // failure class, so it must not invent new financial handling.
+        // existing recovery semantics apply unchanged, including trying to
+        // reclaim a bootstrap token, exactly as a socket reset already did.
+        // A local deadline is a transport failure, not a new failure class,
+        // so it must not invent new financial handling.
         return await this._handleErrorResponse(
           params,
           token,
           -1, // same as a network failure: no HTTP status was produced
-          undefined,
           undefined,
           transportMessage,
           params.retryCount ?? 0
@@ -2515,10 +2643,10 @@ export class RoutstrClient {
       if (
         !headersReceived &&
         !signal?.aborted &&
-        (isNetworkErrorMessage(transportMessage) || isNetworkErrorCode(transportCode))
+        networkFailure
       ) {
         const fetchUrl = `${baseUrl.replace(/\/$/, "")}${path}`;
-        this._log("ERROR", "[RoutstrClient] Network error fetching from provider", {
+        this._log(params.logger, "ERROR", "[RoutstrClient] Network error fetching from provider", {
           baseUrl,
           url: fetchUrl,
           path,
@@ -2540,7 +2668,7 @@ export class RoutstrClient {
           (isTransientSocketErrorMessage(transportMessage) ||
             isTransientSocketErrorCode(transportCode))
         ) {
-          this._log("WARN", "[RoutstrClient] Retrying same provider after transient socket failure", {
+          this._log(params.logger, "WARN", "[RoutstrClient] Retrying same provider after transient socket failure", {
             baseUrl,
             url: fetchUrl,
             path,
@@ -2561,27 +2689,10 @@ export class RoutstrClient {
           token,
           -1, // just for Network Error to skip all statuses
           undefined,
-          undefined,
           transportMessage,
           params.retryCount ?? 0
         );
         // return await this._handleNetworkError(error, params);
-      }
-      // A confidential session that failed without handing back change may
-      // never have sent the one-off token to the node (a local failure, an
-      // abort or a refused request before the setup): take the token back.
-      // One the node already redeemed fails to receive and stays stored for
-      // the refund sweep. Only when the transport itself threw: an error
-      // response went through `_handleErrorResponse`, which recovers the
-      // token itself.
-      if (
-        params.confidential &&
-        this.mode === "xcashu" &&
-        !headersReceived &&
-        typeof error?.cashuChange !== "string" &&
-        token.startsWith("cashu")
-      ) {
-        await this._reclaimUnsentConfidentialToken(baseUrl, token);
       }
       throw error;
     }
@@ -2658,37 +2769,59 @@ export class RoutstrClient {
     return (selector ? selectorModelId(selector) : null) ?? selectedModel?.id ?? bodyModel;
   }
 
+  private _enclavaRankingOptions(mode: EnclavaMode) {
+    if (mode !== "required" && mode !== "exclude") return {};
+    return { providerEligible: (baseUrl: string) =>
+      eligibleForMode(mode, this.isEnclavaPinned(baseUrl)) };
+  }
+
   /**
    * Mint-aware failover candidate search. Omits the mint option entirely
-   * when the wallet has no funded mints, so providers are never filtered on
-   * an empty set (and callers/tests observe the plain three-argument call).
+   * when the wallet has no funded mints and no filter applies, so providers
+   * are never filtered on an empty set (and callers/tests observe the plain
+   * three-argument call).
+   *
+   * The filters intersect: the Enclava mode's eligibility (`required`:
+   * pinned nodes only, `exclude`: no pinned node) and, for a confidential
+   * request, a node that advertises confidential sessions for the model. A
+   * confidential request never falls back to a plaintext node.
    */
   private _findNextBestProvider(
     modelId: string,
     currentBaseUrl: string,
     attempted: ReadonlySet<string>,
     fundedMints: string[],
+    mode: EnclavaMode,
     requireConfidential = false
   ): string | null {
-    // A confidential request only ever fails over to a node that advertises
-    // confidential sessions for the model.
-    const confidential = requireConfidential ? { requireConfidential: true } : {};
-    if (fundedMints.length === 0) {
-      return requireConfidential
-        ? this.providerManager.findNextBestProvider(modelId, currentBaseUrl, attempted, confidential)
-        : this.providerManager.findNextBestProvider(modelId, currentBaseUrl, attempted);
+    if (fundedMints.length === 0 && mode !== "required" && mode !== "exclude" && !requireConfidential) {
+      return this.providerManager.findNextBestProvider(
+        modelId,
+        currentBaseUrl,
+        attempted
+      );
     }
-    return this.providerManager.findNextBestProvider(
+    const eligibility = this._enclavaRankingOptions(mode);
+    const candidate = this.providerManager.findNextBestProvider(
       modelId,
       currentBaseUrl,
       attempted,
-      { acceptableMintUrls: fundedMints, ...confidential }
+      {
+        ...(fundedMints.length > 0 || mode === "required" || mode === "exclude"
+          ? { acceptableMintUrls: fundedMints }
+          : {}),
+        ...eligibility,
+        ...(requireConfidential ? { requireConfidential: true } : {}),
+      }
     );
+    return candidate && eligibility.providerEligible?.(candidate) === false ? null : candidate;
   }
 
   /** Inference reservations belong to the provider/key, regardless of funding wallet.
    *  Gross balance is only eligibility: settlement may charge rather than refund it. */
   private async _waitForReservedBalance(params: {
+    mode: EnclavaMode;
+    logger?: SdkLogger;
     baseUrl: string; token: string; requiredSats: number; signal?: AbortSignal;
     reservedBalanceWaitMs?: number; reservationWait?: ReservationWaitState;
   }, priorRequests: Promise<void>[] = []): Promise<"settled" | "sufficient" | false> {
@@ -2706,7 +2839,7 @@ export class RoutstrClient {
         // Snapshot BEFORE reading: a hold settling during the read must still wake us.
         const requests = [...(inFlightRequests.get(key) ?? [])];
         const result = await awaitUntilDeadline(
-          this.balanceManager.getTokenBalance(params.token, params.baseUrl), deadline, params.signal
+          this.balanceManager.getTokenBalance(params.token, params.baseUrl, params.mode), deadline, params.signal
         );
         if (!result || Date.now() >= deadline) return false;
         settled ||= requests.some(request => !inFlightRequests.get(key)?.has(request));
@@ -2721,8 +2854,8 @@ export class RoutstrClient {
         settled = true;
       }
     } catch (error) {
-      if (params.signal?.aborted || (error as any)?.name === "AbortError") throw error;
-      this._log("WARN", "[RoutstrClient] Could not revalidate reserved balance", error);
+      if (isProviderPrewriteError(error) || params.signal?.aborted || (error as any)?.name === "AbortError") throw error;
+      this._log(params.logger, "WARN", "[RoutstrClient] Could not revalidate reserved balance", error);
     }
     return false;
   }
@@ -2755,6 +2888,8 @@ export class RoutstrClient {
       autoModelPath?: ModelPathPin;
       /** Caller forced a provider: never fail over to another node. */
       pinnedProvider?: boolean;
+      mode: EnclavaMode;
+      logger?: SdkLogger;
       /** The originally requested model id (see _makeRequest). */
       requestedModelId?: string;
       /** (node, canonical path) candidates already attempted in this request. */
@@ -2769,20 +2904,16 @@ export class RoutstrClient {
     token: string,
     status: number,
     requestId?: string,
-    xCashuRefundToken?: string,
     responseBody?: string,
     retryCount: number = 0,
-    upstream?: UpstreamEnvelope
+    upstream?: UpstreamEnvelope,
+    prewriteError?: ProviderPrewriteError
   ): Promise<Response> {
-    const recoveryCredential = { mode: this.mode, baseUrl: params.baseUrl, token: params.token };
-    // Preserve the only recoverable proofs even after disconnect, but don't
-    // make a cancelled request wait for storage. No mint receive starts here.
-    if (params.signal?.aborted && xCashuRefundToken) {
-      this.cashuSpender.cacheReceiveToken(xCashuRefundToken, recoveryCredential);
-      void Promise.resolve().then(() => this.storageAdapter.flush?.()).catch(() => {
-        this._log("WARN", "[RoutstrClient] Could not flush cached refund proofs after cancellation");
-      });
-    }
+    const recoveryCredential: RecoveryCredential = {
+      mode: "apikeys",
+      baseUrl: params.baseUrl,
+      token: params.token,
+    };
     throwIfFundingAborted(params.signal);
     const MAX_RETRIES_PER_PROVIDER = 2;
     const { path, method, body, selectedModel, baseUrl, mintUrl } = params;
@@ -2797,6 +2928,12 @@ export class RoutstrClient {
     };
     params = { ...params, failures };
     failures.attemptedProviders.add(baseUrl);
+    // A pre-write failure is not the node's fault, and a transport failure
+    // says nothing about which of its routes broke. Neither may be revisited
+    // later in this request: one strike does not hold the node any more, so
+    // only this request-local set keeps the failover chain off its remaining
+    // routes.
+    if (prewriteError || status === -1) failures.providerWideExclusions.add(baseUrl);
     failures.statuses.push(status);
     if (status === 429) {
       const retryAfterAt = retryAfterDeadline(upstream?.headers["retry-after"]);
@@ -2822,14 +2959,13 @@ export class RoutstrClient {
     // routstr-core's own API-key balance error authorizes a top-up. It is a
     // local wallet condition, so the provider must not be cooled down for it.
     const localWalletShortfall =
-      this.mode === "apikeys" &&
       status === 402 &&
       parsedError.type === CoreErrorType.INSUFFICIENT_QUOTA &&
       parsedError.code === CoreErrorCode.INSUFFICIENT_BALANCE;
 
-    this._log(
+    this._log(params.logger,
       "DEBUG",
-      `[RoutstrClient] _handleErrorResponse: status=${status}, baseUrl=${baseUrl}, mode=${this.mode}, token=${REDACTED_CREDENTIAL}, requestId=${resolvedRequestId}, errorType=${parsedError.type ?? "unknown"}, errorCode=${parsedError.code ?? "unknown"}, errorMessage=${errorMessage}`
+      `[RoutstrClient] _handleErrorResponse: status=${status}, baseUrl=${baseUrl}, token=${REDACTED_CREDENTIAL}, requestId=${resolvedRequestId}, errorType=${parsedError.type ?? "unknown"}, errorCode=${parsedError.code ?? "unknown"}, errorMessage=${errorMessage}`
     );
 
     // Missing metadata also takes this protective fallback. This is a heuristic:
@@ -2861,7 +2997,7 @@ export class RoutstrClient {
     if (aggregateFailure) {
       const message = redactCredentials(
         parsedError.message ?? (status === -1 ? "Network request failed" : `Upstream returned HTTP ${status}`),
-        [params.token, xCashuRefundToken]
+        [params.token]
       );
       // Machine-readable labels are part of the upstream error contract.
       const type = parsedError.type;
@@ -2886,80 +3022,35 @@ export class RoutstrClient {
     }
 
     // ── Handle token_already_spent ────────────────────────────────────
-    // The token is permanently spent — core deliberately withholds the
-    // X-Cashu refund header for this case. Don't attempt refund/receive
-    // (the token is gone), just clean up storage and failover.
+    // The token is permanently spent. Don't attempt refund/receive (the
+    // token is gone), just clean up storage and failover.
     if (parsedError.type === CoreErrorType.TOKEN_ALREADY_SPENT) {
-      this._log(
+      this._log(params.logger,
         "WARN",
-        `[RoutstrClient] _handleErrorResponse: token_already_spent detected for ${baseUrl}, mode=${this.mode}, cleaning up and failing over`
+        `[RoutstrClient] _handleErrorResponse: token_already_spent detected for ${baseUrl}, cleaning up and failing over`
       );
-      if (this.mode === "xcashu") {
-        // Remove the spent xcashu IOU so future refund sweeps don't keep
-        // retrying a permanently-spent token.
-        this.storageAdapter.removeXcashuToken(baseUrl, params.token);
-      } else if (this.mode === "apikeys") {
-        // Only remove the key that actually failed. Another concurrent request
-        // may already have replaced the bootstrap Cashu token with the
-        // provider's canonical API key while this response was in flight.
-        const storedApiKey = this.storageAdapter.getApiKey(baseUrl);
-        if (storedApiKey?.key === params.token) {
-          this._removeApiKeyUnlessRefundPending(baseUrl);
-        } else if (storedApiKey) {
-          this._log(
-            "DEBUG",
-            `[RoutstrClient] _handleErrorResponse: preserving replacement API key for ${baseUrl}; spent response belongs to an older key`
-          );
-        }
+      // Only remove the key that actually failed. Another concurrent request
+      // may already have replaced the bootstrap Cashu token with the
+      // provider's canonical API key while this response was in flight.
+      const storedApiKey = this.storageAdapter.getApiKey(baseUrl);
+      if (storedApiKey?.key === params.token) {
+        this._removeApiKeyUnlessRefundPending(baseUrl, params.logger);
+      } else if (storedApiKey) {
+        this._log(params.logger,
+          "DEBUG",
+          `[RoutstrClient] _handleErrorResponse: preserving replacement API key for ${baseUrl}; spent response belongs to an older key`
+        );
       }
       tryNextProvider = true;
     }
 
-    // ── Reclaim sats: try the refund token FIRST, then fall back to the ──
-    // original token. This avoids a wasted mint round-trip when the node
-    // already consumed the proofs (the common upstream_error case) and
-    // prevents double-receiving when both are somehow valid.
-    // Skipped entirely for token_already_spent (handled above).
-    let refundReceived = false;
+    // ── Reclaim sats from a bootstrap Cashu credential ─────────────────
+    // API-key mode stores the provider's bootstrap token until its canonical
+    // key is swapped in. If the request failed, receive those proofs back
+    // before failing over. Skipped for token_already_spent above.
     let recoveryPending = false;
 
-    if (!tryNextProvider && this.mode === "xcashu" && xCashuRefundToken) {
-      this._log(
-        "DEBUG",
-        `[RoutstrClient] _handleErrorResponse: Attempting to receive xcashu refund token=${REDACTED_CREDENTIAL}`
-      );
-      recoveryAttempted = true;
-      const receiveResult =
-        await this.cashuSpender.receiveTokenForRecovery(xCashuRefundToken, params.signal, recoveryCredential);
-      if (receiveResult.pending) {
-        recoveryPending = true;
-        tryNextProvider = true;
-      } else if (receiveResult.success) {
-        this._log(
-          "DEBUG",
-          `[RoutstrClient] _handleErrorResponse: xcashu refund received, amount=${receiveResult.amount}`
-        );
-        tryNextProvider = true;
-        refundReceived = true;
-        recoverySucceeded = true;
-      } else {
-        this._log(
-          "DEBUG",
-          `[RoutstrClient] _handleErrorResponse: xcashu refund receive failed${xCashuRefundToken === params.token ? " (same as original; not receiving twice)" : ", falling back to original token"}: ${receiveResult.message}`
-        );
-      }
-    }
-
-    // Only try the original token if we didn't get the refund. If the response
-    // token is byte-for-byte identical, it was already attempted above and
-    // must not be received twice. If it differs, try the response token first
-    // and fall back to the original only when the first receive failed.
-    if (
-      !tryNextProvider &&
-      !refundReceived &&
-      params.token.startsWith("cashu") &&
-      (!xCashuRefundToken || xCashuRefundToken !== params.token)
-    ) {
+    if (!prewriteError && !tryNextProvider && params.token.startsWith("cashu")) {
       recoveryAttempted = true;
       const receiveResult = await this.cashuSpender.receiveTokenForRecovery(params.token, params.signal, recoveryCredential);
       if (receiveResult.pending) {
@@ -2967,14 +3058,14 @@ export class RoutstrClient {
         tryNextProvider = true;
       }
       if (receiveResult.success) {
-        this._log(
+        this._log(params.logger,
           "DEBUG",
           `[RoutstrClient] _handleErrorResponse: Token restored successfully, amount=${receiveResult.amount}`
         );
         tryNextProvider = true;
         recoverySucceeded = true;
       } else {
-        this._log(
+        this._log(params.logger,
           "DEBUG",
           `[RoutstrClient] _handleErrorResponse: Failed to receive token: ${receiveResult.message}`
         );
@@ -3000,7 +3091,7 @@ export class RoutstrClient {
         new Set([...(params.excludeMints || []), failedMintUrl])
       );
 
-      this._log(
+      this._log(params.logger,
         "WARN",
         `[RoutstrClient] _handleErrorResponse: ${parsedError.type ?? "mint_error"} from ${failedMintUrl}; retrying provider ${baseUrl} with another supported mint`
       );
@@ -3009,7 +3100,9 @@ export class RoutstrClient {
         | Awaited<ReturnType<RoutstrClient["_spendToken"]>>
         | undefined;
       try {
+        await this._assertFundingReady(baseUrl, params.mode, params.signal);
         spendResult = await this._spendToken({
+          logger: params.logger, mode: params.mode,
           mintUrl,
           amount: params.requiredSats,
           baseUrl,
@@ -3017,7 +3110,7 @@ export class RoutstrClient {
           signal: params.signal,
         });
       } catch (error) {
-        this._log(
+        this._log(params.logger,
           "WARN",
           `[RoutstrClient] _handleErrorResponse: no compatible alternative mint for ${baseUrl}; trying provider failover`,
           error
@@ -3039,75 +3132,33 @@ export class RoutstrClient {
           ),
           retryCount: retryCount + 1,
         });
-        (retryResponse as any).initialTokenBalanceInSats = getBalanceInSats(
-          spendResult.tokenBalance,
-          spendResult.tokenBalanceUnit
-        );
-        (retryResponse as any).initialTokenBalanceUnknown =
-          spendResult.tokenBalanceUnknown;
         return retryResponse;
       }
-    }
-
-    // Preserve failed payment recovery for a later sweep, but allow a fresh
-    // attempt elsewhere for redemption failures and upstream rejections.
-    if (
-      this.mode === "xcashu" &&
-      (handledRedemptionError || upstreamRequestError || unknownPathError) &&
-      !tryNextProvider
-    ) {
-      this._log(
-        "WARN",
-        `[RoutstrClient] _handleErrorResponse: recovery failed for retryable error type=${parsedError.type} code=${parsedError.code}; preserving token and trying provider failover`
-      );
-      tryNextProvider = true;
     }
 
     // A body rejection may be specific to this route. Try another candidate
     // after attempting token recovery above.
     if (requestPayloadTooLarge && !tryNextProvider) {
-      this._log(
+      this._log(params.logger,
         "WARN",
         `[RoutstrClient] _handleErrorResponse: ${baseUrl} rejected the request body as too large; failing over without cooling the provider down`
       );
       tryNextProvider = true;
     }
 
-    // In xcashu mode, if neither the refund nor the original was received for
-    // an unclassified error, we have no safe recovery/failover policy.
-    if (this.mode === "xcashu" && !tryNextProvider) {
-      if (parsedError.type === CoreErrorType.MINT_ERROR) {
-        throw new MintError({
-          baseUrl,
-          statusCode: status,
-          mintUrl: params.selectedMintUrl || mintUrl,
-          code: parsedError.code,
-          parsedError,
-          requestId: resolvedRequestId,
-        });
-      }
-      throw new ProviderError(
-        baseUrl,
-        status,
-        "[xcashu] Failed to receive refund token",
-        requestId
-      );
-    }
-
     // ── Handle mint_error (HTTP 422) ───────────────────────────────────
-    // The token was not consumed. xcashu's mint-specific retry was attempted
-    // above after reclaiming it. API-key balances remain intact, and
+    // The token was not consumed. API-key balances remain intact, and
     // non-retryable mint codes (such as fee-exceeds-amount) must not cycle
     // through unrelated mints. Skip refund and proceed to provider failover.
     if (parsedError.type === CoreErrorType.MINT_ERROR && !tryNextProvider) {
-      this._log(
+      this._log(params.logger,
         "WARN",
-        `[RoutstrClient] _handleErrorResponse: mint_error detected for ${baseUrl}, mode=${this.mode}, code=${parsedError.code ?? "unknown"}; skipping refund and trying provider failover`
+        `[RoutstrClient] _handleErrorResponse: mint_error detected for ${baseUrl}, code=${parsedError.code ?? "unknown"}; skipping refund and trying provider failover`
       );
       tryNextProvider = true;
     }
 
-    if (status === 402 && !tryNextProvider && this.mode === "apikeys") {
+    if (status === 402 && !tryNextProvider) {
       // Only routstr-core's own API-key balance error authorizes a top-up.
       // Upstream providers can also return 402 (for example when the router's
       // OpenRouter account is empty); minting more user funds cannot fix that.
@@ -3116,7 +3167,7 @@ export class RoutstrClient {
         parsedError.code === CoreErrorCode.INSUFFICIENT_BALANCE;
 
       if (!isLocalInsufficientBalance) {
-        this._log(
+        this._log(params.logger,
           "WARN",
           `[RoutstrClient] _handleErrorResponse: Skipping topup for unrecognized/provider 402 from ${baseUrl} (type=${parsedError.type ?? "unknown"}, code=${parsedError.code ?? "unknown"})`
         );
@@ -3138,10 +3189,10 @@ export class RoutstrClient {
         try {
           const currentBalanceInfo = await this.balanceManager.getTokenBalance(
             params.token,
-            baseUrl
+            baseUrl, params.mode
           );
           if (currentBalanceInfo.balanceUnknown) {
-            this._log(
+            this._log(params.logger,
               "WARN",
               `[RoutstrClient] _handleErrorResponse: Skipping topup for ${baseUrl}; current API-key balance is unknown`
             );
@@ -3165,21 +3216,22 @@ export class RoutstrClient {
             );
 
             if (shortfall <= 0) {
-              this._log(
+              this._log(params.logger,
                 "WARN",
                 `[RoutstrClient] _handleErrorResponse: Skipping topup for ${baseUrl}; API-key balance is sufficient (required=${params.requiredSats}, available=${availableBalance})`
               );
               balanceSufficient = true;
             } else {
               balanceValidated = true;
-              this._log(
+              this._log(params.logger,
                 "DEBUG",
                 `The shortfall is: ${shortfall}. requiredSats: ${params.requiredSats}. Reserved Balance: ${reservedBalance}. Available Balance: ${availableBalance}`
               );
             }
           }
         } catch (e) {
-          this._log(
+          if (isProviderPrewriteError(e)) return this._handleErrorResponse(params, token, -1, undefined, undefined, retryCount, undefined, e);
+          this._log(params.logger,
             "WARN",
             `[RoutstrClient] _handleErrorResponse: Skipping topup for ${baseUrl}; could not validate current API-key balance`,
             e
@@ -3197,10 +3249,10 @@ export class RoutstrClient {
           const pendingReservations = [...(inFlightRequests.get(providerKey(baseUrl, params.token)) ?? [])];
           await params.lifecycle?.event("topup_started", undefined, { baseUrl });
           const topupResult = await this._topUpOnce(
-            providerKey(baseUrl, params.token),
+            JSON.stringify([params.mode, baseUrl, params.token]),
             (signal) =>
-              this.balanceManager.ensureBalance({
-                signal, mintUrl, baseUrl, token: params.token,
+              this._ensureProviderBalance({
+                mode: params.mode, signal, mintUrl, baseUrl, token: params.token,
                 requiredSats: params.requiredSats,
                 targetSats: params.requiredSats,
                 shortfallMultiplier: TOPUP_MARGIN,
@@ -3208,8 +3260,14 @@ export class RoutstrClient {
                 minimumDeposit: MIN_DEPOSIT_SATS,
               }),
             params.signal
-          );
-          this._log(
+          ).catch(error => {
+            if (isProviderPrewriteError(error)) return error;
+            throw error;
+          });
+          if (isProviderPrewriteError(topupResult)) {
+            return this._handleErrorResponse(params, token, -1, undefined, undefined, retryCount, undefined, topupResult);
+          }
+          this._log(params.logger,
             "DEBUG",
             `[RoutstrClient] _handleErrorResponse: Topup result for ${baseUrl}: success=${topupResult.success}, message=${topupResult.message}`
           );
@@ -3225,7 +3283,7 @@ export class RoutstrClient {
               // The wallet is funded, but not on a mint this provider
               // accepts. Fail over to a provider that does; only surface
               // this (as a 402) if every provider is exhausted.
-              this._log(
+              this._log(params.logger,
                 "DEBUG",
                 `[RoutstrClient] _handleErrorResponse: provider-mint shortfall for ${baseUrl}; trying next provider`
               );
@@ -3242,11 +3300,17 @@ export class RoutstrClient {
               (nodeBalanceError || legacyInsufficient) &&
               reservedBalance > 0 &&
               availableBalance + reservedBalance >= params.requiredSats &&
-              (reservationWaitResult = await this._waitForReservedBalance(params, pendingReservations))
+              (reservationWaitResult = await this._waitForReservedBalance(params, pendingReservations).catch(error => {
+                if (isProviderPrewriteError(error)) {
+                  prewriteError = error;
+                  return false as const;
+                }
+                throw error;
+              }))
             ) {
               // Only observed settlement earns a retry outside the ordinary cap.
               reservationRetry = reservationWaitResult === "settled";
-              this._log("DEBUG", `[RoutstrClient] Reserved balance became available on ${baseUrl}; retrying`);
+              this._log(params.logger, "DEBUG", `[RoutstrClient] Reserved balance became available on ${baseUrl}; retrying`);
             } else if (nodeBalanceError) {
               insufficientBalance = nodeBalanceError;
               tryNextProvider = true;
@@ -3267,7 +3331,7 @@ export class RoutstrClient {
                 ? parseFloat(maxMintMatch[1])
                 : 0;
               const maxMintUrl = maxMintMatch ? maxMintMatch[2] : "";
-              this._log(
+              this._log(params.logger,
                 "DEBUG",
                 `[RoutstrClient] _handleErrorResponse: Insufficient balance, need=${required}, have=${available}; trying next provider`
               );
@@ -3284,22 +3348,23 @@ export class RoutstrClient {
               insufficientBalance.parsedError = parsedError;
               tryNextProvider = true;
             } else {
-              this._log(
+              this._log(params.logger,
                 "DEBUG",
                 `[RoutstrClient] _handleErrorResponse: Topup failed with non-insufficient-balance error, will try next provider`
               );
               tryNextProvider = true;
             }
           } else {
-            this._log(
+            this._log(params.logger,
               "DEBUG",
               `[RoutstrClient] _handleErrorResponse: Topup successful, will retry with new token`
             );
           }
         }
+        if (prewriteError) return this._handleErrorResponse(params, token, -1, undefined, undefined, retryCount, undefined, prewriteError);
         if (!tryNextProvider) {
           if (reservationRetry || retryCount < MAX_RETRIES_PER_PROVIDER) {
-            this._log(
+            this._log(params.logger,
               "DEBUG",
               `[RoutstrClient] _handleErrorResponse: Retrying 402 (attempt ${retryCount + 1}/${MAX_RETRIES_PER_PROVIDER})`
             );
@@ -3315,7 +3380,7 @@ export class RoutstrClient {
               retryCount: reservationRetry ? retryCount : retryCount + 1,
             });
           } else {
-            this._log(
+            this._log(params.logger,
               "DEBUG",
               `[RoutstrClient] _handleErrorResponse: 402 retry limit reached (${retryCount}/${MAX_RETRIES_PER_PROVIDER}), failing over to next provider`
             );
@@ -3327,23 +3392,29 @@ export class RoutstrClient {
 
     let apiKeyRecoveryDeadline: number | undefined;
     let checkedApiKeyBalance: Awaited<ReturnType<BalanceManager["getTokenBalance"]>> | undefined;
-    if (status === 401 && this.mode === "apikeys") {
-      this._log(
+    if (status === 401) {
+      this._log(params.logger,
         "DEBUG",
         `[RoutstrClient] _handleErrorResponse: Checking balance for ${baseUrl}, key=${REDACTED_CREDENTIAL}`
       );
       apiKeyRecoveryDeadline = Date.now() + API_KEY_RECOVERY_WAIT_MS;
       const balance = await awaitUntilDeadline(
-        this.balanceManager.getTokenBalance(token, baseUrl), apiKeyRecoveryDeadline, params.signal
-      );
+        this.balanceManager.getTokenBalance(token, baseUrl, params.mode), apiKeyRecoveryDeadline, params.signal
+      ).catch(error => {
+        if (isProviderPrewriteError(error)) return error;
+        throw error;
+      });
+      if (isProviderPrewriteError(balance)) {
+        return this._handleErrorResponse(params, token, -1, undefined, undefined, retryCount, undefined, balance);
+      }
       throwIfFundingAborted(params.signal);
       checkedApiKeyBalance = balance?.value;
       if (!balance || Date.now() >= apiKeyRecoveryDeadline) {
-        this._log("WARN", `[RoutstrClient] API key recovery balance check timed out for ${baseUrl}; continuing failover`);
+        this._log(params.logger, "WARN", `[RoutstrClient] API key recovery balance check timed out for ${baseUrl}; continuing failover`);
         tryNextProvider = true;
       } else if (balance.value.isInvalidApiKey) {
         if (this.storageAdapter.getApiKey(baseUrl)?.key === token) {
-          this._removeApiKeyUnlessRefundPending(baseUrl);
+          this._removeApiKeyUnlessRefundPending(baseUrl, params.logger);
         }
         tryNextProvider = true;
       }
@@ -3367,110 +3438,119 @@ export class RoutstrClient {
       !unknownPathError &&
       // An upstream error rejects the request, not the API key: nothing was
       // charged, so the key keeps its balance for the next request.
-      !(
-        this.mode === "apikeys" &&
-        (upstreamRequestError ||
-          upstream?.headers["x-routstr-error-scope"] === "upstream")
-      )
+      !(upstreamRequestError ||
+        upstream?.headers["x-routstr-error-scope"] === "upstream")
     ) {
-      this._log(
+      this._log(params.logger,
         "DEBUG",
-        `[RoutstrClient] _handleErrorResponse: Status ${status} (${status === 429 ? "rate limited" : "auth/server error"}), attempting refund for ${baseUrl}, mode=${this.mode}`
+        `[RoutstrClient] _handleErrorResponse: Status ${status} (${status === 429 ? "rate limited" : "auth/server error"}), attempting refund for ${baseUrl}`
       );
-      if (this.mode === "apikeys") {
-        this._log(
+      this._log(params.logger,
+        "DEBUG",
+        `[RoutstrClient] _handleErrorResponse: Attempting API key refund for ${baseUrl}, key=${REDACTED_CREDENTIAL}`
+      );
+      throwIfFundingAborted(params.signal);
+      const deadline = apiKeyRecoveryDeadline ?? Date.now() + API_KEY_RECOVERY_WAIT_MS;
+      const latestBalanceInfo = checkedApiKeyBalance ?? (await awaitUntilDeadline(
+        this.balanceManager.getTokenBalance(token, baseUrl, params.mode), deadline, params.signal
+      ).then(result => result?.value).catch(error => {
+        if (isProviderPrewriteError(error)) return error;
+        throw error;
+      }));
+      if (isProviderPrewriteError(latestBalanceInfo)) {
+        return this._handleErrorResponse(params, token, -1, undefined, undefined, retryCount, undefined, latestBalanceInfo);
+      }
+      throwIfFundingAborted(params.signal);
+      let refundResult: Awaited<ReturnType<BalanceManager["refundApiKey"]>> | undefined;
+      if (latestBalanceInfo && Date.now() < deadline) {
+        this._log(params.logger,
           "DEBUG",
-          `[RoutstrClient] _handleErrorResponse: Attempting API key refund for ${baseUrl}, key=${REDACTED_CREDENTIAL}`
+          `[RoutstrClient] _handleErrorResponse: Initial API key balance: ${latestBalanceInfo.amount}`
         );
-        throwIfFundingAborted(params.signal);
-        const deadline = apiKeyRecoveryDeadline ?? Date.now() + API_KEY_RECOVERY_WAIT_MS;
-        const latestBalanceInfo = checkedApiKeyBalance ?? (await awaitUntilDeadline(
-          this.balanceManager.getTokenBalance(token, baseUrl), deadline, params.signal
-        ))?.value;
-        throwIfFundingAborted(params.signal);
-        let refundResult: Awaited<ReturnType<BalanceManager["refundApiKey"]>> | undefined;
-        if (latestBalanceInfo && Date.now() < deadline) {
-          this._log(
-            "DEBUG",
-            `[RoutstrClient] _handleErrorResponse: Initial API key balance: ${latestBalanceInfo.amount}`
-          );
-          recoveryAttempted = true;
-          params.lifecycle?.observe?.("refund_started", undefined, { baseUrl });
-          // Once started, BalanceManager owns redemption and identity-guarded
-          // cleanup. The deadline and abort only stop the caller from awaiting it.
-          const refund = this.balanceManager.refundApiKey({
-            mintUrl,
-            baseUrl,
-            apiKey: token,
-            forceRefund: true,
-          }).then(result => {
-            params.lifecycle?.observe?.(result.success ? "refund_succeeded" : "refund_failed", undefined, { baseUrl });
-            return result;
-          });
-          refundResult = (await awaitUntilDeadline(refund, deadline, params.signal))?.value;
-          throwIfFundingAborted(params.signal);
+        recoveryAttempted = true;
+        params.lifecycle?.observe?.("refund_started", undefined, { baseUrl });
+        // Once started, BalanceManager owns redemption and identity-guarded
+        // cleanup. The deadline and abort only stop the caller from awaiting it.
+        const refund = this.balanceManager.refundApiKey({
+          mode: params.mode,
+          mintUrl,
+          baseUrl,
+          apiKey: token,
+          forceRefund: true,
+        }).then(result => {
+          params.lifecycle?.observe?.(result.success ? "refund_succeeded" : "refund_failed", undefined, { baseUrl });
+          return result;
+        });
+        const refunded = await awaitUntilDeadline(refund, deadline, params.signal).catch(error => {
+          if (isProviderPrewriteError(error)) return error;
+          throw error;
+        });
+        if (isProviderPrewriteError(refunded)) {
+          return this._handleErrorResponse(params, token, -1, undefined, undefined, retryCount, undefined, refunded);
         }
-        if (!refundResult) {
+        refundResult = refunded?.value;
+        throwIfFundingAborted(params.signal);
+      }
+      if (!refundResult) {
+        tryNextProvider = true;
+        this._log(params.logger, "WARN", `[RoutstrClient] API key recovery wait timed out for ${baseUrl}; continuing failover`);
+      } else {
+        if (refundResult.success) recoverySucceeded = true;
+        this._log(params.logger,
+          "DEBUG",
+          `[RoutstrClient] _handleErrorResponse: API key refund result: success=${refundResult.success}, message=${refundResult.message}`
+        );
+      }
+      if (
+        latestBalanceInfo &&
+        refundResult &&
+        !refundResult.success &&
+        latestBalanceInfo.amount > 0 &&
+        !latestBalanceInfo.balanceUnknown
+      ) {
+        if (this._isTransientRefundError(refundResult.message)) {
+          // A provider-wallet guard (recent/in-progress topup), or a
+          // provider refusing to refund a key with ongoing requests, is a
+          // transient refund skip. Preserve the key for a later sweep and
+          // continue provider failover instead of aborting this request.
+          this._log(params.logger,
+            "WARN",
+            `[RoutstrClient] _handleErrorResponse: Refund skipped for ${baseUrl} (transient: ${refundResult.message}); failing over to next provider`
+          );
           tryNextProvider = true;
-          this._log("WARN", `[RoutstrClient] API key recovery wait timed out for ${baseUrl}; continuing failover`);
-        } else {
-          if (refundResult.success) recoverySucceeded = true;
-          this._log(
-            "DEBUG",
-            `[RoutstrClient] _handleErrorResponse: API key refund result: success=${refundResult.success}, message=${refundResult.message}`
-          );
-        }
-        if (
-          latestBalanceInfo &&
-          refundResult &&
-          !refundResult.success &&
-          latestBalanceInfo.amount > 0 &&
-          !latestBalanceInfo.balanceUnknown
+        } else if (
+          this.balanceManager.isApiKeyRefundPending(baseUrl, token)
         ) {
-          if (this._isTransientRefundError(refundResult.message)) {
-            // A provider-wallet guard (recent/in-progress topup), or a
-            // provider refusing to refund a key with ongoing requests, is a
-            // transient refund skip. Preserve the key for a later sweep and
-            // continue provider failover instead of aborting this request.
-            this._log(
-              "WARN",
-              `[RoutstrClient] _handleErrorResponse: Refund skipped for ${baseUrl} (transient: ${refundResult.message}); failing over to next provider`
-            );
-            tryNextProvider = true;
-          } else if (
-            this.balanceManager.isApiKeyRefundPending(baseUrl, token)
-          ) {
-            // The refund may have paid out even though this attempt failed
-            // (a timeout or a lost response). The key is quarantined from
-            // funding and a later sweep can reclaim the payout, so fail over
-            // instead of turning a recoverable refund into a hard error.
-            this._log(
-              "WARN",
-              `[RoutstrClient] _handleErrorResponse: Refund outcome for ${baseUrl} is unresolved (${refundResult.message ?? "unknown"}); preserving key for sweep and failing over`
-            );
-            tryNextProvider = true;
-          } else if (this._isRefundEndpointServerError(refundResult.status)) {
-            // The upstream /v1/wallet/refund endpoint itself returned a server
-            // error. The sats are still on the key and will be reclaimed by a
-            // later refund sweep, so fail over instead of aborting.
-            this._log(
-              "WARN",
-              `[RoutstrClient] _handleErrorResponse: Refund endpoint returned ${refundResult.status} for ${baseUrl}; leaving key for sweep and failing over to next provider`
-            );
-            tryNextProvider = true;
-          } else if (handledRedemptionError) {
-            this._log(
-              "WARN",
-              `[RoutstrClient] _handleErrorResponse: API key recovery failed for structured redemption error; preserving key and trying provider failover`
-            );
-            tryNextProvider = true;
-          } else {
-            throw new ProviderError(
-              baseUrl,
-              status,
-              refundResult.message ?? "Unknown error"
-            );
-          }
+          // The refund may have paid out even though this attempt failed
+          // (a timeout or a lost response). The key is quarantined from
+          // funding and a later sweep can reclaim the payout, so fail over
+          // instead of turning a recoverable refund into a hard error.
+          this._log(params.logger,
+            "WARN",
+            `[RoutstrClient] _handleErrorResponse: Refund outcome for ${baseUrl} is unresolved (${refundResult.message ?? "unknown"}); preserving key for sweep and failing over`
+          );
+          tryNextProvider = true;
+        } else if (this._isRefundEndpointServerError(refundResult.status)) {
+          // The upstream /v1/wallet/refund endpoint itself returned a server
+          // error. The sats are still on the key and will be reclaimed by a
+          // later refund sweep, so fail over instead of aborting.
+          this._log(params.logger,
+            "WARN",
+            `[RoutstrClient] _handleErrorResponse: Refund endpoint returned ${refundResult.status} for ${baseUrl}; leaving key for sweep and failing over to next provider`
+          );
+          tryNextProvider = true;
+        } else if (handledRedemptionError) {
+          this._log(params.logger,
+            "WARN",
+            `[RoutstrClient] _handleErrorResponse: API key recovery failed for structured redemption error; preserving key and trying provider failover`
+          );
+          tryNextProvider = true;
+        } else {
+          throw new ProviderError(
+            baseUrl,
+            status,
+            refundResult.message ?? "Unknown error"
+          );
         }
       }
     }
@@ -3487,29 +3567,21 @@ export class RoutstrClient {
       shouldPurgeStoredCredential(parsedError) &&
       !recoverySucceeded
     ) {
-      if (this.mode === "xcashu") {
-        this.storageAdapter.removeXcashuToken(baseUrl, params.token);
-        this._log(
-          "WARN",
-          `[RoutstrClient] _handleErrorResponse: Removing unusable xcashu token for ${baseUrl} (type=${parsedError.type} code=${parsedError.code})`
-        );
-      } else if (this.mode === "apikeys") {
-        // Same concurrency guard as token_already_spent: only remove the exact
-        // key that failed, never a replacement key swapped in meanwhile.
-        const storedApiKey = this.storageAdapter.getApiKey(baseUrl);
-        if (storedApiKey?.key === params.token) {
-          if (this._removeApiKeyUnlessRefundPending(baseUrl)) {
-            this._log(
-              "WARN",
-              `[RoutstrClient] _handleErrorResponse: Removed unusable API key for ${baseUrl} (type=${parsedError.type} code=${parsedError.code})`
-            );
-          }
-        } else if (storedApiKey) {
-          this._log(
-            "DEBUG",
-            `[RoutstrClient] _handleErrorResponse: preserving replacement API key for ${baseUrl}; unusable response belongs to an older key`
+      // Same concurrency guard as token_already_spent: only remove the exact
+      // key that failed, never a replacement key swapped in meanwhile.
+      const storedApiKey = this.storageAdapter.getApiKey(baseUrl);
+      if (storedApiKey?.key === params.token) {
+        if (this._removeApiKeyUnlessRefundPending(baseUrl, params.logger)) {
+          this._log(params.logger,
+            "WARN",
+            `[RoutstrClient] _handleErrorResponse: Removed unusable API key for ${baseUrl} (type=${parsedError.type} code=${parsedError.code})`
           );
         }
+      } else if (storedApiKey) {
+        this._log(params.logger,
+          "DEBUG",
+          `[RoutstrClient] _handleErrorResponse: preserving replacement API key for ${baseUrl}; unusable response belongs to an older key`
+        );
       }
     }
 
@@ -3542,13 +3614,14 @@ export class RoutstrClient {
       !unknownPathError &&
       !localWalletShortfall
     ) {
-      this.providerManager.markFailed(
-        baseUrl,
-        failReason,
-        cooldownScope.modelId,
-        cooldownScope.modelPath
-      );
-      this._log(
+      if (status === -1 && !prewriteError) {
+        this.providerManager.markFailed(baseUrl, failReason, undefined, undefined, true);
+      } else {
+        // A mint outage or a pre-write policy failure does not establish that
+        // the provider's HTTP transport is down. Keep the existing cooldown.
+        this.providerManager.markFailed(baseUrl, failReason, cooldownScope.modelId, cooldownScope.modelPath);
+      }
+      this._log(params.logger,
         "DEBUG",
         `[RoutstrClient] _handleErrorResponse: Marked ${
           cooldownScope.modelPath
@@ -3564,7 +3637,7 @@ export class RoutstrClient {
     if (unknownPathError && !selectedModel) {
       const response = this._upstreamErrorResponse(upstream, responseBody, baseUrl);
       if (response) {
-        this._log(
+        this._log(params.logger,
           "WARN",
           `[RoutstrClient] _handleErrorResponse: unknown path 404 from ${baseUrl} (${parsedError.message}); not cooling down or failing over`
         );
@@ -3574,6 +3647,7 @@ export class RoutstrClient {
     }
 
     if (!selectedModel) {
+      if (prewriteError) throw prewriteError;
       if (handledRedemptionError) {
         throw this._createRedemptionError({
           parsedError,
@@ -3631,14 +3705,14 @@ export class RoutstrClient {
       // another node is exactly what the caller asked us not to do, so a
       // failed request stays put regardless of the error type. (Retries
       // against the same provider — topups, mint fallback — still happen.)
-      this._log(
+      this._log(params.logger,
         "DEBUG",
         `[RoutstrClient] _handleErrorResponse: not failing over, request is pinned to provider ${baseUrl}`
       );
       nextProvider = null;
     } else if (pinnedModelPath) {
       if (!params.autoModelPath) {
-        this._log(
+        this._log(params.logger,
           "DEBUG",
           `[RoutstrClient] _handleErrorResponse: not failing over, request is pinned to a model path (${pinnedModelPath})`
         );
@@ -3667,6 +3741,7 @@ export class RoutstrClient {
               ...((providerWideFailure || providerMintBalance)
                 ? { excludeBaseUrl: baseUrl } : {}),
               acceptableMintUrls: fundedMintUrlsForFailover,
+              ...this._enclavaRankingOptions(params.mode),
             }
           );
         const next = ranking[0];
@@ -3674,7 +3749,7 @@ export class RoutstrClient {
         nextModelPathSelector = next?.selector;
         nextModelPathPricing = next?.satsPricing ?? undefined;
         if (nextProvider) {
-          this._log(
+          this._log(params.logger,
             "DEBUG",
             `[RoutstrClient] _handleErrorResponse: auto-pinned request failing over to next model-path route: ${nextProvider} (${nextModelPathSelector})`
           );
@@ -3691,6 +3766,7 @@ export class RoutstrClient {
             baseUrl,
             failures.attemptedProviders,
             fundedMintUrlsForFailover,
+            params.mode,
             Boolean(params.confidential)
           );
           if (nextProvider && failures.attemptedProviders.has(nextProvider)) {
@@ -3700,7 +3776,7 @@ export class RoutstrClient {
           nextModelPathPricing = undefined;
           if (nextProvider) {
             dropModelPathPin = true;
-            this._log(
+            this._log(params.logger,
               "WARN",
               `[RoutstrClient] _handleErrorResponse: no model-path route left for ${failoverModelId}; failing over unpinned to ${nextProvider}`
             );
@@ -3713,6 +3789,7 @@ export class RoutstrClient {
         baseUrl,
         failures.attemptedProviders,
         fundedMintUrlsForFailover,
+        params.mode,
         Boolean(params.confidential)
       );
     }
@@ -3736,8 +3813,9 @@ export class RoutstrClient {
       let probeProvider: string | undefined;
 
       while (nextProvider) {
+        this._assertModeAllowsProvider(nextProvider, params.mode);
         throwIfFundingAborted(params.signal);
-        this._log(
+        this._log(params.logger,
           "DEBUG",
           `[RoutstrClient] _handleErrorResponse: Failing over to next provider: ${nextProvider}, model: ${failoverModelId}`
         );
@@ -3800,7 +3878,7 @@ export class RoutstrClient {
               );
             }
           } catch (error) {
-            this._log(
+            this._log(params.logger,
               "WARN",
               `[RoutstrClient] _handleErrorResponse: ${nextProvider} does not qualify for a confidential session; trying another provider`,
               error instanceof Error ? error.message : String(error)
@@ -3812,6 +3890,7 @@ export class RoutstrClient {
               baseUrl,
               attemptedForSpend,
               fundedMintUrlsForFailover,
+              params.mode,
               true
             );
             if (nextProvider && attemptedForSpend.has(nextProvider)) {
@@ -3832,14 +3911,14 @@ export class RoutstrClient {
           : plainRequiredSats();
 
         if (params.tinfoilEnabled) {
-          this._log(
+          this._log(params.logger,
             "DEBUG",
             `[RoutstrClient] _handleErrorResponse: Attesting Tinfoil failover provider ${nextProvider} before spend`
           );
           await prepareTinfoilClient({ baseUrl: nextProvider });
         }
 
-        this._log(
+        this._log(params.logger,
           "DEBUG",
           `[RoutstrClient] _handleErrorResponse: Creating new token for failover provider ${nextProvider}, required sats: ${newRequiredSats}`
         );
@@ -3847,7 +3926,9 @@ export class RoutstrClient {
         // provider may successfully handle the same mint, so do not carry the
         // previous provider's rejection into cross-provider failover.
         try {
+          await this._assertFundingReady(nextProvider, params.mode, params.signal);
           spendResult = await this._spendToken({
+            logger: params.logger, mode: params.mode,
             mintUrl,
             signal: params.signal,
             amount: newRequiredSats,
@@ -3855,18 +3936,25 @@ export class RoutstrClient {
           });
           break;
         } catch (error) {
-          if (error instanceof ProviderMintBalanceError || error instanceof RefundPendingKeyError) {
+          throwIfFundingAborted(params.signal);
+          if (isProviderMintBalanceError(error) || isRefundPendingKeyError(error) || isProviderPrewriteError(error)) {
+            if (isProviderPrewriteError(error)) {
+              prewriteError ??= error;
+              this.providerManager.markFailed(nextProvider, error.name);
+            }
             // Neither another route on this provider nor a fresh deposit can
             // resolve a quarantined key. Skip the node, just as for a mint shortfall.
             if (params.pinnedProvider || (pinnedModelPath && !params.autoModelPath)) {
               throw error;
             }
-            this._log(
+            this._log(params.logger,
               "WARN",
               `[RoutstrClient] _handleErrorResponse: ${error.name} on ${nextProvider}; trying another provider`
             );
-            if (error instanceof ProviderMintBalanceError) providerMintBalance ??= error;
+            if (isProviderMintBalanceError(error)) providerMintBalance ??= error;
             attemptedForSpend.add(nextProvider);
+            failures.attemptedProviders.add(nextProvider);
+            failures.providerWideExclusions.add(nextProvider);
             if (params.autoModelPath) {
               const tried = new Set(nextTriedModelPaths ?? []);
               if (nextModelPathSelector) {
@@ -3878,6 +3966,7 @@ export class RoutstrClient {
                   excludeBaseUrls: attemptedForSpend,
                   excludeModelPaths: tried,
                   acceptableMintUrls: fundedMintUrlsForFailover,
+                  ...this._enclavaRankingOptions(params.mode),
                 }
               );
               nextProvider = next?.baseUrl ?? null;
@@ -3892,6 +3981,7 @@ export class RoutstrClient {
                   baseUrl,
                   attemptedForSpend,
                   fundedMintUrlsForFailover,
+                  params.mode,
                   Boolean(params.confidential)
                 );
                 if (nextProvider && attemptedForSpend.has(nextProvider)) {
@@ -3910,6 +4000,7 @@ export class RoutstrClient {
               baseUrl,
               attemptedForSpend,
               fundedMintUrlsForFailover,
+              params.mode,
               Boolean(params.confidential)
             );
             if (nextProvider && attemptedForSpend.has(nextProvider)) {
@@ -4015,12 +4106,6 @@ export class RoutstrClient {
           networkRetryCount: 0,
           attemptKind: undefined,
         });
-        (retryResponse as any).initialTokenBalanceInSats = getBalanceInSats(
-          spendResult.tokenBalance,
-          spendResult.tokenBalanceUnit
-        );
-        (retryResponse as any).initialTokenBalanceUnknown =
-          spendResult.tokenBalanceUnknown;
         return retryResponse;
       }
       // No provider left that the wallet can fund. Fall through to the
@@ -4033,6 +4118,8 @@ export class RoutstrClient {
     // FailoverError so callers can branch on the specific failure.
     // A provider-mint shortfall that survived every provider is genuine
     // exhaustion from this request's perspective: surface the honest 402.
+    if (prewriteError) throw prewriteError;
+
     if (providerMintBalance) throw providerMintBalance;
 
     if (insufficientBalance) throw insufficientBalance;
@@ -4157,11 +4244,13 @@ export class RoutstrClient {
     if (!headers.has("x-routstr-provider")) {
       headers.set("x-routstr-provider", baseUrl);
     }
-    return new Response(bodyText ?? "", {
+    const response = new Response(bodyText ?? "", {
       status: upstream.status,
       statusText: upstream.statusText,
       headers,
     });
+    if (upstream.attestation) setAttestationMetadata(response, upstream.attestation);
+    return response;
   }
 
   private _createRedemptionError(opts: {
@@ -4251,158 +4340,82 @@ export class RoutstrClient {
   }
 
   /**
-   * Handle post-response balance update for all modes
+   * Handle post-response balance update for API-key settlement.
    */
-  /**
-   * Receive the change a failed confidential session withdrew for a one-off
-   * xcashu bearer; the bearer's stored copy is then spent.
-   */
-  private async _receiveConfidentialChange(
-    baseUrl: string,
-    token: string,
-    change: string
-  ): Promise<void> {
-    const receiveResult = await this.cashuSpender.receiveToken(change);
-    if (receiveResult.success) {
-      this.storageAdapter.removeXcashuToken(baseUrl, token);
-    } else {
-      this.cashuSpender.cacheReceiveToken(change);
-      this._log(
-        "ERROR",
-        `[xcashu] Failed to receive confidential change token: ${receiveResult.message}`
-      );
-    }
-  }
-
-  /**
-   * Take back a one-off xcashu token minted for a confidential session that
-   * failed without change. Never throws: the session's own error is the one
-   * the caller gets.
-   */
-  private async _reclaimUnsentConfidentialToken(
-    baseUrl: string,
-    token: string
-  ): Promise<void> {
-    try {
-      const receiveResult = await this.cashuSpender.receiveToken(token, false);
-      if (receiveResult.success) {
-        this.storageAdapter.removeXcashuToken(baseUrl, token);
-        this._log(
-          "DEBUG",
-          `[xcashu] confidential session failed before its deposit was used; token restored, amount=${receiveResult.amount}`
-        );
-      } else {
-        this._log(
-          "WARN",
-          `[xcashu] confidential session failed and its deposit could not be taken back (left for the refund sweep): ${receiveResult.message}`
-        );
-      }
-    } catch (error) {
-      this._log(
-        "WARN",
-        "[xcashu] confidential deposit recovery failed (left for the refund sweep):",
-        error instanceof Error ? error.message : String(error)
-      );
-    }
-  }
-
   private async _handlePostResponseBalanceUpdate(params: {
+    sessionId?: string;
+    mode: EnclavaMode;
+    logger?: SdkLogger;
     token: string;
     baseUrl: string;
-    initialTokenBalance: number;
     response?: Response;
     /** Body already read from `response` (non-SSE). Saves a second read and
      *  keeps accounting off a body the caller may already have consumed. */
     responseBody?: unknown;
-    /** The xcashu change, when it does not come as the response's header. */
-    refundToken?: string;
     modelId?: string;
     usage?: UsageTrackingData;
-    requestId?: string;
+    lifecycleRequestId?: string;
     clientApiKey?: string;
   }): Promise<number> {
     const {
       token,
       baseUrl,
-      initialTokenBalance,
       response,
       responseBody,
       modelId,
       usage,
-      requestId,
+      lifecycleRequestId,
       clientApiKey,
     } = params;
 
-    let satsSpent: number = initialTokenBalance;
-
-    if (this.mode === "xcashu" && response) {
-      const refundToken =
-        params.refundToken ?? response.headers.get("x-cashu") ?? undefined;
-      if (refundToken) {
-        const receiveResult =
-          await this.cashuSpender.receiveToken(refundToken);
-        if (receiveResult.success) {
-          // Remove the spent token from storage
-          this.storageAdapter.removeXcashuToken(baseUrl, token);
-          satsSpent =
-            initialTokenBalance -
-            receiveResult.amount * (receiveResult.unit == "sat" ? 1 : 1000);
-        } else {
-          this._log(
-            "ERROR",
-            `[xcashu] Failed to receive refund token: ${receiveResult.message}`
-          );
-        }
+    // A shared wallet's delta may include other requests, reservations or
+    // topups. EOF must not wait for reconciliation, and neither should the
+    // next request: attribute only this reply's explicit provider cost.
+    // Missing cost remains unavailable (0 under the numeric API), not an
+    // invented charge. Headers override body/SSE, including an explicit 0.
+    const headerCost = response
+      ? extractUsageFromResponseHeaders(response.headers)?.reportedSatsCost
+      : undefined;
+    let satsSpent = headerCost ?? usage?.reportedSatsCost ?? 0;
+    try {
+      const latestBalanceInfo = await this.balanceManager.getTokenBalance(
+        token,
+        baseUrl, params.mode
+      );
+      this._log(params.logger,
+        "DEBUG",
+        "LATEST Balance",
+        latestBalanceInfo.amount,
+        latestBalanceInfo.reserved,
+        REDACTED_CREDENTIAL,
+        baseUrl
+      );
+      const storedApiKeyEntry = this.storageAdapter.getApiKey(baseUrl);
+      // Only promote the bootstrap credential this read belongs to. A
+      // refund/removal and recreation may have installed a different key
+      // while wallet-info was pending; its credential and balance are newer.
+      if (
+        storedApiKeyEntry?.key === token &&
+        storedApiKeyEntry.key.startsWith("cashu") &&
+        latestBalanceInfo.apiKey
+      ) {
+        this._replaceApiKey(baseUrl, latestBalanceInfo.apiKey);
       }
-    } else if (this.mode === "apikeys") {
-      // A shared wallet's delta may include other requests, reservations or
-      // topups. EOF must not wait for reconciliation, and neither should the
-      // next request: attribute only this reply's explicit provider cost.
-      // Missing cost remains unavailable (0 under the numeric API), not an
-      // invented charge. Headers override body/SSE, including an explicit 0.
-      const headerCost = response
-        ? extractUsageFromResponseHeaders(response.headers)?.reportedSatsCost
-        : undefined;
-      satsSpent = headerCost ?? usage?.reportedSatsCost ?? 0;
-      try {
-        const latestBalanceInfo = await this.balanceManager.getTokenBalance(
-          token,
-          baseUrl
-        );
-        this._log(
-          "DEBUG",
-          "LATEST Balance",
-          latestBalanceInfo.amount,
-          latestBalanceInfo.reserved,
-          REDACTED_CREDENTIAL,
-          baseUrl
-        );
-        const storedApiKeyEntry = this.storageAdapter.getApiKey(baseUrl);
-        // Only promote the bootstrap credential this read belongs to. A
-        // refund/removal and recreation may have installed a different key
-        // while wallet-info was pending; its credential and balance are newer.
-        if (
-          storedApiKeyEntry?.key === token &&
-          storedApiKeyEntry.key.startsWith("cashu") &&
-          latestBalanceInfo.apiKey
-        ) {
-          this._replaceApiKey(baseUrl, latestBalanceInfo.apiKey);
-        }
-        const latestBalance = persistApiKeyBalance(
-          this.storageAdapter,
-          baseUrl,
-          latestBalanceInfo.apiKey ?? token,
-          latestBalanceInfo
-        );
-        if (latestBalance) {
-          this.storageAdapter.touchApiKeyLastUsed(baseUrl);
-        }
-      } catch (e) {
-        this._log("WARN", "Could not get updated API key balance:", e);
+      const latestBalance = persistApiKeyBalance(
+        this.storageAdapter,
+        baseUrl,
+        latestBalanceInfo.apiKey ?? token,
+        latestBalanceInfo
+      );
+      if (latestBalance) {
+        this.storageAdapter.touchApiKeyLastUsed(baseUrl);
       }
+    } catch (e) {
+      this._log(params.logger, "WARN", "Could not get updated API key balance:", e);
     }
 
     await this._trackResponseUsage({
+      sessionId: params.sessionId,
       token,
       baseUrl,
       response,
@@ -4410,29 +4423,15 @@ export class RoutstrClient {
       modelId,
       satsSpent,
       usage,
-      requestId,
+      lifecycleRequestId,
       clientApiKey,
     });
-
-    // Fire-and-forget async spinoff - does not block
-    (async () => {
-      try {
-        // Refund all xcashu tokens
-        // const xcashuResults =
-        //  await this.cashuSpender.refundXcashuTokens(mintUrl);
-        // this._log("DEBUG", "Refund xcashu tokens results:", xcashuResults);
-
-        // Also refund API keys (apikeys mode) DISABLED FOR NOW
-        // const results = await this.cashuSpaender.refundProviders(mintUrl);
-      } catch (error) {
-        this._log("ERROR", "Failed to refund providers:", error);
-      }
-    })();
 
     return satsSpent;
   }
 
   private async _trackResponseUsage(params: {
+    sessionId?: string;
     token: string;
     baseUrl: string;
     response?: Response;
@@ -4441,7 +4440,7 @@ export class RoutstrClient {
     modelId?: string;
     satsSpent: number;
     usage?: UsageTrackingData;
-    requestId?: string;
+    lifecycleRequestId?: string;
     clientApiKey?: string;
   }): Promise<void> {
     const {
@@ -4452,7 +4451,7 @@ export class RoutstrClient {
       modelId,
       satsSpent,
       usage: providedUsage,
-      requestId: providedRequestId,
+      lifecycleRequestId,
       clientApiKey,
     } = params;
 
@@ -4462,13 +4461,13 @@ export class RoutstrClient {
 
     try {
       let usage = providedUsage;
-      let requestId = providedRequestId;
       let upstreamResponseId = (response as RoutstrResponse).upstreamResponseId;
+      let requestId = lifecycleRequestId ?? upstreamResponseId;
 
       if (!usage || !upstreamResponseId) {
         const contentType = response.headers.get("content-type") || "";
 
-        if (contentType.includes("text/event-stream")) {
+        if (isEventStreamContentType(contentType)) {
           usage = usage ?? (response as any).usage;
           requestId =
             requestId ??
@@ -4539,21 +4538,21 @@ export class RoutstrClient {
         (client) => client.apiKey === matchKey
       );
 
-      const entryId =
-        finalRequestId === "unknown"
-          ? `req-${Date.now()}-${modelId}`
-          : finalRequestId;
+      // Provider IDs are correlation data, not unique keys for local usage.
+      const entryId = lifecycleRequestId ?? globalThis.crypto.randomUUID();
 
       const usageTracking =
         this.usageTrackingDriver ?? getDefaultUsageTrackingDriver();
 
       const entry = {
         id: entryId,
+        ...(params.sessionId ? { sessionId: params.sessionId } : {}),
         timestamp: Date.now(),
         modelId,
         baseUrl,
         requestId: finalRequestId,
         nodeRequestId: response.headers.get("x-routstr-request-id") ?? undefined,
+        ...usageAttestationMetadata(response),
         upstreamResponseId,
         client: matchingClient?.clientId,
         ...usage,
@@ -4564,11 +4563,6 @@ export class RoutstrClient {
           response.headers.get("x-routstr-provider")?.trim() ||
           undefined,
       };
-
-      // For xcashu mode, use satsSpent directly for satsCost instead of calculating from usage
-      if (this.mode === "xcashu") {
-        entry.satsCost = satsSpent;
-      }
 
       await usageTracking.append(entry);
       (response as any).usageEntryId = entry.id;
@@ -4581,9 +4575,9 @@ export class RoutstrClient {
    * Check wallet balance and throw if insufficient
    */
   private async _checkBalance(baseUrl: string): Promise<void> {
-    // In apikeys mode, if a funded API key already exists in storage its
-    // balance lives on the provider — skip the local wallet check.
-    if (this.mode === "apikeys" && this.storageAdapter.getApiKey(baseUrl)) {
+    // If a funded API key already exists in storage its balance lives on the
+    // provider — skip the local wallet check.
+    if (this.storageAdapter.getApiKey(baseUrl)) {
       return;
     }
 
@@ -4607,9 +4601,12 @@ export class RoutstrClient {
   /**
    * Wait for a topup if the snapshot cannot cover this request; otherwise
    * refill the margin in the background. A failed topup does not prevent the
-   * request from trying the provider (the snapshot may be stale). Never throws.
+   * request from trying the provider (the snapshot may be stale), except a
+   * typed prewrite appraisal failure or unresolved transfer.
    */
   private async _topUpIfNeeded(snapshot: {
+    mode: EnclavaMode;
+    logger?: SdkLogger;
     token: string;
     baseUrl: string;
     mintUrl: string;
@@ -4621,7 +4618,7 @@ export class RoutstrClient {
     signal?: AbortSignal;
   }): Promise<void> {
     throwIfFundingAborted(snapshot.signal);
-    if (this.mode !== "apikeys" || !snapshot.token) return;
+    if (!snapshot.token) return;
     if (snapshot.tokenBalanceUnknown) return;
 
     // The stored/just-read snapshot is the provider's available balance
@@ -4640,21 +4637,23 @@ export class RoutstrClient {
     const targetSats = snapshot.requiredSats * TOPUP_MARGIN;
     if (snapshotAvailableSats >= targetSats) return;
 
-    const key = providerKey(snapshot.baseUrl, snapshot.token);
-    const mustWait = snapshotAvailableSats < snapshot.requiredSats;
-    this._log(
+    const key = JSON.stringify([snapshot.mode, snapshot.baseUrl, snapshot.token]);
+    const mustWait = this.treatAsTee(snapshot.baseUrl, snapshot.mode) || snapshotAvailableSats < snapshot.requiredSats;
+    this._log(snapshot.logger,
       "DEBUG",
       `[RoutstrClient] _topUpIfNeeded: snapshot available=${snapshotAvailableSats} sat, reserved=${snapshotReservedSats} sat < target=${targetSats} sat (required=${snapshot.requiredSats} x ${TOPUP_MARGIN}) for ${snapshot.baseUrl}; ${mustWait ? "awaiting topup" : "spinning off background topup"}`
     );
 
     // Concurrent callers join the same deposit. In the margin zone this is
-    // deliberately detached; below the request price we wait for it first.
+    // deliberately detached for ambient providers. TEE funding must settle
+    // first so a failed appraisal or unknown deposit cannot hide behind inference.
     const topup = this._topUpOnce(key, (signal) => this._runProactiveTopup({ ...snapshot, signal }), snapshot.signal);
     if (mustWait) {
       try {
         await topup;
       } catch (e) {
-        this._log(
+        if (isProviderPrewriteError(e) || isProviderTopUpUnresolvedError(e)) throw e;
+        this._log(snapshot.logger,
           "WARN",
           `[RoutstrClient] _topUpIfNeeded: topup crashed for ${snapshot.baseUrl}`,
           e
@@ -4662,7 +4661,7 @@ export class RoutstrClient {
       }
     } else {
       void topup.catch((e: unknown) => {
-        this._log(
+        this._log(snapshot.logger,
           "WARN",
           `[RoutstrClient] _topUpIfNeeded: background topup crashed for ${snapshot.baseUrl}`,
           e
@@ -4675,9 +4674,11 @@ export class RoutstrClient {
    * The snapshot only triggers automatic funding. The wallet-scoped coordinator
    * checks fresh available balance after earlier funding settles; no stale snapshot
    * arithmetic or optimistic snapshot write can authorize another deposit.
-   * Only pre-send cancellation throws; financial failures remain result values.
+   * Typed prewrite/cancellation and unresolved financial state must surface.
    */
   private async _runProactiveTopup(snapshot: {
+    mode: EnclavaMode;
+    logger?: SdkLogger;
     token: string;
     baseUrl: string;
     mintUrl: string;
@@ -4689,8 +4690,8 @@ export class RoutstrClient {
   }): Promise<TopUpResult> {
     throwIfFundingAborted(snapshot.signal);
     try {
-      return await this.balanceManager.ensureBalance({
-        signal: snapshot.signal,
+      return await this._ensureProviderBalance({
+        mode: snapshot.mode, signal: snapshot.signal,
         mintUrl: snapshot.mintUrl,
         baseUrl: snapshot.baseUrl,
         token: snapshot.token,
@@ -4702,8 +4703,8 @@ export class RoutstrClient {
     } catch (e) {
       // Preserve explicit pre-send cancellation for _topUpOnce's live-newcomer
       // retry. Financial work that started reports its settlement result instead.
-      if ((e as Error)?.name === "AbortError") throw e;
-      this._log(
+      if (isProviderPrewriteError(e) || isProviderTopUpUnresolvedError(e) || (e as Error)?.name === "AbortError") throw e;
+      this._log(snapshot.logger,
         "WARN",
         `[RoutstrClient] _runProactiveTopup: failed for ${snapshot.baseUrl}`,
         e
@@ -4713,6 +4714,11 @@ export class RoutstrClient {
         message: `proactive topup failed: ${e instanceof Error ? e.message : String(e)}`,
       };
     }
+  }
+
+  private async _ensureProviderBalance(options: Parameters<BalanceManager["ensureBalance"]>[0] & { mode: EnclavaMode }): Promise<TopUpResult> {
+    await this._assertFundingReady(options.baseUrl, options.mode, options.signal);
+    return this.balanceManager.ensureBalance(options);
   }
 
   /**
@@ -4751,10 +4757,16 @@ export class RoutstrClient {
     return awaitWithAbort(entry.promise, signal);
   }
 
+  private _bootstrapDepositAmount(requiredSats: number): number {
+    return Math.max(Math.ceil(requiredSats * TOPUP_MARGIN), MIN_DEPOSIT_SATS);
+  }
+
   /**
    * Spend a token using CashuSpender with standardized error handling
    */
   private async _spendToken(params: {
+    mode: EnclavaMode;
+    logger?: SdkLogger;
     mintUrl: string;
     amount: number;
     baseUrl: string;
@@ -4771,258 +4783,223 @@ export class RoutstrClient {
     throwIfFundingAborted(params.signal);
     const { mintUrl, amount, baseUrl, excludeMints = [] } = params;
 
-    this._log(
+    this._log(params.logger,
       "DEBUG",
-      `[RoutstrClient] _spendToken: mode=${this.mode}, amount=${amount}, baseUrl=${baseUrl}, mintUrl=${mintUrl}`
+      `[RoutstrClient] _spendToken: amount=${amount}, baseUrl=${baseUrl}, mintUrl=${mintUrl}`
     );
 
-    if (this.mode === "apikeys") {
-      let parentApiKey = this.storageAdapter.getApiKey(baseUrl);
-      let selectedMintUrl: string | undefined;
+    let parentApiKey = this.storageAdapter.getApiKey(baseUrl);
+    let selectedMintUrl: string | undefined;
 
-      // A reused key may belong to another request whose write is pending,
-      // or survive a failed save and failed recovery. Do not expose it yet.
-      if (parentApiKey) await this.storageAdapter.flush?.();
+    // A reused key may belong to another request whose write is pending,
+    // or survive a failed save and failed recovery. Do not expose it yet.
+    if (parentApiKey) await this.storageAdapter.flush?.();
 
-      // A stored key that is still a bootstrap Cashu token (i.e. the
-      // provider's canonical key was never swapped in) may be a zombie: if the
-      // first request failed before the swap (e.g. 503 mint_unreachable) the
-      // wallet received its proofs back, so the token can never authenticate
-      // again. Detect it via the provider's balance endpoint and recreate
-      // instead of blindly reusing a dead key.
-      if (parentApiKey && parentApiKey.key.startsWith("cashu")) {
-        const probedKey = parentApiKey.key;
-        let invalid = false;
-        try {
-          const balanceInfo = await this.balanceManager.getTokenBalance(probedKey, baseUrl);
-          invalid = balanceInfo.isInvalidApiKey === true;
-        } catch (e) {
-          this._log(
-            "WARN",
-            "Could not validate existing API key before reuse, keeping it:",
-            e
-          );
-        }
-        if (invalid) {
-          // A stale probe cannot authorize removing a concurrently replaced key.
-          parentApiKey = this.storageAdapter.getApiKey(baseUrl);
-          if (parentApiKey?.key === probedKey) {
-            if (this.balanceManager.isApiKeyRefundPending(baseUrl, probedKey)) {
-              throw new RefundPendingKeyError(baseUrl);
-            }
-            this._log(
-              "DEBUG",
-              `[RoutstrClient] _spendToken: Stored bootstrap API key for ${baseUrl} is dead (proofs already spent), removing and recreating`
-            );
-            this.storageAdapter.removeApiKey(baseUrl);
-            parentApiKey = null;
+    // A stored key that is still a bootstrap Cashu token (i.e. the
+    // provider's canonical key was never swapped in) may be a zombie: if the
+    // first request failed before the swap (e.g. 503 mint_unreachable) the
+    // wallet received its proofs back, so the token can never authenticate
+    // again. Detect it via the provider's balance endpoint and recreate
+    // instead of blindly reusing a dead key.
+    if (parentApiKey && parentApiKey.key.startsWith("cashu")) {
+      const probedKey = parentApiKey.key;
+      let invalid = false;
+      try {
+        const balanceInfo = await this.balanceManager.getTokenBalance(probedKey, baseUrl, params.mode);
+        invalid = balanceInfo.isInvalidApiKey === true;
+      } catch (e) {
+        throwIfFundingAborted(params.signal);
+        if (isProviderPrewriteError(e)) throw e;
+        this._log(params.logger,
+          "WARN",
+          "Could not validate existing API key before reuse, keeping it:",
+          e
+        );
+      }
+      if (invalid) {
+        // A stale probe cannot authorize removing a concurrently replaced key.
+        parentApiKey = this.storageAdapter.getApiKey(baseUrl);
+        if (parentApiKey?.key === probedKey) {
+          if (this.balanceManager.isApiKeyRefundPending(baseUrl, probedKey)) {
+            throw new RefundPendingKeyError(baseUrl);
           }
+          this._log(params.logger,
+            "DEBUG",
+            `[RoutstrClient] _spendToken: Stored bootstrap API key for ${baseUrl} is dead (proofs already spent), removing and recreating`
+          );
+          this.storageAdapter.removeApiKey(baseUrl);
+          parentApiKey = null;
         }
       }
+    }
 
-      throwIfFundingAborted(params.signal);
-      if (!parentApiKey) {
-        this._log(
+    throwIfFundingAborted(params.signal);
+    if (!parentApiKey) {
+      this.balanceManager.assertNoUnresolvedTopUp(baseUrl);
+      this._log(params.logger,
+        "DEBUG",
+        `[RoutstrClient] _spendToken: No existing API key for ${baseUrl}, creating new one via Cashu`
+      );
+      const initialAmount = this._bootstrapDepositAmount(amount);
+      const spendResult = await this.cashuSpender.spend({
+        enclavaMode: params.mode,
+        mintUrl: mintUrl,
+        amount: initialAmount,
+        baseUrl,
+        excludeMints,
+        signal: params.signal,
+      });
+
+      selectedMintUrl = spendResult.selectedMintUrl;
+
+      if (!spendResult.token) {
+        this._log(params.logger,
+          "ERROR",
+          `[RoutstrClient] _spendToken: Failed to create Cashu token for API key creation, error:`,
+          spendResult.error
+        );
+        throw new Error(
+          `[RoutstrClient] _spendToken: Failed to create Cashu token for API key creation, error: ${spendResult.error}`
+        );
+      } else {
+        this._log(params.logger,
           "DEBUG",
-          `[RoutstrClient] _spendToken: No existing API key for ${baseUrl}, creating new one via Cashu`
+          `[RoutstrClient] _spendToken: Cashu token created, token=${REDACTED_CREDENTIAL}`
         );
-        const initialAmount = Math.max(
-          Math.ceil(amount * TOPUP_MARGIN),
-          MIN_DEPOSIT_SATS
-        );
-        const spendResult = await this.cashuSpender.spend({
-          mintUrl: mintUrl,
-          amount: initialAmount,
-          baseUrl,
-          excludeMints,
-          signal: params.signal,
-        });
+      }
 
-        selectedMintUrl = spendResult.selectedMintUrl;
+      this._log(params.logger,
+        "DEBUG",
+        `[RoutstrClient] _spendToken: Created API key for ${baseUrl}, key=${REDACTED_CREDENTIAL}, balance: ${spendResult.balance}`
+      );
 
-        if (!spendResult.token) {
-          this._log(
-            "ERROR",
-            `[RoutstrClient] _spendToken: Failed to create Cashu token for API key creation, error:`,
-            spendResult.error
+      // Legacy wallet adapters may ignore persistToken. Establish a recovery
+      // owner before attempting either key persistence or wallet recovery.
+      this.storageAdapter.addXcashuToken(baseUrl, spendResult.token);
+      try {
+        this.storageAdapter.setApiKey(baseUrl, spendResult.token);
+      } catch (error) {
+        if (
+          error instanceof Error &&
+          error.message.includes("ApiKey already exists")
+        ) {
+          const receiveResult = await this.cashuSpender.receiveToken(
+            spendResult.token,
+            false
           );
-          throw new Error(
-            `[RoutstrClient] _spendToken: Failed to create Cashu token for API key creation, error: ${spendResult.error}`
-          );
-        } else {
-          this._log(
-            "DEBUG",
-            `[RoutstrClient] _spendToken: Cashu token created, token=${REDACTED_CREDENTIAL}`
-          );
-        }
-
-        this._log(
-          "DEBUG",
-          `[RoutstrClient] _spendToken: Created API key for ${baseUrl}, key=${REDACTED_CREDENTIAL}, balance: ${spendResult.balance}`
-        );
-
-        // Legacy wallet adapters may ignore persistToken. Establish a recovery
-        // owner before attempting either key persistence or wallet recovery.
-        this.storageAdapter.addXcashuToken(baseUrl, spendResult.token);
-        try {
-          this.storageAdapter.setApiKey(baseUrl, spendResult.token);
-        } catch (error) {
-          if (
-            error instanceof Error &&
-            error.message.includes("ApiKey already exists")
-          ) {
-            const receiveResult = await this.cashuSpender.receiveToken(
-              spendResult.token,
-              false
-            );
-            if (receiveResult.success) {
-              this.storageAdapter.removeXcashuToken(baseUrl, spendResult.token);
-              this._log(
-                "DEBUG",
-                `[RoutstrClient] _handleErrorResponse: Token restored successfully, amount=${receiveResult.amount}`
-              );
-            } else {
-              this._log(
-                "DEBUG",
-                `[RoutstrClient] _handleErrorResponse: Token restore failed: ${receiveResult.message}`
-              );
-            }
-            this._log(
+          if (receiveResult.success) {
+            this.storageAdapter.removeXcashuToken(baseUrl, spendResult.token);
+            this._log(params.logger,
               "DEBUG",
-              `[RoutstrClient] _spendToken: API key already exists for ${baseUrl}, using existing key`
+              `[RoutstrClient] _handleErrorResponse: Token restored successfully, amount=${receiveResult.amount}`
             );
           } else {
-            throw error;
-          }
-        }
-        parentApiKey = this.storageAdapter.getApiKey(baseUrl);
-
-        // This token is now the only credential for its deposit, so it must be
-        // stored before the provider sees it. If it cannot be stored, give the
-        // proofs back to the wallet instead of paying with it.
-        if (parentApiKey?.key === spendResult.token) {
-          try {
-            await this.storageAdapter.flush?.();
-          } catch (error) {
-            const receiveResult = await this.cashuSpender.receiveToken(
-              spendResult.token,
-              false
+            this._log(params.logger,
+              "DEBUG",
+              `[RoutstrClient] _handleErrorResponse: Token restore failed: ${receiveResult.message}`
             );
-            if (receiveResult.success) {
-              this.storageAdapter.removeXcashuToken(baseUrl, spendResult.token);
-              if (
-                this.storageAdapter.getApiKey(baseUrl)?.key === spendResult.token
-              ) {
-                this.storageAdapter.removeApiKey(baseUrl);
-              }
-            }
-            throw error;
           }
-          // The key record now holds the token; drop the wallet handover copy.
-          this.storageAdapter.removeXcashuToken(baseUrl, spendResult.token);
+          this._log(params.logger,
+            "DEBUG",
+            `[RoutstrClient] _spendToken: API key already exists for ${baseUrl}, using existing key`
+          );
+        } else {
+          throw error;
         }
-      } else {
-        this._log(
-          "DEBUG",
-          `[RoutstrClient] _spendToken: Using existing API key for ${baseUrl}, key=${REDACTED_CREDENTIAL}`
-        );
       }
+      parentApiKey = this.storageAdapter.getApiKey(baseUrl);
 
-      // Also covers the winner when concurrent key creation lost the race.
-      await this.storageAdapter.flush?.();
-      if (this.storageAdapter.flush && parentApiKey?.key.startsWith("cashu")) {
-        // A previous failed save may have left its recovery copy behind.
-        // The key is durable now, so that handover copy is no longer needed.
-        this.storageAdapter.removeXcashuToken(baseUrl, parentApiKey.key);
-      }
-
-      let tokenBalance = 0;
-      let tokenReserved = 0;
-      let tokenBalanceUnit: "sat" | "msat" = "sat";
-      let tokenBalanceUnknown = false;
-
-      const apiKeyDistribution = this.storageAdapter.getApiKeyDistribution();
-      const distributionForBaseUrl = apiKeyDistribution.find(
-        (d) => d.baseUrl === baseUrl
-      );
-      if (distributionForBaseUrl) {
-        tokenBalance = distributionForBaseUrl.amount;
-        tokenReserved = distributionForBaseUrl.reserved ?? 0;
-      }
-
-      if (tokenBalance === 0 && parentApiKey) {
+      // This token is now the only credential for its deposit, so it must be
+      // stored before the provider sees it. If it cannot be stored, give the
+      // proofs back to the wallet instead of paying with it.
+      if (parentApiKey?.key === spendResult.token) {
         try {
-          const balanceInfo = await this.balanceManager.getTokenBalance(
-            parentApiKey.key,
-            baseUrl
+          await this.storageAdapter.flush?.();
+        } catch (error) {
+          const receiveResult = await this.cashuSpender.receiveToken(
+            spendResult.token,
+            false
           );
-          tokenBalance = balanceInfo.amount;
-          tokenReserved = balanceInfo.reserved;
-          tokenBalanceUnit = balanceInfo.unit;
-          tokenBalanceUnknown = Boolean(balanceInfo.balanceUnknown);
-          // A fresh key is stored at 0. Save what it holds now, or a request
-          // that fails leaves its deposit hidden from balances and refunds.
-          // This reuses the read above, so there is no extra request.
-          persistApiKeyBalance(
-            this.storageAdapter,
-            baseUrl,
-            parentApiKey.key,
-            balanceInfo
-          );
-        } catch (e) {
-          this._log("WARN", "Could not get initial API key balance:", e);
+          if (receiveResult.success) {
+            this.storageAdapter.removeXcashuToken(baseUrl, spendResult.token);
+            if (
+              this.storageAdapter.getApiKey(baseUrl)?.key === spendResult.token
+            ) {
+              this.storageAdapter.removeApiKey(baseUrl);
+            }
+          }
+          throw error;
         }
+        // The key record now holds the token; drop the wallet handover copy.
+        this.storageAdapter.removeXcashuToken(baseUrl, spendResult.token);
       }
-
-      this._log(
-        "DEBUG",
-        `[RoutstrClient] _spendToken: Returning token with balance=${tokenBalance}, reserved=${tokenReserved} ${tokenBalanceUnit}`
-      );
-
-      return {
-        token: parentApiKey?.key ?? "",
-        tokenBalance,
-        tokenReserved,
-        tokenBalanceUnit,
-        tokenBalanceUnknown,
-        selectedMintUrl,
-      };
-    }
-
-    this._log(
-      "DEBUG",
-      `[RoutstrClient] _spendToken: Calling CashuSpender.spend for amount=${amount}, mintUrl=${mintUrl}, mode=${this.mode}`
-    );
-    const spendResult = await this.cashuSpender.spend({
-      mintUrl,
-      amount,
-      baseUrl,
-      excludeMints,
-      signal: params.signal,
-    });
-
-    if (!spendResult.token) {
-      this._log(
-        "ERROR",
-        `[RoutstrClient] _spendToken: CashuSpender.spend failed, error:`,
-        spendResult.error
-      );
     } else {
-      this._log(
+      this._log(params.logger,
         "DEBUG",
-        `[RoutstrClient] _spendToken: Cashu token created, token=${REDACTED_CREDENTIAL}, balance: ${spendResult.balance} ${spendResult.unit ?? "sat"}`
+        `[RoutstrClient] _spendToken: Using existing API key for ${baseUrl}, key=${REDACTED_CREDENTIAL}`
       );
-      // Store xcashu token using the storage adapter
-      this.storageAdapter.addXcashuToken(baseUrl, spendResult.token);
     }
+
+    // Also covers the winner when concurrent key creation lost the race.
+    await this.storageAdapter.flush?.();
+    if (this.storageAdapter.flush && parentApiKey?.key.startsWith("cashu")) {
+      // A previous failed save may have left its recovery copy behind.
+      // The key is durable now, so that handover copy is no longer needed.
+      this.storageAdapter.removeXcashuToken(baseUrl, parentApiKey.key);
+    }
+
+    let tokenBalance = 0;
+    let tokenReserved = 0;
+    let tokenBalanceUnit: "sat" | "msat" = "sat";
+    let tokenBalanceUnknown = false;
+
+    const apiKeyDistribution = this.storageAdapter.getApiKeyDistribution();
+    const distributionForBaseUrl = apiKeyDistribution.find(
+      (d) => d.baseUrl === baseUrl
+    );
+    if (distributionForBaseUrl) {
+      tokenBalance = distributionForBaseUrl.amount;
+      tokenReserved = distributionForBaseUrl.reserved ?? 0;
+    }
+
+    if (tokenBalance === 0 && parentApiKey) {
+      try {
+        const balanceInfo = await this.balanceManager.getTokenBalance(
+          parentApiKey.key,
+          baseUrl, params.mode
+        );
+        tokenBalance = balanceInfo.amount;
+        tokenReserved = balanceInfo.reserved;
+        tokenBalanceUnit = balanceInfo.unit;
+        tokenBalanceUnknown = Boolean(balanceInfo.balanceUnknown);
+        // A fresh key is stored at 0. Save what it holds now, or a request
+        // that fails leaves its deposit hidden from balances and refunds.
+        // This reuses the read above, so there is no extra request.
+        persistApiKeyBalance(
+          this.storageAdapter,
+          baseUrl,
+          parentApiKey.key,
+          balanceInfo
+        );
+      } catch (e) {
+        throwIfFundingAborted(params.signal);
+        if (isProviderPrewriteError(e)) throw e;
+        this._log(params.logger, "WARN", "Could not get initial API key balance:", e);
+      }
+    }
+
+    this._log(params.logger,
+      "DEBUG",
+      `[RoutstrClient] _spendToken: Returning token with balance=${tokenBalance}, reserved=${tokenReserved} ${tokenBalanceUnit}`
+    );
 
     return {
-      token: spendResult.token!,
-      tokenBalance: spendResult.balance,
-      tokenReserved: 0,
-      tokenBalanceUnit: spendResult.unit ?? "sat",
-      tokenBalanceUnknown: false,
-      selectedMintUrl: spendResult.selectedMintUrl,
+      token: parentApiKey?.key ?? "",
+      tokenBalance,
+      tokenReserved,
+      tokenBalanceUnit,
+      tokenBalanceUnknown,
+      selectedMintUrl,
     };
   }
 
@@ -5056,13 +5033,13 @@ export class RoutstrClient {
    *
    * Returns true when the key was removed.
    */
-  private _removeApiKeyUnlessRefundPending(baseUrl: string): boolean {
+  private _removeApiKeyUnlessRefundPending(baseUrl: string, logger?: SdkLogger): boolean {
     const stored = this.storageAdapter.getApiKey(baseUrl);
     if (
       stored &&
       this.balanceManager.isApiKeyRefundPending(baseUrl, stored.key)
     ) {
-      this._log(
+      this._log(logger,
         "WARN",
         `[RoutstrClient] Keeping API key for ${baseUrl}: a refund for it is unresolved; removing it would strand the payout`
       );
@@ -5088,21 +5065,13 @@ export class RoutstrClient {
   }
 
   /**
-   * Attach auth headers using the active client mode
+   * Attach the provider's API-key auth header.
    */
   private _withAuthHeader(
     headers: Record<string, string>,
     token: string
   ): Record<string, string> {
-    const nextHeaders = { ...headers };
-
-    if (this.mode === "xcashu") {
-      nextHeaders["X-Cashu"] = token;
-    } else {
-      nextHeaders["Authorization"] = `Bearer ${token}`;
-    }
-
-    return nextHeaders;
+    return { ...headers, Authorization: `Bearer ${token}` };
   }
 
   /**

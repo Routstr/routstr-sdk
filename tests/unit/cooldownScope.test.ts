@@ -239,7 +239,6 @@ describe("_handleErrorResponse cooldown scope (provider-wide branches)", () => {
       API_KEY,
       -1, // network error sentinel
       undefined,
-      undefined,
       "Failed to fetch",
       0
     );
@@ -253,7 +252,8 @@ describe("_handleErrorResponse cooldown scope (provider-wide branches)", () => {
       BASE_URL,
       expect.stringContaining("status=-1"),
       undefined,
-      undefined
+      undefined,
+      true
     );
   });
 
@@ -284,7 +284,6 @@ describe("_handleErrorResponse cooldown scope (provider-wide branches)", () => {
       API_KEY,
       503,
       "req-mint",
-      undefined,
       body,
       0
     );
@@ -323,7 +322,6 @@ describe("_handleErrorResponse cooldown scope (provider-wide branches)", () => {
         API_KEY,
         500,
         "req-500",
-        undefined,
         "Internal Server Error",
         0
       )

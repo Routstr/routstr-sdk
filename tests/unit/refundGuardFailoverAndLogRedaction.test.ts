@@ -74,7 +74,7 @@ describe("500 refund guard and credential logging", () => {
     const { client, refund, spend, retry, providerManager, removeApiKey } = setup();
     refund.mockResolvedValue({ success: false, message: reason });
     const response = await (client as any)._handleErrorResponse(
-      params, credential, 500, "req-500", undefined, upstreamError, 0);
+      params, credential, 500, "req-500", upstreamError, 0);
     expect(response.status).toBe(200);
     expect(removeApiKey).not.toHaveBeenCalled();
     expect(providerManager.markFailed).toHaveBeenCalledWith(
@@ -88,7 +88,7 @@ describe("500 refund guard and credential logging", () => {
     const { client, refund, providerManager } = setup();
     refund.mockResolvedValue({ success: false, message: "unrelated wallet failure" });
     await expect((client as any)._handleErrorResponse(
-      params, credential, 500, "req-500", undefined, upstreamError, 0))
+      params, credential, 500, "req-500", upstreamError, 0))
       .rejects.toThrow("unrelated wallet failure");
     expect(providerManager.findNextBestProvider).not.toHaveBeenCalled();
   });
@@ -106,7 +106,7 @@ describe("500 refund guard and credential logging", () => {
     });
 
     const response = await (client as any)._handleErrorResponse(
-      params, credential, 500, "req-500", undefined, upstreamError, 0);
+      params, credential, 500, "req-500", upstreamError, 0);
 
     expect(response.status).toBe(200);
     expect(removeApiKey).not.toHaveBeenCalled();
@@ -119,7 +119,7 @@ describe("500 refund guard and credential logging", () => {
     refund.mockResolvedValue({ success: false,
       message: "Provider wallet operation locked; recent topup completed 1s ago" });
     await (client as any)._handleErrorResponse(
-      params, credential, 500, "req-500", undefined, upstreamError, 0);
+      params, credential, 500, "req-500", upstreamError, 0);
     expect(messages.join("\n")).toContain("[REDACTED]");
     expect(messages.join("\n")).not.toContain(credential);
 

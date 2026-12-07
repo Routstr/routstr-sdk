@@ -32,6 +32,7 @@ import {
   type ModelPathSatsPricing,
 } from "../utils/modelPaths";
 import { withProviderDeadline } from "../discovery/providerDeadline";
+import { isProviderCatalogFresh } from "../discovery/providerReachability";
 import { isTinfoilModel } from "./TinfoilSecure";
 import {
   estimateCost,
@@ -62,7 +63,7 @@ export const MODEL_PATH_WARM_BUDGET_MS = MODEL_PATHS_FETCH_TIMEOUT_MS + 5_000;
 /**
  * One ranked model-path failover candidate: a single (node, route) pair.
  *
- * Route-major: the list is ordered by `cost`, so the cheapest route comes
+ * Route-major: within a catalog freshness tier the cheapest route comes
  * first regardless of which node serves it. `selector` is the node's own
  * advertised string and must be forwarded verbatim (the node rejects one it
  * did not advertise).
@@ -192,7 +193,7 @@ const fetchProviderInfo = async (
     // abort (withProviderDeadline), so the probe can never hold its caller
     // past it.
     const info = await withProviderDeadline(async (signal) => {
-      const response = await fetch(`${normalized}v1/info`, { signal });
+      const response = await fetch(`${normalized}v1/info`, { credentials: "omit", signal });
       if (!response.ok) {
         throw new Error(`Failed ${response.status}`);
       }
@@ -245,8 +246,13 @@ const fetchProviderInfo = async (
 export interface ModelProviderPrice {
   baseUrl: string;
   model: Model;
-  /** Sats the node would settle for the whole basket. */
+  /** Sats the node would settle for the whole basket, or for one picture
+   *  where `pictureSats` is set. */
   cost: number;
+  /** For a model that only makes pictures: sats for one picture at its
+   *  default size and quality, which is then `cost`. This is not a quote for
+   *  a request that chooses different options. The basket fields describe tokens. */
+  pictureSats?: number;
   /** The rates the cost was computed from, with provenance. */
   rates: CostRates;
   /** Per-class sats for the basket, plus the same `rates` it used. */
@@ -257,6 +263,7 @@ export interface ModelProviderPrice {
 
 /** Options shared by the price ranking and best-provider selection. */
 export interface ProviderRankingOptions {
+  providerEligible?: (baseUrl: string) => boolean;
   torMode?: boolean;
   includeDisabled?: boolean;
   /**
@@ -824,22 +831,45 @@ function pictureTierUsd(book: any, body: Record<string, unknown>): number {
   return book.max_usd;
 }
 
+function isPictureOnly(model: Model): boolean {
+  const outputs = model.architecture?.output_modalities;
+  return outputs?.length === 1 && outputs[0] === "image";
+}
+
+function positiveImageRate(rate: unknown): rate is number {
+  return typeof rate === "number" && Number.isFinite(rate) && rate > 0;
+}
+
+function advertisedPictureSats(pricing: ModelPathSatsPricing | undefined): number | undefined {
+  if (positiveImageRate(pricing?.image_output)) return pricing.image_output;
+  if (positiveImageRate(pricing?.image)) return pricing.image;
+  return undefined;
+}
+
 function pictureHoldSats(
   model: Model,
   body: Record<string, unknown>
 ): number | undefined {
-  const outputs = model.architecture?.output_modalities;
-  const ceiling = (model.sats_pricing as any)?.image_output;
-  if (outputs?.length !== 1 || outputs[0] !== "image" || !(ceiling > 0))
-    return undefined;
+  const ceiling = model.sats_pricing?.image_output;
+  if (!isPictureOnly(model) || !positiveImageRate(ceiling)) return undefined;
   if (PICTURE_REFERENCE_FIELDS.some((field) => body[field])) return undefined;
 
   let perPicture = ceiling;
+  let inputs = 0;
   const book = (model as any).image_pricing;
   if (book?.max_usd > 0) {
     const satsPerUsd = ceiling / book.max_usd;
-    if (book.unit === "image") {
+    if (book.unit === "image" || book.unit === "token") {
       perPicture = satsPerUsd * pictureTierUsd(book, body);
+      if (book.unit === "token") {
+        const text = ["prompt", "negative_prompt"]
+          .map((field) => (typeof body[field] === "string" ? body[field] : ""))
+          .join("");
+        inputs =
+          satsPerUsd *
+          new TextEncoder().encode(text).length *
+          (book.input_text_token_usd ?? 0);
+      }
     } else if (
       book.unit === "megapixel" &&
       book.megapixel_usd > 0 &&
@@ -856,8 +886,46 @@ function pictureHoldSats(
     }
   }
   return (
-    Math.max(1, Number(body.n) || 1, Number(body.variants) || 1) * perPicture
+    Math.max(1, Number(body.n) || 1, Number(body.variants) || 1) * perPicture +
+    inputs
   );
+}
+
+/** Core only checks the `n` descriptor for a default, single-picture request. */
+interface PictureEndpointBook {
+  max_usd?: number;
+  parameters?: { n?: { type?: string; min?: number; max?: number } };
+}
+
+/** Quote one default picture for ranking, not the hold for a specific request. */
+function pictureQuoteSats(model: Model): number | undefined {
+  if (!isPictureOnly(model)) return undefined;
+  const ceiling = advertisedPictureSats(model.sats_pricing);
+  if (ceiling === undefined) return Infinity;
+  const book = (model as any).image_pricing;
+  if (!positiveImageRate(book?.max_usd)) return ceiling;
+
+  // OpenRouter's model-level book mirrors the dearest endpoint. Core picks
+  // the cheapest eligible endpoint and uses the model ceiling's sats/USD rate.
+  const endpoints = Object.values<PictureEndpointBook>(book.endpoints ?? {});
+  if (endpoints.length > 0) {
+    let cheapestUsd = Infinity;
+    for (const endpoint of endpoints) {
+      if (!positiveImageRate(endpoint?.max_usd)) continue;
+      const n = endpoint.parameters?.n;
+      if (n !== undefined && !(n?.type === "range" &&
+        typeof n.min === "number" && typeof n.max === "number" &&
+        n.min <= 1 && n.max >= 1)) continue;
+      cheapestUsd = Math.min(cheapestUsd, endpoint.max_usd);
+    }
+    return ceiling * (cheapestUsd / book.max_usd);
+  }
+
+  if (positiveImageRate(model.sats_pricing?.image_output)) {
+    return pictureHoldSats(model, {}) ?? Infinity;
+  }
+  // Older nodes used `image` as the ceiling even when publishing tiers.
+  return ceiling * (pictureTierUsd(book, {}) / book.max_usd);
 }
 
 /**
@@ -987,6 +1055,8 @@ export interface CooldownEntry {
   timestamp: number;
   /** Absolute expiry; legacy entries use timestamp + 210 seconds. */
   cooldownUntil?: number;
+  /** Provider-wide hold for observed transport failure; routing can fail open. */
+  transportFailure?: true;
 }
 
 interface FailureStreak {
@@ -1024,6 +1094,12 @@ export class ProviderManager {
   private failedProviders = new Set<string>();
   /** Track when each scope (provider URL or baseUrl::modelId) last failed */
   private lastFailed = new Map<string, number>();
+  /**
+   * Transport-failure strikes per provider, kept out of `lastFailed` so a
+   * reset never counts toward the hard two-strike cooldown. In-memory only:
+   * the hold a second strike earns is what gets persisted.
+   */
+  private transportStrikes = new Map<string, number>();
   /** Cooldown entries keyed by cooldownKey(baseUrl, modelId) */
   private failureStreaks = new Map<string, FailureStreak>();
   /** Discovery snapshot the streak map was last re-keyed against */
@@ -1033,6 +1109,8 @@ export class ProviderManager {
   private providersOnCoolDown = new Map<string, CooldownEntry>();
   /** Cooldown duration in milliseconds (210 seconds) */
   private static readonly COOLDOWN_DURATION_MS = 210 * 1000;
+  /** Hold a node that struck out on transport out of normal routing. */
+  private static readonly TRANSPORT_COOLDOWN_MS = 25 * 60_000;
   /**
    * A scope that has not failed for this long is forgotten and starts over at
    * the first-failure cooldown. Streaks outlive their cooldowns by design, so
@@ -1130,6 +1208,7 @@ export class ProviderManager {
         modelPath: entry.modelPath,
         timestamp: entry.timestamp,
         cooldownUntil: entry.cooldownUntil,
+        ...(entry.transportFailure ? { transportFailure: true } : {}),
       });
     }
     this.cleanupExpiredCooldowns();
@@ -1203,7 +1282,19 @@ export class ProviderManager {
     const now = Date.now();
     const expiredProviders = new Set<string>();
     for (const [key, entry] of this.providersOnCoolDown) {
-      if (now >= (entry.cooldownUntil ?? entry.timestamp + ProviderManager.COOLDOWN_DURATION_MS)) {
+      const probedAt = entry.transportFailure
+        ? this.discoveryAdapter.getProviderLastUpdate?.(entry.baseUrl)
+        : undefined;
+      if (
+        now >= (entry.cooldownUntil ?? entry.timestamp + ProviderManager.COOLDOWN_DURATION_MS) ||
+        (typeof probedAt === "number" && probedAt > entry.timestamp && probedAt <= now)
+      ) {
+        // A probe that lifts a transport hold also clears the strikes behind
+        // it: discovery just proved the node reachable, so the next reset
+        // starts the count over instead of re-holding at once.
+        if (typeof probedAt === "number" && probedAt > entry.timestamp) {
+          this.transportStrikes.delete(cooldownKey(entry.baseUrl));
+        }
         this.providersOnCoolDown.delete(key);
         expiredProviders.add(entry.baseUrl);
         // Persist the removal of this exact entry (other entries for the
@@ -1218,6 +1309,14 @@ export class ProviderManager {
     for (const [key, ts] of this.lastFailed) {
       if (now - ts >= ProviderManager.COOLDOWN_DURATION_MS) {
         this.lastFailed.delete(key);
+      }
+    }
+    // Same window for transport strikes: a failure older than it can no
+    // longer pair with a fresh one, so the next reset starts over at one
+    // strike and the map stays bounded.
+    for (const [key, ts] of this.transportStrikes) {
+      if (now - ts >= ProviderManager.COOLDOWN_DURATION_MS) {
+        this.transportStrikes.delete(key);
       }
     }
 
@@ -1248,19 +1347,29 @@ export class ProviderManager {
   /**
    * Check if a provider is currently on cooldown
    *
-   * A provider-scoped cooldown entry blocks every model on the provider.
+   * A provider-scoped cooldown applies to every model on the provider.
+   * Automatic routing can still retry a transport-held provider as a last resort.
    * A model-scoped entry only blocks the given `modelId`; a path-scoped
    * entry only blocks the given canonical `modelPath`. Pass `modelId` and/or
    * `modelPath` to check a specific scope, or omit both to check whether the
    * provider as a whole is unavailable.
    */
   isOnCooldown(baseUrl: string, modelId?: string, modelPath?: string): boolean {
-    baseUrl = normalizeBaseUrl(baseUrl);
     this.cleanupExpiredCooldowns();
-    if (modelId !== undefined) modelId = this.canonicalizeModelId(modelId);
+    return this.hasRoutingCooldown(baseUrl, modelId, modelPath);
+  }
 
-    // Provider-wide cooldown blocks all models
-    if (this.providersOnCoolDown.has(cooldownKey(baseUrl))) {
+  /** Rankings may bypass transport holds, but never scoped or legacy cooldowns. */
+  private hasRoutingCooldown(
+    baseUrl: string,
+    modelId?: string,
+    modelPath?: string,
+    allowTransportFallback = false
+  ): boolean {
+    baseUrl = normalizeBaseUrl(baseUrl);
+    if (modelId !== undefined) modelId = this.canonicalizeModelId(modelId);
+    const providerCooldown = this.providersOnCoolDown.get(cooldownKey(baseUrl));
+    if (providerCooldown && !(allowTransportFallback && providerCooldown.transportFailure)) {
       return true;
     }
     // Model-scoped cooldown blocks only that model
@@ -1323,13 +1432,21 @@ export class ProviderManager {
    * - With `modelPath`: only that upstream route is cooled down on the
    *   provider (the canonical path identity, see canonicalModelPath).
    * - With `modelId` only: only that model is cooled down on the provider.
-   * - Without either: the whole provider is cooled down (legacy behavior).
+   * - Without either: the whole provider is cooled down (legacy behavior),
+   *   unless explicitly classified as a transport failure, which strikes
+   *   against the hard policy's window and starts a longer hold on the
+   *   second strike. That hold is a last-resort routing candidate.
+   *
+   * A single transport failure deliberately leaves the provider unheld and at
+   * its normal rank: one reset is a blip that the next attempt can disprove,
+   * so the second strike comes from a real retry rather than a timer.
    */
   markFailed(
     baseUrl: string,
     reason?: string,
     modelId?: string,
-    modelPath?: string
+    modelPath?: string,
+    transportFailure = false
   ): void {
     baseUrl = normalizeBaseUrl(baseUrl);
     // Drop expired entries first so a stale entry can't suppress a fresh
@@ -1341,16 +1458,17 @@ export class ProviderManager {
     const now = Date.now();
     const key = cooldownKey(baseUrl, modelId, modelPath);
     const lastFailure = this.lastFailed.get(key);
+    const isTransportHold = transportFailure && modelId === undefined && modelPath === undefined;
 
-    // Track this failure in memory
-    this.lastFailed.set(key, now);
+    // A transport failure starts a hold, not a strike toward a hard cooldown.
+    if (!isTransportHold) this.lastFailed.set(key, now);
     this.failedProviders.add(baseUrl);
 
     // Persist to store. Model- and path-scoped strike counts stay in-memory
     // only; the cooldown entries themselves are persisted, so cross-restart
     // behavior is preserved once a cooldown actually triggers.
     if (this.store) {
-      if (modelId === undefined && modelPath === undefined) {
+      if (!isTransportHold && modelId === undefined && modelPath === undefined) {
         this.store.getState().setLastFailedTimestamp(baseUrl, now);
       }
       this.store.getState().addFailedProvider(baseUrl);
@@ -1366,13 +1484,35 @@ export class ProviderManager {
       return;
     }
 
+    if (isTransportHold) {
+      // A transport failure must not downgrade an existing hard cooldown.
+      const existing = this.providersOnCoolDown.get(key);
+      if (existing && !existing.transportFailure) return;
+      // Two strikes, like the hard policy: while unheld the provider keeps
+      // its normal rank, so the retry that earns the second strike is the
+      // next request that would have used it.
+      const previous = this.transportStrikes.get(key);
+      this.transportStrikes.set(key, now);
+      if (
+        previous === undefined ||
+        now - previous >= ProviderManager.COOLDOWN_DURATION_MS
+      ) {
+        return;
+      }
+      const cooldownUntil = now + ProviderManager.TRANSPORT_COOLDOWN_MS;
+      this.providersOnCoolDown.set(key, { baseUrl, timestamp: now, cooldownUntil, transportFailure: true });
+      this.store?.getState().addProviderOnCooldown(baseUrl, now, undefined, undefined, cooldownUntil, true);
+      return;
+    }
+
     // Check if this is a second failure within the cooldown window
     if (
       lastFailure !== undefined &&
       now - lastFailure < ProviderManager.COOLDOWN_DURATION_MS
     ) {
-      // Second failure within the window - add this scope to cooldown
-      if (!this.providersOnCoolDown.has(key)) {
+      // Upgrade a transport hold without restarting an existing hard cooldown.
+      const existing = this.providersOnCoolDown.get(key);
+      if (!existing || existing.transportFailure) {
         this.providersOnCoolDown.set(key, {
           baseUrl,
           modelId,
@@ -1402,6 +1542,7 @@ export class ProviderManager {
     this.cleanupExpiredCooldowns();
     if (modelId !== undefined) modelId = this.canonicalizeModelId(modelId);
     if (modelId === undefined && modelPath === undefined) {
+      this.transportStrikes.delete(cooldownKey(baseUrl));
       for (const [key, entry] of [...this.providersOnCoolDown]) {
         if (entry.baseUrl === baseUrl) {
           this.providersOnCoolDown.delete(key);
@@ -1473,8 +1614,8 @@ export class ProviderManager {
     this.store?.getState().setModelFailureStreaks?.([...this.failureStreaks.values()]);
   }
 
-  /** Reset only the successful scope. An unscoped success resets provider-wide
-   * history only; it never clears model/path streaks on the same provider. */
+  /** Reset only the successful scope. Inference success also lifts any
+   * transport hold; metadata success does not prove inference recovered. */
   recordSuccess(baseUrl: string, modelId?: string, modelPath?: string): void {
     baseUrl = normalizeBaseUrl(baseUrl);
     this.cleanupExpiredCooldowns();
@@ -1482,7 +1623,16 @@ export class ProviderManager {
     const key = cooldownKey(baseUrl, modelId, modelPath);
     const hadStreak = this.failureStreaks.delete(key);
     this.lastFailed.delete(key);
-    const hadCooldown = this.providersOnCoolDown.delete(key);
+    const transportKey = cooldownKey(baseUrl);
+    // A served request proves the transport recovered, so the next reset
+    // starts the strike count over regardless of the scope that succeeded.
+    this.transportStrikes.delete(transportKey);
+    const hasTransportHold = this.providersOnCoolDown.get(transportKey)?.transportFailure;
+    const hadCooldown = !(key === transportKey && hasTransportHold) && this.providersOnCoolDown.delete(key);
+    if (key !== transportKey && hasTransportHold) {
+      this.providersOnCoolDown.delete(transportKey);
+      this.removeStoredCooldown(baseUrl);
+    }
     // recordSuccess fires on every successful request, so only write through
     // when this success actually cleared something; an unconditional persist
     // would rewrite the whole streak/cooldown arrays per request.
@@ -1507,6 +1657,7 @@ export class ProviderManager {
    */
   clearCooldowns(): void {
     this.providersOnCoolDown.clear();
+    this.transportStrikes.clear();
     // Persist to store
     if (this.store) {
       this.store.getState().clearProvidersOnCooldown();
@@ -1519,6 +1670,7 @@ export class ProviderManager {
    */
   clearFailureHistory(): void {
     this.lastFailed.clear();
+    this.transportStrikes.clear();
     this.failureStreaks.clear();
     this.persistFailureStreaks();
     // Persist to store
@@ -1561,7 +1713,7 @@ export class ProviderManager {
     modelId: string,
     currentBaseUrl: string,
     attemptedProviders: ReadonlySet<string> = new Set(),
-    options: { acceptableMintUrls?: string[]; requireConfidential?: boolean } = {}
+    options: { acceptableMintUrls?: string[]; requireConfidential?: boolean; providerEligible?: (baseUrl: string) => boolean } = {}
   ): string | null {
     try {
       // Empty when the wallet knows no funded mint; providerAcceptsAnyMint
@@ -1573,6 +1725,7 @@ export class ProviderManager {
         // The same basket routing ranks on, so a failover hop and the initial
         // pick agree on which node is cheapest.
         basket: WARM_COST_BASKET,
+        providerEligible: options.providerEligible,
       }).find(
         ({ baseUrl, model }) =>
           // A confidential request needs a node that offers confidential
@@ -1626,9 +1779,9 @@ export class ProviderManager {
    *
    * One entry per (whitelisted node, advertised whitelisted route) pair where
    * the node is enabled, is not cooled down for the model, and advertises the
-   * route on GET /v1/models/paths. Entries are sorted by what that route costs
-   * for WARM_COST_BASKET, so the failover chain is route-major: the cheapest
-   * route wins regardless of which node serves it. (The previous shape grouped
+   * route on GET /v1/models/paths. Recent catalogs rank first. Within each
+   * freshness tier, entries are sorted by what the route costs for
+   * WARM_COST_BASKET: the cheapest route wins regardless of which node serves it. (The previous shape grouped
    * routes under their node and ranked the node by its first usable route,
    * which sent a request to a route it had already priced as worse purely to
    * keep the node's position fixed.)
@@ -1650,6 +1803,7 @@ export class ProviderManager {
     modelId: string,
     options: {
       torMode?: boolean;
+      providerEligible?: (baseUrl: string) => boolean;
       excludeBaseUrl?: string;
       excludeBaseUrls?: ReadonlySet<string>;
       acceptableMintUrls?: string[];
@@ -1693,7 +1847,7 @@ export class ProviderManager {
     const ranked = await Promise.all(
       nodes.map(async (nodeUrl) => {
         const baseUrl = normalizeProviderUrl(nodeUrl);
-        if (!baseUrl) return [];
+        if (!baseUrl || options.providerEligible?.(baseUrl) === false) return [];
         if (options.excludeBaseUrl && baseUrl === options.excludeBaseUrl) {
           return [];
         }
@@ -1710,6 +1864,9 @@ export class ProviderManager {
         // degrades to the normal onion-only price ranking (unpinned).
         if (torMode && !isOnionUrl(baseUrl)) return [];
         if (!torMode && isOnionUrl(baseUrl)) return [];
+        // Don't probe a transport-held node just to pin a path. If no pin
+        // is usable, the caller falls back to the ordinary ranking, which can
+        // still retry a held provider unpinned as a last resort.
         if (this.isOnCooldown(baseUrl, modelId)) return [];
 
         const model = findModelForId(
@@ -1753,10 +1910,14 @@ export class ProviderManager {
           if (pathId && this.isOnCooldown(baseUrl, modelId, pathId)) continue;
           const satsPricing = resolved.satsPricing[i];
           // Automatic pins require the route's own usable rates, never model
-          // or sibling-route pricing. Zero rates are valid advertised prices.
-          if (!satsPricing || !hasUsableTokenRates(satsPricing)) continue;
-          const cost = estimateCost(satsPricing, WARM_COST_BASKET).total;
-          if (!Number.isFinite(cost) || cost < 0) continue;
+          // or sibling-route pricing (including the aggregate image book).
+          if (!satsPricing) continue;
+          const cost = isPictureOnly(model)
+            ? advertisedPictureSats(satsPricing)
+            : hasUsableTokenRates(satsPricing)
+              ? estimateCost(satsPricing, WARM_COST_BASKET).total
+              : undefined;
+          if (cost === undefined || !Number.isFinite(cost) || cost < 0) continue;
           routes.push({
             candidate: { baseUrl, selector, satsPricing, model, cost },
             routeIndex: i,
@@ -1771,9 +1932,15 @@ export class ProviderManager {
       "Model-path ranking routes",
       { modelId, routes: candidates.length }
     );
+    const now = Date.now();
+    const freshness = new Map<string, boolean>();
+    for (const { candidate: { baseUrl } } of candidates) {
+      if (!freshness.has(baseUrl)) freshness.set(baseUrl, this.isCatalogFresh(baseUrl, now));
+    }
     return candidates
       .sort(
         (a, b) =>
+          Number(freshness.get(b.candidate.baseUrl)) - Number(freshness.get(a.candidate.baseUrl)) ||
           a.candidate.cost - b.candidate.cost ||
           (nodeOrder?.get(a.candidate.baseUrl) ?? 0) -
             (nodeOrder?.get(b.candidate.baseUrl) ?? 0) ||
@@ -1892,7 +2059,10 @@ export class ProviderManager {
   }
 
   /**
-   * Get providers for a model, ranked by what one request basket costs.
+   * Get providers for a model: non-held providers first, then any held
+   * routes as last resorts. Within each group, prefer fresh catalogs, then
+   * rank by what one request basket costs. Keeping last resorts in the list
+   * lets callers apply request-local funding and failover exclusions first.
    *
    * The cost of the basket (DEFAULT_COST_BASKET unless the caller passes one)
    * is what the node would settle for it, billing each token class at the rate
@@ -1922,10 +2092,12 @@ export class ProviderManager {
     const disabledProviders = new Set(this.discoveryAdapter.getDisabledProviders());
     const allModels = this.discoveryAdapter.getCachedModels();
     const results: ModelProviderPrice[] = [];
+    this.cleanupExpiredCooldowns();
 
     for (const [baseUrl, models] of Object.entries(allModels)) {
+      if (options.providerEligible?.(baseUrl) === false) continue;
       if (!includeDisabled && disabledProviders.has(baseUrl)) continue;
-      if (this.isOnCooldown(baseUrl, modelId)) continue;
+      if (this.hasRoutingCooldown(baseUrl, modelId, undefined, true)) continue;
       if (torMode && !baseUrl.includes(".onion")) continue;
       if (
         !torMode &&
@@ -1936,35 +2108,36 @@ export class ProviderManager {
       const match = findModelForId(models, modelId, this.getModelIdMappings());
       if (!match?.sats_pricing) continue;
 
-      // A route whose only published rates are not prices (NaN, ±inf,
-      // negative) cannot be ranked on: a negative one wins every comparison
-      // and a NaN poisons the sort.
-      if (!hasUsableTokenRates(match.sats_pricing)) continue;
+      const pictureSats = pictureQuoteSats(match);
+      if (pictureSats === undefined && !hasUsableTokenRates(match.sats_pricing)) continue;
 
       const breakdown = estimateCost(match.sats_pricing, basket);
 
       results.push({
         baseUrl,
         model: match,
-        cost: breakdown.total,
+        cost: pictureSats ?? breakdown.total,
+        pictureSats,
         rates: breakdown.rates,
         breakdown,
         basket,
       });
     }
 
-    results.sort((a, b) => {
-      if (a.cost !== b.cost) {
-        return a.cost - b.cost;
-      }
-      return a.baseUrl.localeCompare(b.baseUrl);
-    });
+    const now = Date.now();
+    const rank = new Map(results.map(({ baseUrl }) => {
+      const held = this.providersOnCoolDown.get(cooldownKey(normalizeBaseUrl(baseUrl)))?.transportFailure;
+      return [baseUrl, Number(!!held) * 2 + Number(!this.isCatalogFresh(baseUrl, now))];
+    }));
+    results.sort((a, b) =>
+      rank.get(a.baseUrl)! - rank.get(b.baseUrl)! || a.cost - b.cost || a.baseUrl.localeCompare(b.baseUrl)
+    );
 
     if (results.length > 0) {
       const ranking = results
         .map(
           (r, i) =>
-            `  ${i + 1}. ${r.baseUrl} cost=${r.cost.toFixed(2)} sats ` +
+            `  ${i + 1}. ${r.baseUrl} cost=${r.cost.toFixed(2)} sats${r.pictureSats !== undefined ? " for one picture" : ""} ` +
             `(fresh=${r.breakdown.freshInputSats.toFixed(2)} ` +
             `cache-read=${r.breakdown.cacheReadSats.toFixed(2)} ` +
             `cache-write=${r.breakdown.cacheWriteSats.toFixed(2)} ` +
@@ -1987,8 +2160,12 @@ export class ProviderManager {
     return results;
   }
 
+  private isCatalogFresh(baseUrl: string, now: number): boolean {
+    return isProviderCatalogFresh(this.discoveryAdapter.getProviderLastUpdate?.(baseUrl), now);
+  }
+
   /**
-   * Get best-priced provider for a specific model
+   * Get the top-ranked provider for a specific model
    */
   getBestProviderForModel(
     modelId: string,

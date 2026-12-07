@@ -181,7 +181,7 @@ describe("RoutstrClient transient socket retry", () => {
     // Exactly one retry (MAX_NETWORK_RETRIES_PER_PROVIDER = 1), then failover.
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(handleError).toHaveBeenCalledTimes(1);
-    const [params, , status, , , body] = handleError.mock.calls[0];
+    const [params, , status, , body] = handleError.mock.calls[0];
     expect(params.baseUrl).toBe(BASE_URL);
     expect(status).toBe(-1);
     expect(body).toBe(BUN_SOCKET_RESET);

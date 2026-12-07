@@ -7,9 +7,18 @@
 import type { Model, SdkLogger } from "../core/types";
 import { consoleLogger } from "../core/types";
 import { canonicalIdForModel, MODEL_ID_MAPPINGS, type ModelIdMappings } from "../core/modelMappings";
-import { parseModelPathWhitelist, type ModelPathWhitelist } from "../core/modelPathWhitelist";
-import type { DiscoveryAdapter, ProviderInfo } from "./interfaces";
+import {
+  canonicalizeModelPathKey,
+  isUnpinnedEntry,
+  parseModelPathDocument,
+  type ModelPathDocument,
+  type ModelPathDocumentEntry,
+  type ModelPathPolicySource,
+  type ModelPathWhitelist,
+} from "../core/modelPathWhitelist";
+import type { DiscoveryAdapter, ModelPathWhitelistEvents, ProviderInfo } from "./interfaces";
 import { withProviderDeadline } from "./providerDeadline";
+import { ENCLAVA_RELEASE_KIND, verifyEnclavaListing } from "../client/EnclavaRelease";
 import {
   classifyProviderFailure,
   diffProviderOutage,
@@ -22,6 +31,7 @@ import {
 } from "../core/errors";
 import { isLocalNetworkUrl } from "../utils/torUtils";
 import { RelayPool } from "applesauce-relay";
+import { count, lastValueFrom, take, tap, timeout } from "rxjs";
 import { EventStore } from "applesauce-core";
 import type { IEventDatabase } from "applesauce-core";
 import {
@@ -133,6 +143,12 @@ const PROVIDER_FETCH_TIMEOUT_MS = 10_000;
 // Backstop for relays that never send EOSE; queries normally finish earlier.
 const NOSTR_QUERY_TIMEOUT_MS = 5000;
 
+// Per relay and prime: never skip a saturated timestamp to reach older rows.
+const RELEASE_PAGE_SIZE = 50;
+const RELEASE_MAX_TIED_PAGE_SIZE = 400;
+const RELEASE_MAX_PAGES = 24;
+const RELEASE_SCAN_BUDGET_MS = 10_000;
+
 // Drop events with a forged far-future created_at so they can't win "latest".
 const MAX_EVENT_FUTURE_DRIFT_SECONDS = 15 * 60;
 
@@ -177,7 +193,6 @@ const MODEL_ID_MAPPINGS_D_TAG = "model-id-mappings";
  * keep that entry distinct from the widened store read instead of reusing the
  * relay filter's key for both.
  */
-const WHITELIST_QUERY_KEY = "identity-precedence:38427:model-path-whitelist";
 const MAPPINGS_QUERY_KEY = "identity-precedence:38426:model-id-mappings";
 
 // Deletes are chunked so one pruning pass never builds an unbounded SQL
@@ -214,14 +229,12 @@ export interface ModelManagerConfig {
    * When unset, DEFAULT_NOSTR_RELAYS is used for all Nostr queries. */
   nostrRelays?: string[];
   /**
-   * This client's own pubkey. Events authored by it take precedence over the
-   * configured discovery authors for the kinds that carry client policy
-   * (`IDENTITY_PRECEDENCE_KINDS`). Leave unset to keep the configured author
-   * as the only source.
+   * This client's own pubkey. Its locally stored kind-38427 policy takes
+   * precedence per model. Leave unset to use only the configured advertiser.
    *
    * This is an explicit trust root, not a heuristic: a pubkey only wins here
    * because the operator named it. Events from it must still carry a valid
-   * signature, so naming a pubkey you hold no key for grants nothing.
+   * signature; a different author cannot impersonate that identity.
    */
   identityPubkey?: string;
   /**
@@ -280,6 +293,26 @@ export interface ProviderReviewIndex {
   latestLabelByNode: Map<string, string>;
 }
 
+/**
+ * Options for {@link ModelManager.syncReviewedProvidersFromNostr}.
+ */
+export interface ReviewSyncOptions {
+  /**
+   * Whether a base URL that the trusted kind-38421 index does not know may
+   * trigger a live relay fetch to resolve its node identity. Defaults to
+   * `true`, which is what recovers a node whose announcement is missing from
+   * the persistent cache.
+   *
+   * Set this to `false` on paths that must not wait on relays — an interactive
+   * enable/disable, a UI toggle, or a read served from cache. An unresolved URL
+   * is evaluated as unreviewed, which fails closed exactly as the refresh would
+   * for a URL relays do not know either; the only thing skipped is the
+   * round-trip, which repeats on every call while the announcement stays
+   * missing. `forceRefresh` still refreshes unconditionally.
+   */
+  allowNetworkRefresh?: boolean;
+}
+
 /** Result of resolving review labels to provider base URLs. */
 export interface ReviewLabelMatch {
   /** Provider base URLs whose latest review label matched a request. */
@@ -314,6 +347,9 @@ export class ModelManager {
   private eventStore: EventStore | null = null;
   private readonly memoryEventStore = new EventStore({ verifyEvent });
   private readonly queryLastUpdate = new Map<string, number>();
+  private readonly enclavaCoordinates = new Set<string>();
+  private readonly releaseScans = new Map<string, Promise<void>>();
+  private readonly releaseScanTimes = new Map<string, number>();
   private eventStoreDb: PersistentEventDatabase | null = null;
   private eventStoreInitPromise: Promise<EventStore | null> | null = null;
   private readonly eventStoreDbPath?: string;
@@ -383,24 +419,7 @@ export class ModelManager {
         throw new Error(`DiscoveryAdapter must implement ${method} for the Nostr model-path whitelist`);
       }
     }
-    const policyEvent = adapter.getModelPathWhitelistEvent();
-    if (!policyEvent || !this.isModelPathWhitelistEvidence(policyEvent)) {
-      adapter.setModelPathWhitelist(null);
-      adapter.setModelPathWhitelistEvent(null);
-    } else {
-      try {
-        adapter.setModelPathWhitelist(parseModelPathWhitelist(policyEvent.content, this.getModelIdMappings()));
-      } catch (error) {
-        // Only a mapping-induced collision may retain accepted state. Schema
-        // failures or corrupt persisted content must not authorize a projection.
-        if (!(error instanceof Error && error.message === "colliding model keys" &&
-            adapter.getModelPathWhitelist() !== null)) {
-          adapter.setModelPathWhitelist(null);
-          adapter.setModelPathWhitelistEvent(null);
-        }
-      }
-    }
-
+    this.applyModelPathWhitelistEvents(this.getModelIdMappings(), []);
   }
 
   /**
@@ -499,6 +518,12 @@ export class ModelManager {
     }
   }
 
+  /** Keep signed updates to pinned listings even when they no longer advertise a URL. */
+  private isProviderListingEvidence(event: NostrEvent): boolean {
+    return this.isProviderAnnouncement(event) ||
+      this.enclavaCoordinates.has(`38421:${event.pubkey}:${getReplaceableIdentifier(event)}`);
+  }
+
   /**
    * Read discovery evidence from the event store.
    *
@@ -545,7 +570,7 @@ export class ModelManager {
       group.sort(
         (a, b) =>
           b.created_at - a.created_at ||
-          (a.kind === 38427 ? a.id.localeCompare(b.id) :
+          (a.kind === 38421 || a.kind === 38427 ? a.id.localeCompare(b.id) :
             (a.id === b.id ? 0 : a.id < b.id ? 1 : -1))
       )
     );
@@ -569,10 +594,17 @@ export class ModelManager {
   }
 
   private storeDiscoveryEvent(store: EventStore, event: NostrEvent): NostrEvent | null {
-    // Applesauce otherwise keeps first arrival on timestamp ties. Retain
-    // policy history for deterministic lowest-ID reads and later pruning.
     const keepOldVersions = store.keepOldVersions;
-    if (event.kind === 38427) store.keepOldVersions = true;
+    if (event.kind === 38421 && !keepOldVersions) {
+      const stored = store.add(event);
+      // Applesauce normally returns the first arrival on timestamp ties. Keep
+      // competing signed listings for NIP-01 lowest-ID selection and pruning,
+      // without retaining every superseded listing in memory between refreshes.
+      if (!stored || stored.created_at !== event.created_at || stored.id === event.id) return stored;
+    } else if (event.kind !== 38427) {
+      return store.add(event);
+    }
+    store.keepOldVersions = true;
     try { return store.add(event); }
     finally { store.keepOldVersions = keepOldVersions; }
   }
@@ -614,13 +646,9 @@ export class ModelManager {
    * external author can no longer shadow it merely by publishing later. That is
    * intended, and `reset` is the way back to the external document.
    *
-   * Sort ascending and take `[0]`. The `id` tie-break matches the convention
-   * this file used before identity precedence (`main`'s
-   * `a.id.localeCompare(b.id)`), so every reader of one replaceable address —
-   * including `publishModelPathWhitelist`, which must publish the version the
-   * reader selected — agrees on which version wins a same-`created_at` tie.
-   * Inverting the direction here made the reader pick the highest id while
-   * publish still picked the lowest.
+   * Sort ascending and take `[0]`. Kind 38427 now selects within each author
+   * tier separately, so only the time/ID ordering applies to each comparison.
+   * This agrees with the kind 38427 tie-break used in `groupByAddress`.
    */
   private compareConfigVersions(a: NostrEvent, b: NostrEvent): number {
     return this.authorRank(a.pubkey) - this.authorRank(b.pubkey) ||
@@ -731,7 +759,7 @@ export class ModelManager {
     try {
       for (const kind of DISCOVERY_KINDS) {
         const accept = kind === 38421
-          ? (event: NostrEvent) => this.isProviderAnnouncement(event)
+          ? (event: NostrEvent) => this.isProviderListingEvidence(event)
           : undefined;
         const rows = eventStore.getTimeline({ kinds: [kind] });
         // Rows the read dropped are either superseded versions or events the
@@ -783,7 +811,7 @@ export class ModelManager {
     await Promise.all([
       this.getNostrEvents(
         { kinds: [38421], limit: 100 }, true, undefined,
-        (event) => this.isProviderAnnouncement(event)
+        (event) => this.isProviderListingEvidence(event)
       ),
       // Fetch all review labels, including approval -> avoid reversals.
       this.getNostrEvents(
@@ -954,13 +982,7 @@ export class ModelManager {
    * comes first. Events are deduplicated by id across relays.
    */
   private async collectNostrEvents(
-    filter: {
-      kinds?: number[];
-      authors?: string[];
-      "#t"?: string[];
-      "#d"?: string[];
-      limit?: number;
-    },
+    filter: Filter,
     relays: string[],
     timeoutMs: number,
     onEvent: (event: NostrEvent) => void
@@ -1035,6 +1057,7 @@ export class ModelManager {
 
     // Events are parsed as they arrive so callers can show live progress.
     const collectFromEvent = (event: NostrEvent) => {
+      if (event.kind === 38421 && !this.isProviderAnnouncement(event)) return;
       eventsFound += 1;
       options.onEventsFound?.(eventsFound);
 
@@ -1093,7 +1116,7 @@ export class ModelManager {
       forceRefresh,
       collectFromEvent,
       kind === 38421
-        ? (event) => this.isProviderAnnouncement(event)
+        ? (event) => this.isProviderListingEvidence(event)
         : undefined
     );
 
@@ -1192,12 +1215,16 @@ export class ModelManager {
    * Manually re-enabled providers are exempt.
    *
    * @param baseUrls Current provider base URLs to evaluate
+   * @param providerNodes Pre-built index; rebuilt from the store when omitted
+   * @param forceRefresh Re-query relays for the index and the review events
+   * @param options See {@link ReviewSyncOptions}
    * @returns Array of provider base URLs disabled by the review set
    */
   async syncReviewedProvidersFromNostr(
     baseUrls: string[] = this.adapter.getBaseUrlsList(),
     providerNodes?: Map<string, Set<string>>,
-    forceRefresh: boolean = false
+    forceRefresh: boolean = false,
+    options: ReviewSyncOptions = {}
   ): Promise<string[] | null> {
     if (baseUrls.length === 0) return null;
 
@@ -1210,11 +1237,25 @@ export class ModelManager {
 
     if (!providerNodes || providerNodes.size === 0) {
       providerNodes = await this.rebuildProviderNodesFromStore(forceRefresh);
-      if (
-        !forceRefresh && providerNodes.size > 0 &&
-        baseUrls.some((url) => !providerNodes!.has(this.normalizeUrl(url)))
-      ) {
-        providerNodes = await this.rebuildProviderNodesFromStore(true);
+      const unknown =
+        providerNodes.size > 0
+          ? baseUrls.filter((url) => !providerNodes!.has(this.normalizeUrl(url)))
+          : [];
+      if (!forceRefresh && unknown.length > 0) {
+        if (options.allowNetworkRefresh === false) {
+          // A policy read must not become a relay round-trip. The verdict is
+          // unchanged: an announcement the store has never seen is one the
+          // refresh would not resolve either when relays do not have it, and an
+          // unresolved provider fails closed below.
+          this.logger.debug(
+            `NostrReviews: ${unknown.length} base URL(s) have no stored kind-38421 announcement; ` +
+              `evaluating them as unreviewed without a relay refresh (${unknown
+                .slice(0, 3)
+                .join(", ")}${unknown.length > 3 ? ", ..." : ""})`
+          );
+        } else {
+          providerNodes = await this.rebuildProviderNodesFromStore(true);
+        }
       }
       this.providerNodePubkeysByUrl = providerNodes;
     }
@@ -1316,6 +1357,158 @@ export class ModelManager {
     };
   }
 
+  /** Require the same adapter instance for discovery and Node routing. */
+  usesDiscoveryAdapter(adapter: DiscoveryAdapter): boolean {
+    return this.adapter === adapter;
+  }
+
+  /** Keep the latest pinned listing even if it withdraws its provider URL. */
+  trackEnclavaCoordinate(coordinate: string): void {
+    this.enclavaAnnouncementFilter(coordinate);
+    this.enclavaCoordinates.add(coordinate);
+  }
+
+  private enclavaAnnouncementFilter(coordinate: string) {
+    const match = /^38421:([0-9a-f]{64}):(.+)$/.exec(coordinate);
+    if (!match) throw new Error("Invalid Enclava provider announcement coordinate");
+    return { kinds: [38421], authors: [match[1]], "#d": [match[2]] } satisfies Filter;
+  }
+
+  /**
+   * One cursor per relay: their event histories may be disjoint. A merged
+   * response's oldest timestamp could jump over a different relay's next page.
+   * Partial results remain useful signed candidates, never evidence of absence.
+   */
+  private async primeEnclavaReleases(author: string, forceRefresh: boolean): Promise<void> {
+    const store = (await this.ensureEventStore()) ?? this.memoryEventStore;
+    if (!this.relayPool) this.relayPool = new RelayPool();
+    const pool = this.relayPool;
+    await Promise.all(this.getNostrRelays().map(async url => {
+      const key = JSON.stringify([author, url]);
+      const lastScan = this.releaseScanTimes.get(key);
+      if (!forceRefresh && lastScan !== undefined && lastScan <= Date.now() && Date.now() - lastScan <= this.cacheTTL) return;
+      const inflight = this.releaseScans.get(key);
+      if (inflight) return inflight;
+      const scan = this.scanReleaseRelay(pool, url, author, store).then(status => {
+        if (status === "complete") this.releaseScanTimes.set(key, Date.now());
+        else if (status === "partial") {
+          this.releaseScanTimes.delete(key);
+          this.logger.warn(`Enclava: incomplete release history from ${url}; retaining signed events for ${author}, retry on next prime`);
+        }
+      }).finally(() => this.releaseScans.delete(key));
+      this.releaseScans.set(key, scan);
+      return scan;
+    }));
+  }
+
+  private async scanReleaseRelay(pool: RelayPool, url: string, author: string, store: EventStore) {
+    const deadline = performance.now() + RELEASE_SCAN_BUDGET_MS;
+    let until: number | undefined;
+    let limit = RELEASE_PAGE_SIZE;
+    for (let page = 0; page < RELEASE_MAX_PAGES; page++) {
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) break;
+      const filter: Filter = { kinds: [ENCLAVA_RELEASE_KIND], authors: [author], limit, ...(until === undefined ? {} : { until }) };
+      let oldest = Infinity;
+      let received: number;
+      try {
+        // A group request converts individual errors to EOSE. Use the relay
+        // directly so a disconnect/timeout does not cache a partial history.
+        received = await lastValueFrom(pool.relay(url).request(filter).pipe(
+          take(limit + 1),
+          tap(event => {
+            if (event.kind !== ENCLAVA_RELEASE_KIND || event.pubkey !== author ||
+                (until !== undefined && event.created_at > until) || !this.isNostrEventTrustworthy(event)) return;
+            oldest = Math.min(oldest, event.created_at);
+            this.storeDiscoveryEvent(store, event); // immutable IDs deduplicate on overlap
+          }),
+          count(), timeout(Math.min(remaining, NOSTR_QUERY_TIMEOUT_MS)),
+        ));
+      } catch { return "partial"; }
+      if (received < limit) return page === 0 && !Number.isFinite(oldest) ? "empty" : "complete";
+      if (!Number.isFinite(oldest) || received > limit) break; // no trustworthy cursor, or relay ignored limit
+      if (oldest === until) {
+        // `until` is inclusive and there's no NIP-01 cursor within a second.
+        // Widen to collect ties, not `until - 1` which silently drops some.
+        if (limit === RELEASE_MAX_TIED_PAGE_SIZE) break;
+        limit = Math.min(limit * 2, RELEASE_MAX_TIED_PAGE_SIZE);
+      } else {
+        until = oldest;
+        limit = RELEASE_PAGE_SIZE;
+      }
+    }
+    return "partial";
+  }
+
+  /**
+   * Refresh the signed listing and the pinned signer's recent releases so
+   * request-time release resolution is store-only. A listing no longer names a
+   * release: the client selects one from the digest the enclave attests, so
+   * priming fetches the signer's recent releases instead of following an id.
+   */
+  async primeEnclavaIdentity(
+    coordinate: string, origin: string, releasePubkey: string, forceRefresh = false,
+  ): Promise<void> {
+    this.trackEnclavaCoordinate(coordinate);
+    const filter = this.enclavaAnnouncementFilter(coordinate);
+    const [announcements] = await Promise.all([
+      this.getNostrEvents(filter, forceRefresh, undefined, event =>
+        event.kind === 38421 && event.pubkey === filter.authors[0] &&
+        getReplaceableIdentifier(event) === filter["#d"][0]
+      ),
+      this.fetchReviewLabels(forceRefresh),
+      this.primeEnclavaReleases(releasePubkey, forceRefresh),
+    ]);
+    const [announcement] = announcements;
+    if (!announcement) throw new Error("Signed Enclava provider announcement not found");
+    verifyEnclavaListing(announcement, coordinate, origin);
+    this.readEnclavaIdentity(coordinate, origin, releasePubkey);
+  }
+
+  /** Read signed discovery evidence only. Never initializes storage or contacts relays. */
+  readEnclavaIdentity(
+    coordinate: string, origin: string, releasePubkey: string,
+  ): { announcement: NostrEvent; releases: NostrEvent[] } {
+    const filter = this.enclavaAnnouncementFilter(coordinate);
+    const store = this.eventStore ?? this.memoryEventStore;
+    const url = this.normalizeUrl(origin);
+    const isDisabled = [
+      ...this.adapter.getDisabledProviders(),
+      ...(this.adapter.getManuallyDisabledProviders?.() ?? []),
+    ].some(base => {
+      try { return new URL(this.normalizeUrl(base)).origin === origin; }
+      catch { return false; }
+    });
+    if (isDisabled || !this.reachable(url) || this.excludeProviderUrls.some(base => this.normalizeUrl(base) === url)) {
+      throw new Error("Enclava provider is disabled or unavailable");
+    }
+    const [announcement] = this.readStoredEvents(store, filter);
+    if (!announcement) throw new Error("Signed Enclava provider announcement not found; prime Enclava discovery");
+    // Check the current listing, not an older version that happens to have a
+    // valid tuple. A new announcement can invalidate a previously usable pin.
+    verifyEnclavaListing(announcement, coordinate, origin);
+    const labels = latestReviewLabelsByNode(this.readStoredEvents(store, {
+      kinds: [38425], authors: [this.routstrPubkey],
+    }));
+    const label = labels.get(announcement.pubkey);
+    // An explicit manual enable is the operator's own trust decision for this
+    // URL, so it can stand in for a missing or disabled review label. A later
+    // negative review still blocks: it is a warning, not an absence of one.
+    const manuallyEnabled = (this.adapter.getManuallyEnabledProviders?.() ?? []).some(base => {
+      try { return new URL(this.normalizeUrl(base)).origin === origin; }
+      catch { return false; }
+    });
+    if (NEGATIVE_REVIEW_LABELS.has(label ?? "") ||
+        (!manuallyEnabled && (!label || !this.getEnabledReviewLabels().includes(label)))) {
+      throw new Error("Enclava provider is missing an enabled review or has a negative review");
+    }
+    // Releases are stored per pinned signer and resolved by the attested digest
+    // at request time; a miss there fails closed instead of fetching.
+    const releases = this.readStoredEvents(store, { kinds: [ENCLAVA_RELEASE_KIND], authors: [releasePubkey] },
+      event => event.kind === ENCLAVA_RELEASE_KIND && event.pubkey === releasePubkey);
+    return { announcement, releases };
+  }
+
   /**
    * Resolve review labels (e.g. `sandbox`) to the provider base URLs whose
    * latest review carries them, using the same trusted index as the review
@@ -1377,9 +1570,10 @@ export class ModelManager {
       { kinds: [38421], limit: 100 },
       forceRefresh,
       undefined,
-      (event) => this.isProviderAnnouncement(event)
+      (event) => this.isProviderListingEvidence(event)
     );
     for (const event of events) {
+      if (!this.isProviderAnnouncement(event)) continue;
       const eventUrls: string[] = [];
       for (const tag of event.tags) {
         if (tag[0] === "u" && typeof tag[1] === "string" && tag[1]) {
@@ -1698,7 +1892,7 @@ export class ModelManager {
     if (running) return running;
 
     const request = withProviderDeadline(async (signal) => {
-      const res = await fetch(`${baseUrl}v1/models`, { signal });
+      const res = await fetch(`${baseUrl}v1/models`, { credentials: "omit", signal });
       if (!res.ok) throw new Error(`Failed to fetch models: ${res.status}`);
       const json = await res.json();
       return (Array.isArray(json?.data) ? json.data : []) as Model[];
@@ -1837,6 +2031,7 @@ export class ModelManager {
 
   private whitelistMappingsKey: string | undefined;
   private whitelistFetch: Promise<ModelPathWhitelist> | undefined;
+  private whitelistEvents: ModelPathWhitelistEvents | null = null;
 
   getModelPathWhitelist(): ModelPathWhitelist {
     return this.adapter.getModelPathWhitelist() ?? {};
@@ -1847,10 +2042,104 @@ export class ModelManager {
       getReplaceableIdentifier(event) === "model-path-whitelist" && this.isNostrEventTrustworthy(event);
   }
 
-  private isModelPathWhitelistEvent(event: NostrEvent, mappings: ModelIdMappings): boolean {
-    if (!this.isModelPathWhitelistEvidence(event)) return false;
-    try { parseModelPathWhitelist(event.content, mappings); return true; }
-    catch { return false; }
+  private readModelPathDocument(
+    event: NostrEvent | null | undefined, author: string | undefined,
+    mappings: ModelIdMappings, previouslyAccepted = false,
+  ): ModelPathDocument | null {
+    if (!event || !author || event.pubkey !== author || !this.isModelPathWhitelistEvidence(event)) return null;
+    // Never reuse the unsigned effective projection, even on a mapping change.
+    try { return parseModelPathDocument(event.content, mappings,
+      previouslyAccepted ? { retainAcceptedMappingCollisions: true } : undefined); }
+    catch { return null; }
+  }
+
+  private savedModelPathWhitelistEvents(): ModelPathWhitelistEvents {
+    const saved = this.adapter.getModelPathWhitelistEvents?.() ?? this.whitelistEvents;
+    if (saved) return saved;
+    // Old adapters and installations only stored the winning document. It is
+    // safe to migrate the signed event's own tier, not the unsigned cache.
+    const legacy = this.adapter.getModelPathWhitelistEvent();
+    return legacy?.pubkey === this.routstrModelsPubkey
+      ? { advertised: legacy, local: null }
+      : { advertised: null, local: legacy };
+  }
+
+  private storeModelPathWhitelistEvents(events: ModelPathWhitelistEvents) {
+    this.whitelistEvents = events;
+    this.adapter.setModelPathWhitelistEvents?.(events);
+  }
+
+  /**
+   * The newest valid local document, from the saved tier or the event store.
+   *
+   * A cold start has the signed event only in the store, because the adapter
+   * tier is filled by the first refresh. Reading it here keeps a merge and the
+   * timestamp it supersedes on the same document.
+   */
+  private newestLocalModelPathEvent(
+    saved: ModelPathWhitelistEvents, store: EventStore, pubkey: string, mappings: ModelIdMappings,
+  ): NostrEvent | null {
+    const valid = (event: NostrEvent | null | undefined): NostrEvent | null =>
+      event && this.readModelPathDocument(event, pubkey, mappings, true) ? event : null;
+    const candidates: (NostrEvent | null)[] = [valid(saved.local)];
+    // A same-key configuration has one tier: relay data for that author is the
+    // advertised document, never a local write.
+    if (pubkey !== this.routstrModelsPubkey) {
+      candidates.push(...this.readStoredEvents(store,
+        { kinds: [38427], authors: [pubkey], "#d": ["model-path-whitelist"] },
+        event => this.readModelPathDocument(event, pubkey, mappings) !== null).map(valid));
+    }
+    return candidates
+      .filter((event): event is NostrEvent => event !== null)
+      .sort((a, b) => this.compareConfigVersions(a, b))[0] ?? null;
+  }
+
+  private applyModelPathWhitelistEvents(mappings: ModelIdMappings, candidates: NostrEvent[]): ModelPathWhitelist {
+    const saved = this.savedModelPathWhitelistEvents();
+    const choose = (tier: keyof ModelPathWhitelistEvents, author: string | undefined) => {
+      const previous = saved[tier];
+      const previousDocument = this.readModelPathDocument(previous, author, mappings, true);
+      // For a same-key configuration, only explicit local writes supply the
+      // local tier. Relay data from that author still belongs to the advertised tier.
+      const next = tier === "local" && author === this.routstrModelsPubkey ? undefined
+        : candidates.find(event => event.pubkey === author);
+      if (next && (!previous || !previousDocument || this.compareConfigVersions(next, previous) < 0)) {
+        const document = this.readModelPathDocument(next, author, mappings);
+        if (document) return { event: next, document };
+      }
+      return { event: previousDocument ? previous : null, document: previousDocument };
+    };
+    const advertised = choose("advertised", this.routstrModelsPubkey);
+    const local = choose("local", this.identityPubkey);
+    const stored = this.adapter.getModelPathWhitelistEvents?.() ?? this.whitelistEvents;
+    if (stored?.advertised?.id !== advertised.event?.id || stored?.local?.id !== local.event?.id) {
+      this.storeModelPathWhitelistEvents({ advertised: advertised.event, local: local.event });
+    }
+    const primary = local.event ?? advertised.event;
+    if (this.adapter.getModelPathWhitelistEvent()?.id !== primary?.id) {
+      this.adapter.setModelPathWhitelistEvent(primary);
+    }
+
+    // Per canonical key the local document decides: a policy overrides, an
+    // opt-out removes the advertised entry, and an absent key keeps it.
+    // Resolution is canonical, not by stored spelling: a mapping change can
+    // make two spellings name one model, and then a pin next to an opt-out
+    // would otherwise keep the model routed while attribution reports the
+    // opt-out. Within one canonical model an opt-out wins, in either tier, so
+    // a stale spelling's pin cannot resurrect a model that was turned off.
+    const localEntries = this.modelPathEntriesByCanonical(local.document ?? {}, mappings);
+    const advertisedUnpinned = this.unpinnedCanonicalKeys(
+      this.modelPathEntriesByCanonical(advertised.document ?? {}, mappings));
+    const merged: ModelPathWhitelist = Object.create(null);
+    for (const [key, entry] of Object.entries(advertised.document ?? {})) {
+      const canonical = canonicalizeModelPathKey(key, mappings);
+      if (localEntries.has(canonical) || advertisedUnpinned.has(canonical)) continue;
+      if (!isUnpinnedEntry(entry)) merged[key] = entry;
+    }
+    Object.assign(merged, this.projectLocalModelPathDocument(local.document ?? {}, mappings));
+    const hasEvidence = advertised.document !== null || local.document !== null;
+    this.adapter.setModelPathWhitelist(hasEvidence ? merged : null);
+    return merged;
   }
 
   /** Serialize passes so a slower refresh cannot overwrite a newer projection. */
@@ -1878,40 +2167,17 @@ export class ModelManager {
     const lastUpdate = this.adapter.getModelPathWhitelistLastUpdate?.();
     if (!forceRefresh && !changed && cached !== null && lastUpdate != null &&
         lastUpdate <= Date.now() && Date.now() - lastUpdate <= this.cacheTTL) return cached;
-    const saved = this.adapter.getModelPathWhitelistEvent();
-    if (saved && this.isModelPathWhitelistEvent(saved, mappings)) {
-      const store = (await this.ensureEventStore()) ?? this.memoryEventStore;
-      this.storeDiscoveryEvent(store, saved);
-    }
-    const events = await this.getNostrEvents(
-      { kinds: [38427], "#d": ["model-path-whitelist"], authors: [this.routstrModelsPubkey] },
-      forceRefresh || changed, undefined, event => this.isModelPathWhitelistEvent(event, mappings),
-      this.identityPubkey ? [this.identityPubkey] : [],
-      this.identityPubkey ? WHITELIST_QUERY_KEY : undefined
-    );
+    const filter = { kinds: [38427], "#d": ["model-path-whitelist"], authors: [this.routstrModelsPubkey] };
+    const accept = (author: string) => (event: NostrEvent) => this.readModelPathDocument(event, author, mappings) !== null;
+    const advertised = await this.getNostrEvents(filter, forceRefresh || changed, undefined, accept(this.routstrModelsPubkey));
+    const store = (await this.ensureEventStore()) ?? this.memoryEventStore;
+    const local = this.identityPubkey && this.identityPubkey !== this.routstrModelsPubkey
+      ? this.readStoredEvents(store, { ...filter, authors: [this.identityPubkey] }, accept(this.identityPubkey))
+      : [];
     this.whitelistMappingsKey = mappingsKey;
-    // Identity precedence outranks newness (see compareConfigVersions): a local
-    // whitelist is an explicit choice, not a cached observation. `saved` stays
-    // in the candidate set because the adapter's persisted event may predate
-    // this store and is still the operator's own most recent accepted version.
-    const compare = (a: NostrEvent, b: NostrEvent) => this.compareConfigVersions(a, b);
-    const candidates = (saved ? [...events, saved] : events)
-      .filter(event => this.isModelPathWhitelistEvent(event, mappings))
-      .filter(event => !saved || !this.isModelPathWhitelistEvidence(saved) || compare(event, saved) <= 0)
-      .sort(compare);
-    const event = candidates[0];
-    if (!event) return this.getModelPathWhitelist();
-    const policy = parseModelPathWhitelist(event.content, mappings);
-    this.adapter.setModelPathWhitelistEvent(event);
-    this.adapter.setModelPathWhitelist(policy);
-    this.adapter.setModelPathWhitelistLastUpdate?.(Date.now());
-    this.logger.debug(
-      "Accepted model-path whitelist",
-      event.created_at,
-      Object.keys(policy),
-      event.pubkey === this.identityPubkey ? "(local identity)" : "(configured author)"
-    );
-    return policy;
+    const effective = this.applyModelPathWhitelistEvents(mappings, [...advertised, ...local]);
+    if (advertised.length || local.length) this.adapter.setModelPathWhitelistLastUpdate?.(Date.now());
+    return effective;
   }
 
   /** The configured identity pubkey, or undefined when none is set. */
@@ -1920,42 +2186,140 @@ export class ModelManager {
   }
 
   /**
-   * Only the operator's own policy, keyed by model. Empty when no identity is
-   * configured or nothing local has been written.
+   * Only the operator's own document, including per-model opt-outs. Empty when
+   * no identity is configured or nothing local has been written.
+   *
+   * This is the lossless view: use it when rewriting the local policy, so an
+   * edit to one model cannot drop another model's opt-out.
+   */
+  getLocalModelPathDocument(): ModelPathDocument {
+    return this.readModelPathDocument(this.savedModelPathWhitelistEvents().local,
+      this.identityPubkey, this.getModelIdMappings(), true) ?? {};
+  }
+
+  /**
+   * Only the operator's own policies, keyed by model. Opt-outs are omitted
+   * because they carry no routes; use {@link getLocalModelPathDocument} when
+   * the result will be written back.
    *
    * Separate from {@link getModelPathWhitelist} (the effective merged view) so
    * a caller can say which tier supplied a model's policy.
    */
   getLocalModelPathWhitelist(): ModelPathWhitelist {
-    const pubkey = this.identityPubkey;
-    if (!pubkey) return {};
-    const event = this.adapter.getModelPathWhitelistEvent();
-    if (!event || event.pubkey !== pubkey) return {};
-    try {
-      return parseModelPathWhitelist(event.content, this.getModelIdMappings());
-    } catch {
-      // Unparseable local content cannot be in force; the effective view falls
-      // back to the configured author, so report no local policy rather than a
-      // projection of something the reader rejects.
-      return {};
-    }
+    return this.projectLocalModelPathDocument(
+      this.getLocalModelPathDocument(), this.getModelIdMappings());
   }
 
   /**
-   * Replace this client's own model-path whitelist with `models` and make it
-   * the active policy immediately.
+   * The local tier's policies, resolved canonically: an opt-out anywhere in a
+   * canonical group drops every spelling of that model, so a stale pin cannot
+   * route a model the operator turned off. This is the local half of
+   * {@link applyModelPathWhitelistEvents}, kept here so both agree.
+   */
+  private projectLocalModelPathDocument(
+    document: ModelPathDocument, mappings: ModelIdMappings,
+  ): ModelPathWhitelist {
+    const unpinned = this.unpinnedCanonicalKeys(this.modelPathEntriesByCanonical(document, mappings));
+    const result: ModelPathWhitelist = Object.create(null);
+    for (const [key, entry] of Object.entries(document)) {
+      if (isUnpinnedEntry(entry)) continue;
+      if (unpinned.has(canonicalizeModelPathKey(key, mappings))) continue;
+      result[key] = entry;
+    }
+    return result;
+  }
+
+  /**
+   * A document's entries grouped by canonical model key.
    *
-   * The document is signed by `identitySigner`, validated with the same parser
-   * the advertiser's event goes through, and stored **locally only**. It is not
-   * broadcast: a routing preference is not public information, so publishing is
-   * a separate, explicit decision.
+   * Routing and tier attribution both resolve through this, so they cannot
+   * disagree after a mapping change merges two spellings into one model.
+   */
+  private modelPathEntriesByCanonical(
+    document: ModelPathDocument, mappings: ModelIdMappings,
+  ): Map<string, ModelPathDocumentEntry[]> {
+    const groups = new Map<string, ModelPathDocumentEntry[]>();
+    for (const [key, entry] of Object.entries(document)) {
+      const canonical = canonicalizeModelPathKey(key, mappings);
+      const group = groups.get(canonical);
+      if (group) group.push(entry);
+      else groups.set(canonical, [entry]);
+    }
+    return groups;
+  }
+
+  /**
+   * The entry that decides one canonical model: an opt-out anywhere in the
+   * group wins, otherwise the first entry.
+   */
+  private modelPathGroupEntry(
+    groups: Map<string, ModelPathDocumentEntry[]>, key: string, mappings: ModelIdMappings,
+  ): ModelPathDocumentEntry | undefined {
+    const group = groups.get(canonicalizeModelPathKey(key, mappings));
+    return group?.find(isUnpinnedEntry) ?? group?.[0];
+  }
+
+  /** Canonical models with an opt-out under any spelling. */
+  private unpinnedCanonicalKeys(
+    groups: Map<string, ModelPathDocumentEntry[]>,
+  ): Set<string> {
+    return new Set([...groups]
+      .filter(([, group]) => group.some(isUnpinnedEntry))
+      .map(([canonical]) => canonical));
+  }
+
+  /**
+   * Which tier supplies `modelId`: the operator's own policy, the operator's
+   * explicit opt-out, the advertiser's policy, or no policy at all.
    *
-   * Pass an empty object to clear the local policy and fall back to the
-   * configured author's event.
+   * `unpinned` and `none` route identically (plain provider-price order with
+   * no route pin), but they mean different things: a deliberate local choice
+   * versus nobody curating the model.
+   */
+  getModelPathPolicySource(modelId: string): ModelPathPolicySource {
+    const mappings = this.getModelIdMappings();
+    const localEntry = this.modelPathGroupEntry(
+      this.modelPathEntriesByCanonical(this.getLocalModelPathDocument(), mappings), modelId, mappings);
+    if (localEntry) return isUnpinnedEntry(localEntry) ? "unpinned" : "local";
+    const advertised = this.readModelPathDocument(
+      this.savedModelPathWhitelistEvents().advertised, this.routstrModelsPubkey, mappings, true);
+    const advertisedEntry = advertised
+      ? this.modelPathGroupEntry(this.modelPathEntriesByCanonical(advertised, mappings), modelId, mappings)
+      : undefined;
+    return advertisedEntry && !isUnpinnedEntry(advertisedEntry) ? "nostr" : "none";
+  }
+
+  /**
+   * Write this client's own model-path document and make it the active local
+   * policy immediately.
+   *
+   * `entries` is a kind-38427 document: per-model policies and/or `{ unpinned:
+   * true }` opt-outs. It is signed by `identitySigner`, validated with the same
+   * parser the advertiser's event goes through, and stored **locally only**. It
+   * is not broadcast: a routing preference is not public information, so
+   * publishing is a separate, explicit decision.
+   *
+   * `merge` keeps every local entry not named in `entries`, so editing one
+   * model cannot drop another model's policy or opt-out. `remove` drops the
+   * named models (canonical keys, so aliases match) and requires `merge`,
+   * because the entries it would preserve are read only by a merge. With
+   * neither option the call replaces the whole local document, and an empty
+   * result clears it, returning every model to the configured author's policy.
    */
   async setModelPathWhitelistFromIdentity(
-    models: ModelPathWhitelist
+    entries: ModelPathDocument,
+    options: { merge?: boolean; remove?: readonly string[] } = {},
   ): Promise<ModelPathWhitelist> {
+    // `remove` names entries only a merge could have preserved. Without one the
+    // call replaces the whole local document, so a caller asking to drop a
+    // single model would clear every entry and still be told the edit applied.
+    // Reject it before anything is read, signed or stored.
+    if (options.remove?.length && !options.merge) {
+      throw new Error(
+        "Model-path policy not updated: `remove` requires `merge: true`. Without a merge the call " +
+        "replaces the whole local document, so the named entries would take every other entry with them.",
+      );
+    }
     const pubkey = this.identityPubkey;
     const signer = this.identitySigner;
     if (!pubkey || !signer) {
@@ -1965,43 +2329,83 @@ export class ModelManager {
     }
     const store = (await this.ensureEventStore()) ?? this.memoryEventStore;
 
-    if (Object.keys(models).length === 0) {
-      // Clearing means "no local document", not "a local document that
-      // authorizes nothing": an absent entry is what lets the configured
-      // author's policy apply again.
-      store.removeByFilters({
-        kinds: [38427],
-        authors: [pubkey],
-        "#d": ["model-path-whitelist"],
-      });
-      // The adapter's persisted event is a second copy of the same document.
-      // Leaving it in place would let the next pass re-add it to the store and
-      // silently undo the clear.
-      if (this.adapter.getModelPathWhitelistEvent()?.pubkey === pubkey) {
-        this.adapter.setModelPathWhitelistEvent(null);
+    // An active refresh must finish before mutating either signed tier. No
+    // await between reading the snapshots and projecting the local edit.
+    while (this.whitelistFetch) {
+      try { await this.whitelistFetch; } catch { /* retry after applying the local edit */ }
+    }
+    const mappings = this.getModelIdMappings();
+    const saved = this.savedModelPathWhitelistEvents();
+    const filter = { kinds: [38427], authors: [pubkey], "#d": ["model-path-whitelist"] };
+    // One base for the merge and the timestamp. A cold start has the signed
+    // document only in the event store, so reading the adapter tier alone
+    // would drop every entry the merge exists to preserve.
+    const currentLocal = this.newestLocalModelPathEvent(saved, store, pubkey, mappings);
+    if (currentLocal && currentLocal.id !== saved.local?.id) {
+      this.storeModelPathWhitelistEvents({ advertised: saved.advertised, local: currentLocal });
+    }
+
+    // Validate the edits on their own first: a caller that sends one bad model
+    // must not lose the entries the merge would have preserved.
+    const edits = parseModelPathDocument(JSON.stringify({ version: 1, models: entries }), mappings);
+    const removed = new Set((options.remove ?? []).map(key => canonicalizeModelPathKey(key, mappings)));
+    const document: ModelPathDocument = Object.create(null);
+    if (options.merge) {
+      // Lossless read: opt-outs and other models survive an edit to one model.
+      for (const [key, entry] of Object.entries(this.getLocalModelPathDocument())) {
+        if (!removed.has(canonicalizeModelPathKey(key, mappings))) document[key] = entry;
       }
+    }
+    for (const [key, entry] of Object.entries(edits)) {
+      const canonical = canonicalizeModelPathKey(key, mappings);
+      for (const existing of Object.keys(document)) {
+        if (canonicalizeModelPathKey(existing, mappings) === canonical) delete document[existing];
+      }
+      document[key] = entry;
+    }
+    // Validate the merged result: each side is valid alone, but their canonical
+    // keys can still collide once combined.
+    parseModelPathDocument(JSON.stringify({ version: 1, models: document }), mappings);
+
+    if (Object.keys(document).length === 0) {
+      if (pubkey !== this.routstrModelsPubkey) store.removeByFilters(filter);
+      this.storeModelPathWhitelistEvents({ advertised: saved.advertised, local: null });
+      this.applyModelPathWhitelistEvents(mappings, []);
       return this.fetchModelPathWhitelist(true);
     }
 
-    // Validate before signing: a document the reader would reject must never
-    // reach the store, where it would look like a policy that silently does
-    // nothing.
-    const content = JSON.stringify({ version: 1, models });
-    parseModelPathWhitelist(content, this.getModelIdMappings());
-
-    const signed = signer({
-      kind: 38427,
-      created_at: Math.floor(Date.now() / 1000),
-      tags: [["d", "model-path-whitelist"]],
-      content,
-    });
-    if (signed.kind !== 38427 || signed.pubkey !== pubkey || !verifyEvent(signed)) {
+    const content = JSON.stringify({ version: 1, models: document });
+    const lastLocalWrite = currentLocal?.created_at ?? -1;
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    // `created_at` has one-second granularity and readers break ties by ID, so
+    // two edits in the same second would let the older one win. Advance past
+    // the stored document instead of failing the operator's edit, but never
+    // sign outside the future-dated window this manager accepts: that would
+    // produce an event it rejects on read.
+    const createdAt = Math.max(nowSeconds, lastLocalWrite + 1);
+    const latestAcceptable = nowSeconds + MAX_EVENT_FUTURE_DRIFT_SECONDS;
+    if (createdAt > latestAcceptable) {
       throw new Error(
-        "identitySigner must return a valid kind 38427 event signed by identityPubkey"
+        "Model-path policy not updated: the stored local document is too far in the future to supersede. " +
+        `Retry at Unix second ${createdAt - MAX_EVENT_FUTURE_DRIFT_SECONDS} or later.`,
       );
     }
 
-    this.storeDiscoveryEvent(store, signed);
+    const signed = signer({ kind: 38427, created_at: createdAt,
+      tags: [["d", "model-path-whitelist"]], content });
+    if (signed.content !== content || signed.created_at !== createdAt ||
+        !this.readModelPathDocument(signed, pubkey, mappings)) {
+      throw new Error("identitySigner must return a valid kind 38427 event signed by identityPubkey with the requested timestamp");
+    }
+
+    if (pubkey !== this.routstrModelsPubkey) {
+      this.storeDiscoveryEvent(store, signed);
+      this.applyModelPathWhitelistEvents(mappings, this.readStoredEvents(store, filter,
+        event => this.readModelPathDocument(event, pubkey, mappings) !== null));
+    } else {
+      this.storeModelPathWhitelistEvents({ advertised: saved.advertised, local: signed });
+      this.applyModelPathWhitelistEvents(mappings, []);
+    }
     return this.fetchModelPathWhitelist(true);
   }
 
@@ -2016,12 +2420,15 @@ export class ModelManager {
     const pubkey = this.identityPubkey;
     if (!pubkey) throw new Error("Identity config requires identityPubkey");
     const store = (await this.ensureEventStore()) ?? this.memoryEventStore;
-    // getTimeline makes no ordering promise; pick the newest version with the
-    // same comparator the reader uses, so the event published is the one the
-    // reader selected.
-    const event = store
-      .getTimeline({ kinds: [38427], authors: [pubkey], "#d": ["model-path-whitelist"] })
-      .sort((a, b) => this.compareConfigVersions(a, b))[0];
+    const mappings = this.getModelIdMappings();
+    // Select with the same validation and high-water mark as refresh, but
+    // publishing itself should not query relays for any discovery data.
+    const local = pubkey !== this.routstrModelsPubkey
+      ? this.readStoredEvents(store, { kinds: [38427], authors: [pubkey], "#d": ["model-path-whitelist"] },
+          event => this.readModelPathDocument(event, pubkey, mappings) !== null)
+      : [];
+    this.applyModelPathWhitelistEvents(mappings, local);
+    const event = this.savedModelPathWhitelistEvents().local;
     if (!event) throw new Error("No local model-path whitelist to publish");
     await this.relayPoolForPublish().publish(this.getNostrRelays(), event);
   }

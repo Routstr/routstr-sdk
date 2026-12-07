@@ -1,3 +1,5 @@
+import { eligibleForMode } from "./EnclavaTrust";
+import { EnclavaNotEligibleError } from "./EnclavaErrors";
 /**
  * Shared context resolution for routeRequests and fetchAIResponse.
  *
@@ -20,8 +22,10 @@ import { estimateCost, hasUsableTokenRates, WARM_COST_BASKET } from "./costEstim
 import { canonicalizeModelId, findModelForId } from "../core/modelMappings";
 import {
   RoutstrClient,
+  type EnclavaOperation,
   type DebugLevel,
   type RequestResponseLogSink,
+  type RoutstrClientMode,
 } from "./RoutstrClient";
 import type { UsageTrackingDriver } from "../storage/usageTracking";
 import type { SdkStore } from "../storage/store";
@@ -77,8 +81,8 @@ export interface ResolveContextInput {
   modelManager?: ModelManager;
   /** Optional: set RoutstrClient debug level. */
   debugLevel?: DebugLevel;
-  /** Optional: client mode (xcashu or apikeys). */
-  mode?: "xcashu" | "apikeys";
+  /** @deprecated Only `"apikeys"` is accepted. */
+  mode?: RoutstrClientMode;
   /** Optional: explicit usage tracking driver. */
   usageTrackingDriver?: UsageTrackingDriver;
   /** Optional: explicit SDK store (for using correct DB path). */
@@ -98,6 +102,7 @@ export interface ResolveContextInput {
 }
 
 export interface ResolvedContext {
+  operation: EnclavaOperation;
   client: RoutstrClient;
   baseUrl: string;
   mintUrl: string;
@@ -135,8 +140,10 @@ export interface ResolvedContext {
  * This is the shared pipeline used by both routeRequests and fetchAIResponse.
  */
 export async function resolveRequestContext(
-  input: ResolveContextInput
+  input: ResolveContextInput,
+  operation = input.client?.beginEnclavaOperation?.(),
 ): Promise<ResolvedContext> {
+  const enclavaMode = operation?.mode ?? "off";
   const {
     modelId,
     forcedProvider,
@@ -161,6 +168,12 @@ export async function resolveRequestContext(
     logger,
   } = input;
 
+  const providerEligible = enclavaMode === "required" || enclavaMode === "exclude"
+    ? (baseUrl: string) => eligibleForMode(enclavaMode, input.client!.isEnclavaPinned(baseUrl))
+    : undefined;
+  const noProvider = () => providerEligible ? new EnclavaNotEligibleError(enclavaMode, "no-eligible-provider")
+    : new Error(`No providers found for model: ${modelId}`);
+
   // ── ModelManager bootstrap ──────────────────────────────────────────
   let modelManager: ModelManager;
 
@@ -168,6 +181,7 @@ export async function resolveRequestContext(
     modelManager = providedModelManager;
     const providers = modelManager.getBaseUrls();
     if (providers.length === 0) {
+      if (providerEligible) throw noProvider();
       throw new Error("No providers available - run bootstrap first");
     }
   } else {
@@ -183,6 +197,7 @@ export async function resolveRequestContext(
 
     const providers = await modelManager.bootstrapProviders(torMode);
     if (providers.length === 0) {
+      if (providerEligible) throw noProvider();
       throw new Error("No providers available");
     }
 
@@ -192,6 +207,7 @@ export async function resolveRequestContext(
   // ── ProviderManager ─────────────────────────────────────────────────
   const providerManager =
     providedProviderManager ??
+    input.client?.getProviderManager?.() ??
     new ProviderManager(discoveryAdapter, sdkStore, logger);
 
   // ── Wallet-funded mints (for mint-aware provider selection) ─────────
@@ -239,6 +255,10 @@ export async function resolveRequestContext(
       ? forcedProvider
       : `${forcedProvider}/`;
 
+    if (providerEligible?.(normalizedProvider) === false) {
+      throw new EnclavaNotEligibleError(enclavaMode, enclavaMode === "required" ? "not-pinned" : "pinned-excluded", normalizedProvider);
+    }
+
     // Honor disabled providers list even for forced providers.
     // This includes manually-disabled providers that must never be
     // re-enabled by a Nostr review sync cycle.
@@ -258,9 +278,9 @@ export async function resolveRequestContext(
     // caller's error (`no_confidential_provider`), never a failover.
     if (!match) {
       const message = `Provider ${normalizedProvider} does not offer model: ${modelId}`;
-      throw requireConfidential
-        ? new ConfidentialError("no_confidential_provider", message)
-        : new Error(message);
+      if (requireConfidential) throw new ConfidentialError("no_confidential_provider", message);
+      if (providerEligible) throw noProvider();
+      throw new Error(message);
     }
     if (requireConfidential && !match.confidential_upstream) {
       throw new ConfidentialError(
@@ -340,10 +360,11 @@ export async function resolveRequestContext(
     // degrades to the normal price ranking unpinned.
     const ranking = await providerManager.getModelPathProviderRanking(
       modelId,
-      { torMode }
+      { torMode, ...(providerEligible ? { providerEligible } : {}) }
     );
-    if (ranking.length > 0) {
-      const best = pickAcceptableProvider(ranking) ?? ranking[0];
+    const eligibleRanking = providerEligible ? ranking.filter(entry => providerEligible(entry.baseUrl)) : ranking;
+    if (eligibleRanking.length > 0) {
+      const best = pickAcceptableProvider(eligibleRanking) ?? eligibleRanking[0];
       baseUrl = best.baseUrl;
       selectedModel = best.model;
       modelPath = {
@@ -354,12 +375,13 @@ export async function resolveRequestContext(
     } else {
       const fallback = providerManager.getProviderPriceRankingForModel(
         modelId,
-        { torMode, includeDisabled: false, basket: WARM_COST_BASKET }
+        { torMode, includeDisabled: false, basket: WARM_COST_BASKET, ...(providerEligible ? { providerEligible } : {}) }
       );
-      if (fallback.length === 0) {
-        throw new Error(`No providers found for model: ${modelId}`);
+      const eligibleFallback = providerEligible ? fallback.filter(entry => providerEligible(entry.baseUrl)) : fallback;
+      if (eligibleFallback.length === 0) {
+        throw noProvider();
       }
-      const fallbackBest = pickAcceptableProvider(fallback) ?? fallback[0];
+      const fallbackBest = pickAcceptableProvider(eligibleFallback) ?? eligibleFallback[0];
       baseUrl = fallbackBest.baseUrl;
       selectedModel = fallbackBest.model;
     }
@@ -371,20 +393,22 @@ export async function resolveRequestContext(
       torMode,
       includeDisabled: false,
       basket: WARM_COST_BASKET,
-      })
+      ...(providerEligible ? { providerEligible } : {}),
+    });
+    const eligibleRanking = (providerEligible ? ranking.filter(entry => providerEligible(entry.baseUrl)) : ranking)
       .filter((p) => !requireConfidential || Boolean(p.model.confidential_upstream));
-    if (ranking.length === 0) {
+    if (eligibleRanking.length === 0) {
       if (requireConfidential) {
         throw new ConfidentialError(
           "no_confidential_provider",
           `No provider offers model ${modelId} confidentially`
         );
       }
-      throw new Error(`No providers found for model: ${modelId}`);
+      throw noProvider();
     }
     // Cheapest-first among providers that accept a funded mint (fail open
     // when the mint cache is empty).
-    const cheapest = pickAcceptableProvider(ranking) ?? ranking[0];
+    const cheapest = pickAcceptableProvider(eligibleRanking) ?? eligibleRanking[0];
     baseUrl = cheapest.baseUrl;
     selectedModel = cheapest.model;
   }
@@ -436,6 +460,7 @@ export async function resolveRequestContext(
   }
 
   return {
+    operation: operation ?? client.beginEnclavaOperation?.(),
     client,
     baseUrl,
     mintUrl,

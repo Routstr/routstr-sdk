@@ -9,7 +9,6 @@ const params = {
 };
 function client() {
   const c: any = Object.create(RoutstrClient.prototype);
-  c.mode = "apikeys";
   c.logger = { error() {}, log() {}, warn() {} };
   return c;
 }
@@ -45,7 +44,7 @@ it.each([false, true])("opted-out JSON preserves upstream IDs (pre-inspected: %s
   expect(response.requestId).toBe("gen-123");
   // The usage row is written by accounting, which runs behind the response.
   await response.finalize?.();
-  expect(rows[0]).toMatchObject({ id: "gen-123", requestId: "gen-123", upstreamResponseId: "gen-123" });
+  expect(rows[0]).toMatchObject({ requestId: "gen-123", upstreamResponseId: "gen-123" });
 });
 
 it.each(["updateAttempt", "updateRequest"] as const)("terminal writes continue after %s failure", async (operation) => {

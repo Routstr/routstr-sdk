@@ -8,6 +8,7 @@ import type {
 } from "./interfaces";
 import type { UsageTrackingEntry } from "./types";
 import { buildAggregateSql, mapAggregateRow } from "./aggregate";
+import { readAttestationMetadata } from "./attestation";
 
 const MIGRATION_MARKER_KEY = "usage_tracking_migration_v1";
 
@@ -28,6 +29,7 @@ const ADDED_COLUMNS: ReadonlyArray<{ name: string; type: string }> = [
   { name: "cache_creation_msats", type: "REAL" },
   { name: "remaining_balance_msats", type: "REAL" },
   { name: "output_images", type: "INTEGER" },
+  { name: "attestation", type: "TEXT" },
 ];
 
 const normalizeBaseUrl = (baseUrl: string): string =>
@@ -107,46 +109,51 @@ export const createBunSqliteUsageTrackingDriver = (
 
   const db = new SQLiteDatabase(dbPath);
 
-  // Enable WAL mode and set a busy timeout so concurrent reads don't fail
-  // instantly with "database is locked" when another connection is writing.
-  db.run("PRAGMA journal_mode = WAL");
-  db.run("PRAGMA busy_timeout = 5000");
+  try {
+    db.run("PRAGMA busy_timeout = 5000");
+    db.run("PRAGMA journal_mode = WAL");
+    // Serialize schema inspection and changes across connections.
+    db.run("BEGIN IMMEDIATE");
+    db.run(`
+      CREATE TABLE IF NOT EXISTS ${tableName} (
+        id TEXT PRIMARY KEY,
+        timestamp INTEGER NOT NULL,
+        model_id TEXT NOT NULL,
+        base_url TEXT NOT NULL,
+        request_id TEXT NOT NULL,
+        cost REAL NOT NULL,
+        sats_cost REAL NOT NULL,
+        prompt_tokens INTEGER NOT NULL,
+        completion_tokens INTEGER NOT NULL,
+        total_tokens INTEGER NOT NULL,
+        client TEXT,
+        session_id TEXT,
+        tags TEXT
+      )
+    `);
 
-  db.run(`
-    CREATE TABLE IF NOT EXISTS ${tableName} (
-      id TEXT PRIMARY KEY,
-      timestamp INTEGER NOT NULL,
-      model_id TEXT NOT NULL,
-      base_url TEXT NOT NULL,
-      request_id TEXT NOT NULL,
-      cost REAL NOT NULL,
-      sats_cost REAL NOT NULL,
-      prompt_tokens INTEGER NOT NULL,
-      completion_tokens INTEGER NOT NULL,
-      total_tokens INTEGER NOT NULL,
-      client TEXT,
-      session_id TEXT,
-      tags TEXT
-    )
-  `);
-
-  // Add columns introduced after the initial schema (idempotent).
-  const existingColumns = new Set<string>(
-    db
-      .query(`PRAGMA table_info(${tableName})`)
-      .all()
-      .map((row: any) => String(row.name))
-  );
-  for (const column of ADDED_COLUMNS) {
-    if (!existingColumns.has(column.name)) {
-      db.run(`ALTER TABLE ${tableName} ADD COLUMN ${column.name} ${column.type}`);
+    // Add columns introduced after the initial schema (idempotent).
+    const existingColumns = new Set<string>(
+      db
+        .query(`PRAGMA table_info(${tableName})`)
+        .all()
+        .map((row: any) => String(row.name))
+    );
+    for (const column of ADDED_COLUMNS) {
+      if (!existingColumns.has(column.name)) {
+        db.run(`ALTER TABLE ${tableName} ADD COLUMN ${column.name} ${column.type}`);
+      }
     }
-  }
 
-  db.run(`CREATE INDEX IF NOT EXISTS idx_${tableName}_timestamp ON ${tableName}(timestamp)`);
-  db.run(`CREATE INDEX IF NOT EXISTS idx_${tableName}_model_id ON ${tableName}(model_id)`);
-  db.run(`CREATE INDEX IF NOT EXISTS idx_${tableName}_base_url ON ${tableName}(base_url)`);
-  db.run(`CREATE INDEX IF NOT EXISTS idx_${tableName}_provider ON ${tableName}(provider)`);
+    db.run(`CREATE INDEX IF NOT EXISTS idx_${tableName}_timestamp ON ${tableName}(timestamp)`);
+    db.run(`CREATE INDEX IF NOT EXISTS idx_${tableName}_model_id ON ${tableName}(model_id)`);
+    db.run(`CREATE INDEX IF NOT EXISTS idx_${tableName}_base_url ON ${tableName}(base_url)`);
+    db.run(`CREATE INDEX IF NOT EXISTS idx_${tableName}_provider ON ${tableName}(provider)`);
+    db.run("COMMIT");
+  } catch (error) {
+    db.close(); // Rolls back any open transaction and releases the lock.
+    throw error;
+  }
 
   const appendOne = (entry: UsageTrackingEntry): void => {
     db.query(`
@@ -157,10 +164,10 @@ export const createBunSqliteUsageTrackingDriver = (
         provider, base_msats, input_msats, output_msats, total_msats,
         total_usd, cache_read_input_tokens, cache_creation_input_tokens,
         cache_read_msats, cache_creation_msats, remaining_balance_msats, node_request_id, upstream_response_id,
-        output_images
+        output_images, attestation
       ) VALUES (
         ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
       )
     `).run(
       entry.id,
@@ -189,7 +196,8 @@ export const createBunSqliteUsageTrackingDriver = (
       entry.remainingBalanceMsats ?? null,
       entry.nodeRequestId ?? null,
       entry.upstreamResponseId ?? null,
-      entry.outputImages ?? null
+      entry.outputImages ?? null,
+      entry.attestation ? JSON.stringify(entry.attestation) : null
     );
   };
 
@@ -221,6 +229,7 @@ export const createBunSqliteUsageTrackingDriver = (
     cacheCreationMsats: row.cache_creation_msats ?? undefined,
     remainingBalanceMsats: row.remaining_balance_msats ?? undefined,
     outputImages: row.output_images ?? undefined,
+    ...readAttestationMetadata(row.attestation),
   });
 
   const ensureMigrated = async (): Promise<void> => {

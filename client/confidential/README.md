@@ -76,15 +76,21 @@ model), and the request can be pinned under that offer (no parameter pinned
 to another value, `n` at most one, an image variant and count the offer
 serves). A node that does not qualify costs nothing and the next node that
 lists confidential sessions for the model is tried; a missing helper binary
-fails the request at once. In xcashu mode a one-off token minted for a
-session that then throws without change is received back, and the change of
-an upstream error returned through a session is received although such a
-response is passed through without `finalize()`.
+fails the request at once.
 
-`confidentialSettled` resolves `{ change, costMsats }`: the one-off bearer's
-change and the verified receipt's cost, which `finalize()` accounts (a chat
-stream's headers left before the receipt existed). A stream ends when the
-session's settlement checks passed; it does not wait for the change.
+`RoutstrClient` settles with API keys only (the SDK's per-request xcashu mode
+is gone): a session settles against the key's balance, and the client never
+asks the transport for change (`returnChange`). A node's first credential may
+still be the bootstrap Cashu token, which the node turns into a key; the
+transport treats such a bearer as one-off (below), and the next request uses
+the key the balance read returned. An upstream error returned through a
+session is accounted by its receipt in `finalize()`.
+
+`confidentialSettled` resolves `{ change, costMsats }`: the change, only for a
+caller that asked for it with `returnChange` (direct `fetchConfidential`
+callers), and the verified receipt's cost, which `finalize()` accounts (a
+chat stream's headers left before the receipt existed). A stream ends when
+the session's settlement checks passed; it does not wait for the change.
 
 Of the provider's response headers the caller gets only `content-type`,
 `cache-control`, `date`, `retry-after`, `x-request-id` and `request-id`
@@ -239,7 +245,7 @@ what must not be linked: a scope never shares a connection with another.
   after it, whatever another request configured on the shared pool meanwhile.
 - One-off Cashu bearers (`returnChange`, `cashu…`): framing `"1.1"` when
   offered (a connection per token), else `"2"` with a connection of their own;
-  never pooled, never pre-warmed. The xcashu change handling is unchanged.
+  never pooled, never pre-warmed. `RoutstrClient` never sets `returnChange`.
 - **Pre-warm** (`prewarm: {}`; off unless set): an *armed connection* (deposit
   held, 2PC preprocessing, key share and the proof channel's correlations
   done, no provider connection), bound to the credential only. Framing

@@ -1,6 +1,171 @@
 # Changelog
 
-## Unreleased
+## 0.6.1
+
+### Enclava releases are resolved from the image digest and SNP measurement
+
+- A kind-`38421` listing now carries only
+  `["attestation","enclava-tee",origin]`. The legacy four-element tag with a
+  release id is refused.
+- The transport reads `descriptor_payload.image_digest` and the SNP report's
+  launch measurement as untrusted lookup hints. It selects the newest eligible
+  release matching **both** from the pinned signer (lowest event id breaks a tie).
+  The full verifier independently checks the release-approved digest and measurement.
+- Priming paginates the pinned signer's kind-`8428` events. Request-time
+  resolution is store-only and fails closed on a miss (`ENCLAVA_RELEASE_NOT_FOUND`,
+  surfaced by the transport as `ENCLAVA_POLICY_MISMATCH`).
+- `checkEnclavaPinIdentity` is now `checkEnclavaPinListing` (old name kept as a
+  deprecated alias): readiness verifies only the stored signed listing and node
+  claim, because the applicable release depends on the digest. It returns
+  `listingId` instead of `imageDigest`.
+- `attestEnclavaProvider` always appraises a supplied `proofBundle` independently:
+  no cached verdict, in-flight deduplication, or expiry probe. Standalone callers
+  not supplying a bundle retain TTL reuse.
+- Restore the transport PASS reuse cache as a latency fast path: the paid socket
+  is opened first, then a cache keyed by origin, signed listing id and peer SPKI
+  is consulted. A hit skips the proof fetch and appraisal and goes straight to
+  the pre-write revalidation. `ttlMs` defaults to 30 s (cap 300 s, `0` disables)
+  and `failureTtlMs` backs off rejected/inconclusive verdicts (default 5 s; proof
+  and HTTP 429 failures are never cached). Pre-write re-reads the listing and
+  re-resolves the authorizing release on both paths, so expiry, withdrawal or
+  supersession inside the window still refuses the write.
+
+- A transport failure no longer holds a provider on its own. The first one
+  leaves the provider at its normal rank, so the retry that would have used it
+  is what earns the second strike; two inside the 210-second failure window put
+  the node on the same persisted 25-minute hold as before. A reset still rules
+  the node out of the rest of the failing request, so failover never comes back
+  to its other routes. Any successful request or newer model discovery clears
+  the strike count along with the hold.
+
+## 0.6.0
+
+### Enclava v2 release and node identity
+
+- Replace local and release-embedded policies with `routstr.enclava-image-release.v2`.
+  The Routstr team signs per-image platform facts and exact CI provenance once.
+  Each node operator publishes a scoped `enclava-node-v1` org/app/keyring tuple
+  alongside the release reference in its signed `38421`. The SDK combines these
+  inputs with its global hardware, Sigstore and TLS requirements into a v1
+  policy for bundled Enclava v0.1.22. Missing or ambiguous inputs fail closed.
+  No local policy file or per-node team approval required.
+
+  A v2 `8428` carries image facts plus a `platform` profile, not a finished
+  policy: the effective verifier policy is composed from the verified release,
+  the node's signed `enclava-node-v1` claim, and SDK constants, so it is not a
+  byte-exact copy of a team-authored policy document.
+- Enforce optional signed `not_after` at readiness and immediately before write,
+  even for cached appraisals. Usage provenance records both `release_id` and
+  `listing_id`; `policy_sha256` hashes the effective, lossless verifier input.
+- Ship the Enclava JS/WASM verifier with the SDK. `loadEnclavaTrust({ pins })`
+  no longer requires separately installed verifier files. Explicit hash-pinned
+  verifier overrides remain supported; provider identity, policy, and TLS
+  channel-binding requirements are unchanged.
+
+### New: client-configured Enclava attestation
+
+- Configure `RoutstrClient` with `enclava: { mode, transport }`. The Node and Bun
+  entrypoints export `createEnclavaTransport`, `validateEnclavaTrustSpec`, and
+  `loadEnclavaTrust` for host-pinned verifier artifacts and policies.
+- Set `off`, `auto`, `required`, or `exclude` on the client.
+  `setEnclavaMode()` changes only new operations; in-flight requests and
+  queued funding keep their original mode. Use `isEnclavaPinned()` to check for
+  an origin pin. Direct routing and failover honor the same eligibility policy.
+- Failover can bootstrap a key on an eligible second provider.
+
+### SDK errors and per-request accounting
+
+- `EnclavaNotEligibleError` and `isEnclavaNotEligibleError` distinguish routing
+  eligibility failures from attestation failures. Use the SDK's branded error
+  predicates across independently bundled entrypoints, rather than
+  `instanceof`. `isEnclavaPrewriteError` matches attestation pre-write errors
+  only, not generic `ProviderPrewriteError` failures.
+- `routeRequest`, `routeRequests`, and `fetchAIResponse` accept per-request
+  `sessionId` for the usage row and an optional `logger` override. Requests
+  on the same client can be tracked and logged separately without changing
+  client defaults.
+
+### Enclava transport on Node and Bun
+
+- The transport checks runtime capabilities before building a paid request:
+  it requires `process.release.name === "node"` (set by Node and Bun),
+  `TLSSocket.prototype.getPeerX509Certificate`,
+  `TLSSocket.prototype.disableRenegotiation`, and
+  `Agent.prototype.createConnection`. Bun 1.4 satisfies these requirements;
+  Deno, browsers, and workers are not supported.
+- Share a `ModelManager` with normal discovery and prime the signed provider
+  identity before routing. In `auto` and `required`, each sensitive call to a
+  pinned origin (including wallet info, top-up, and refund) uses the TLS
+  connection that passed appraisal. Redirects are not followed.
+- A `PASS` is reused briefly (default 30 s) only when the same verifier also
+  passes at the end of the window; concurrent same-peer work is shared.
+  Proof-endpoint 429s get bounded retry/backoff and are never negatively cached.
+  Responses and usage rows can carry locally recorded appraisal hashes.
+- A manual provider enable can stand in for a missing review label on a pinned
+  origin, but a negative review still blocks admission. Public catalog and
+  mint-discovery reads remain unattested.
+
+### Provider review sync
+
+- `syncReviewedProvidersFromNostr` accepts `{ allowNetworkRefresh: false }` to
+  evaluate the review policy from the trusted store alone. Without it, a base
+  URL that the kind-38421 index does not know triggers a live relay fetch on
+  every call, so a local enable/disable paid a relay round-trip (hundreds of
+  milliseconds, up to the 5 s query timeout) to reach the same verdict. An
+  unresolved URL still fails closed: it is unreviewed, never enabled. The
+  default is unchanged, because the refresh is what recovers a node whose
+  announcement is missing from the persistent cache.
+
+### Provider reachability
+
+- Automatic routing and failover prefer recent model catalogs, then price.
+  A transport failure immediately puts a provider on a persisted 25-minute
+  hold. Routing still tries a held node if nothing else is usable for the
+  model. A newer successful model discovery or inference lifts the hold
+  without clearing unrelated model or path cooldowns.
+- Debug logs report catalog reachability before each inference attempt,
+  including failover attempts.
+
+### Model-path cache
+
+- Clearing the model-path cache now prevents older pending requests from
+  repopulating it. Failed per-model lookups no longer return routes that
+  reached the one-hour stale limit.
+
+### Local model-path policy
+
+- A local kind-38427 whitelist overrides the advertiser per model, including
+  aliases, rather than replacing the entire advertised whitelist. Clearing
+  the local policy restores the advertiser's policy, or leaves no whitelist.
+- A local entry may be `{"unpinned": true}` to turn the advertiser's curation
+  off for one model and route it on price order instead. Omitting a model keeps
+  the advertiser's policy, so the opt-out needs its own spelling. A mapping
+  change that makes two stored spellings name one model keeps routing and
+  `getModelPathPolicySource` in agreement: the opt-out wins.
+- `setModelPathWhitelistFromIdentity` accepts `{ merge, remove }`, so editing
+  one model cannot drop another model's policy or opt-out, and
+  `getModelPathPolicySource` reports which tier supplied a model. `remove`
+  without `merge: true` is rejected: the entries a removal preserves are the
+  ones only a merge keeps, so without one the call replaced the whole document
+  and an operator dropping a single model lost every entry while being told the
+  edit was applied.
+- Both bundled discovery adapters persist the two signed documents separately
+  so the same policy and its source survive an offline restart.
+- A local policy edit with a timestamp that cannot supersede the existing local
+  document errors with a retry time instead of silently keeping the old policy.
+  A same-second edit is signed one second later instead of failing, because a
+  CLI that writes twice in a row has no actionable way to wait. The advance
+  never leaves the accepted future-dated window: at that edge the call fails
+  before signing, with the second to retry at.
+
+### Unresolved top-ups block further deposits in every mode
+
+- If a provider may have received a top-up and the wallet cannot reclaim its
+  proofs, `ProviderTopUpUnresolvedError` blocks another deposit to that provider,
+  pinned or not. The built-in store retains this guard across restarts. Retry mint
+  recovery with `client.getCashuSpender().refundXcashuTokens(mintUrl)`. If the
+  provider credited the deposit, independently confirm settlement of that exact
+  token before calling `client.getBalanceManager().reconcileSettledTopUp(baseUrl, token)`.
 
 ### Unresolved refunds quarantine their API key
 
@@ -14,7 +179,7 @@
   (`TopUpResult.refundPending`), a dead bootstrap key is not replaced with a
   fresh deposit, and the key is not removed. Unpinned requests skip a provider
   whose bootstrap key is both invalid and refund-pending. To retry the refund, call
-  `CashuSpender.refundProviders(mintUrl)` or run `scripts/refund-all.ts`; the SDK does
+  `CashuSpender.refundProviders(mintUrl)` on the configured client; the SDK does
   not schedule API-key sweeps. The quarantine lifts when the payout token is
   durably ours, the node confirms a paid Lightning refund, or it reports no
   recoverable payout (no balance, balance too small, in-flight requests, or a
@@ -26,6 +191,22 @@
 - A refund failure that leaves an unresolved claim no longer aborts the request
   with `ProviderError`; it fails over, since the key is preserved and a later sweep
   can reclaim the payout.
+
+### Breaking: removed the per-request `X-Cashu` payment mode
+
+- `RoutstrClient` no longer spends a fresh Cashu token per request or sends the
+  `X-Cashu` header. Requests always settle with the provider's API key.
+- Removed the xcashu error-recovery path: reading `x-cashu` refund headers,
+  receiving refund proofs before failing over, and the xcashu-only
+  `token_already_spent` / credential-purge branches. Bootstrap-token recovery
+  (a stored `cashu…` credential) still runs in API-key mode.
+- `mode` is now a deprecated single-value argument (`"apikeys"`); `getMode()`
+  always returns `"apikeys"`. Passing `"xcashu"` is a type error.
+- The `xcashuTokens` store and `refundXcashuTokens` sweep remain: API-key mode
+  still uses them as its outgoing-token ledger for bootstrap deposits and
+  top-ups, and they recover IOUs left by older xcashu-mode clients.
+- `scripts/routstr-daemon.ts` no longer accepts `--mode`; the daemon always
+  runs in API-key mode.
 
 ## 0.5.2
 

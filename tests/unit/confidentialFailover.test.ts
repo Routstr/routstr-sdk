@@ -7,7 +7,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { ProviderManager } from "../../client/ProviderManager";
 import { RoutstrClient, setConfidentialTransport } from "../../client/RoutstrClient";
 import { PoolBusyError } from "../../client/confidential/pool";
-import { ConfidentialTimeoutError, confidentialFailoverError } from "../../client/confidential/errors";
+import {
+  ConfidentialTimeoutError,
+  SessionRejectedError,
+  confidentialFailoverError,
+} from "../../client/confidential/errors";
 import type { Model, SdkLogger } from "../../core/types";
 import type { DiscoveryAdapter } from "../../discovery/interfaces";
 import type { StorageAdapter, WalletAdapter } from "../../wallet/interfaces";
@@ -99,8 +103,11 @@ function setup(
   const sessions: string[] = [];
   const qualified: string[] = [];
   const bodies: unknown[] = [];
+  const params: Record<string, unknown>[] = [];
   setConfidentialTransport(
-    async ({ baseUrl, body }) => {
+    async (p) => {
+      const { baseUrl, body } = p;
+      params.push(p as unknown as Record<string, unknown>);
       sessions.push(baseUrl);
       bodies.push(body);
       if (baseUrl === A && !opts.nativeIdOnA) throw opts.errorOnA ? opts.errorOnA() : new TypeError("Failed to fetch");
@@ -115,7 +122,7 @@ function setup(
       return opts.offer;
     },
   );
-  return { client, spent, sessions, qualified, bodies };
+  return { client, spent, sessions, qualified, bodies, params };
 }
 
 const route = (client: RoutstrClient, extra: Record<string, unknown> = {}) =>
@@ -359,5 +366,66 @@ describe("confidential failover", () => {
     expect(await response.text()).toBe("data: [DONE]\n\n");
     expect(sessions).toEqual([A]);
     expect(spent.map((s) => s.baseUrl)).toEqual([A]);
+  });
+
+  it("settles against the key: the transport is never asked for a one-off bearer's change", async () => {
+    const { client, params } = setup({ nativeIdOnA: "m-1-native" });
+    // A fresh node's first credential may still be the bootstrap Cashu token.
+    (client as any)._spendToken.mockImplementation(async () => ({
+      token: "cashuBbootstrap", tokenBalance: 200, tokenBalanceUnit: "sat", tokenBalanceUnknown: false,
+    }));
+    const res = await route(client);
+    expect(res.status).toBe(200);
+    expect(params.map((p) => p.bearer)).toEqual(["cashuBbootstrap"]);
+    for (const p of params) expect(p.returnChange).toBeUndefined();
+  });
+
+  describe("with an Enclava routing mode, the filters intersect", () => {
+    function withMode(mode: "required" | "exclude", pinned: string[]) {
+      // A connection failure before the release: nothing reached the provider,
+      // so even a pinned (TEE) node may be failed over from.
+      const ctx = setup({ errorOnA: () => new SessionRejectedError("connection closed: going away") });
+      (ctx.client as any).enclavaMode = mode;
+      vi.spyOn(ctx.client, "isEnclavaPinned").mockImplementation((baseUrl: string) => pinned.includes(baseUrl));
+      // Attestation of a pinned node's wallet API is the Enclava transport's.
+      vi.spyOn(ctx.client as any, "_assertFundingReady").mockResolvedValue(undefined);
+      const plainFetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+        throw new Error(`unexpected fetch ${String(input instanceof Request ? input.url : input)}`);
+      });
+      return { ...ctx, plainFetch };
+    }
+
+    it("required: fails over only to a node that is both pinned and confidential", async () => {
+      const { client, sessions, spent, plainFetch } = withMode("required", [A, PLAIN, C]);
+      const res = await route(client);
+      expect(res.status).toBe(200);
+      expect(sessions).toEqual([A, C]);
+      expect(spent.map((s) => s.baseUrl)).toEqual([A, C]);
+      expect(plainFetch).not.toHaveBeenCalled();
+    });
+
+    it("required: no failover to a confidential node that is not pinned", async () => {
+      const { client, sessions, spent } = withMode("required", [A, PLAIN]);
+      const outcome = await route(client).catch((e: unknown) => e);
+      if (outcome instanceof Response) expect(outcome.ok).toBe(false);
+      expect(sessions).toEqual([A]);
+      expect(spent.map((s) => s.baseUrl)).toEqual([A]);
+    });
+
+    it("exclude: no failover to a pinned confidential node, and never to a plaintext one", async () => {
+      const { client, sessions, spent, plainFetch } = withMode("exclude", [C]);
+      const outcome = await route(client).catch((e: unknown) => e);
+      if (outcome instanceof Response) expect(outcome.ok).toBe(false);
+      expect(sessions).toEqual([A]);
+      expect(spent.map((s) => s.baseUrl)).toEqual([A]);
+      expect(plainFetch).not.toHaveBeenCalled();
+    });
+
+    it("required: a first node that is not pinned is refused before anything is spent", async () => {
+      const { client, sessions, spent } = withMode("required", [C]);
+      await expect(route(client)).rejects.toThrow();
+      expect(sessions).toEqual([]);
+      expect(spent).toEqual([]);
+    });
   });
 });

@@ -1,7 +1,7 @@
 import type { StorageAdapter } from "../../wallet/interfaces";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { RoutstrClient } from "../../client/RoutstrClient";
-import { BalanceManager } from "../../wallet/BalanceManager";
+import { BalanceManager, ProviderTopUpUnresolvedError } from "../../wallet/BalanceManager";
 import { CashuSpender } from "../../wallet/CashuSpender";
 import {
   CashuRedemptionError,
@@ -191,12 +191,20 @@ describe("RoutstrClient redemption recovery and provider failover", () => {
         storage(),
         discovery(),
         "ERROR",
-        "xcashu",
+        "apikeys",
         { providerManager }
       );
       const receive = vi
         .spyOn(client.getCashuSpender(), "receiveToken")
         .mockResolvedValue({ success: false, amount: 0, unit: "sat", message: "nope" });
+      // API-key recovery reads the provider balance and may call its refund
+      // endpoint. Keep the test on the unit boundary instead of real HTTP.
+      vi.spyOn(client.getBalanceManager(), "getTokenBalance").mockResolvedValue({
+        amount: 0, reserved: 0, unit: "sat", balanceUnknown: false,
+      } as any);
+      vi.spyOn(client.getBalanceManager(), "refundApiKey").mockResolvedValue({
+        success: false, message: "refund failed",
+      } as any);
       const token = `cashu_${code}`;
 
       const promise = (client as any)._handleErrorResponse(
@@ -204,7 +212,6 @@ describe("RoutstrClient redemption recovery and provider failover", () => {
         token,
         type === CoreErrorType.TOKEN_CONSUMED || type === CoreErrorType.API_ERROR ? 500 : 400,
         undefined,
-        token,
         body(type, code),
         0
       );
@@ -227,35 +234,6 @@ describe("RoutstrClient redemption recovery and provider failover", () => {
       );
     }
   );
-
-  it("tries a distinct response token first, then the original only after failure", async () => {
-    const providerManager = {
-      markFailed: vi.fn(),
-      getFailedProviders: () => new Set([BASE_URL]),
-      findNextBestProvider: vi.fn(() => null),
-    } as any;
-    const client = new RoutstrClient(wallet(), storage(), discovery(), "ERROR", "xcashu", { providerManager });
-    const receive = vi
-      .spyOn(client.getCashuSpender(), "receiveToken")
-      .mockResolvedValueOnce({ success: false, amount: 0, unit: "sat", message: "refund failed" })
-      .mockResolvedValueOnce({ success: true, amount: 100, unit: "sat" });
-
-    const promise = (client as any)._handleErrorResponse(
-      params("cashu_original"),
-      "cashu_original",
-      400,
-      "req-order",
-      "cashu_recovery",
-      body(CoreErrorType.INVALID_TOKEN, CoreErrorCode.INVALID_CASHU_TOKEN),
-      0
-    );
-
-    await expect(promise).rejects.toMatchObject({ recoverySucceeded: true });
-    expect(receive.mock.calls.map(([token]) => token)).toEqual([
-      "cashu_recovery",
-      "cashu_original",
-    ]);
-  });
 
   it("API-key recovery failure still marks the provider failed and fails over", async () => {
     const providerManager = {
@@ -287,7 +265,6 @@ describe("RoutstrClient redemption recovery and provider failover", () => {
       "canonical-api-key",
       500,
       "req-api-key",
-      undefined,
       body(CoreErrorType.API_ERROR, CoreErrorCode.INTERNAL_ERROR),
       0
     );
@@ -331,7 +308,6 @@ describe("RoutstrClient redemption recovery and provider failover", () => {
       "canonical-api-key",
       500,
       "req-refund-500",
-      undefined,
       JSON.stringify({ detail: "Internal server error, please contact support with the request ID." }),
       0
     );
@@ -352,7 +328,7 @@ describe("RoutstrClient redemption recovery and provider failover", () => {
       getModelForProvider: vi.fn(async () => MODEL),
       getRequiredSatsForModel: vi.fn(() => 100),
     } as any;
-    const client = new RoutstrClient(wallet(), storage(), discovery(), "ERROR", "xcashu", { providerManager });
+    const client = new RoutstrClient(wallet(), storage(), discovery(), "ERROR", "apikeys", { providerManager });
     vi.spyOn(client.getCashuSpender(), "receiveToken").mockResolvedValue({ success: true, amount: 100, unit: "sat" });
     vi.spyOn(client as any, "_spendToken").mockResolvedValue({
       token: "cashu_fresh_provider_token",
@@ -367,7 +343,6 @@ describe("RoutstrClient redemption recovery and provider failover", () => {
       "cashu_bad",
       400,
       "req-failover",
-      undefined,
       body(CoreErrorType.INVALID_TOKEN, CoreErrorCode.INVALID_CASHU_TOKEN),
       0
     );
@@ -407,7 +382,6 @@ describe("RoutstrClient purge unusable stored credential on permanent errors", (
       token,
       400,
       "req-purge",
-      undefined,
       body(type, code),
       0
     );
@@ -435,33 +409,12 @@ describe("RoutstrClient purge unusable stored credential on permanent errors", (
       token,
       400,
       "req-purge-stale",
-      undefined,
       body(CoreErrorType.TOKEN_CONSUMED, CoreErrorCode.CASHU_TOKEN_CONSUMED),
       0
     );
 
     await expect(promise).rejects.toBeTruthy();
     expect(store.removeApiKey).not.toHaveBeenCalled();
-  });
-
-  it("xcashu: purges unusable xcashu token on token_consumed", async () => {
-    const store = storage();
-    const client = new RoutstrClient(wallet(), store, discovery(), "ERROR", "xcashu", { providerManager: noFailover });
-    vi.spyOn(client.getCashuSpender(), "receiveToken").mockResolvedValue({ success: false, amount: 0, unit: "sat", message: "nope" } as any);
-
-    const token = "cashu_consumed_xyz";
-    const promise = (client as any)._handleErrorResponse(
-      params(token),
-      token,
-      500,
-      "req-purge-xcashu",
-      undefined,
-      body(CoreErrorType.TOKEN_CONSUMED, CoreErrorCode.CASHU_TOKEN_CONSUMED),
-      0
-    );
-
-    await expect(promise).rejects.toBeTruthy();
-    expect(store.removeXcashuToken).toHaveBeenCalledWith(BASE_URL, token);
   });
 
   it.each([
@@ -479,7 +432,6 @@ describe("RoutstrClient purge unusable stored credential on permanent errors", (
       token,
       type === CoreErrorType.API_ERROR ? 500 : 400,
       "req-ambiguous",
-      undefined,
       body(type, code),
       0
     );
@@ -582,7 +534,7 @@ describe("BalanceManager standalone refund recovery", () => {
 });
 
 describe("BalanceManager structured top-up recovery", () => {
-  it("returns the parsed error and actual recovery result", async () => {
+  it("retains the parsed error when failed recovery makes the top-up terminal", async () => {
     const manager = new BalanceManager(wallet(), storage(), discovery());
     vi.spyOn(manager, "createProviderToken").mockResolvedValue({
       success: true,
@@ -608,27 +560,22 @@ describe("BalanceManager structured top-up recovery", () => {
     });
     vi.spyOn(manager as any, "_recoverFailedTopUp").mockResolvedValue(false);
 
-    const result = await manager.topUp({
-      mintUrl: MINT_URL,
-      baseUrl: BASE_URL,
-      amount: 100,
-      token: "api-key",
+    const result = manager.topUp({
+      mintUrl: MINT_URL, baseUrl: BASE_URL, amount: 100, token: "api-key",
     });
-
-    expect(result.recoveredToken).toBe(false);
-    expect(result.parsedError).toMatchObject({
-      type: CoreErrorType.TOKEN_CONSUMED,
-      code: CoreErrorCode.CASHU_TOKEN_CONSUMED,
-    });
+    await expect(result).rejects.toBeInstanceOf(ProviderTopUpUnresolvedError);
+    await expect(result).rejects.toMatchObject({ parsedError: {
+      type: CoreErrorType.TOKEN_CONSUMED, code: CoreErrorCode.CASHU_TOKEN_CONSUMED,
+    } });
   });
 });
 
 describe("untrusted mint recovery regressions", () => {
   afterEach(() => vi.restoreAllMocks());
 
-  it.each(["xcashu", "apikeys"] as const)("%s fails over after unsuccessful recovery and preserves the credential", async (mode) => {
+  it("fails over after unsuccessful recovery and preserves the credential", async () => {
     const store = storage();
-    const token = mode === "xcashu" ? "cashu_original" : "canonical-api-key";
+    const token = "canonical-api-key";
     store.getApiKey = () => ({ key: token, balance: 100, lastUsed: null });
     const providerManager = {
       markFailed: vi.fn(),
@@ -636,32 +583,20 @@ describe("untrusted mint recovery regressions", () => {
       getModelForProvider: vi.fn(async () => MODEL),
       getRequiredSatsForModel: vi.fn(() => 100),
     } as any;
-    const client = new RoutstrClient(wallet(), store, discovery(), "ERROR", mode, { providerManager });
+    const client = new RoutstrClient(wallet(), store, discovery(), "ERROR", "apikeys", { providerManager });
     vi.spyOn(client.getCashuSpender(), "receiveToken").mockResolvedValue({ success: false, amount: 0, unit: "sat" });
     vi.spyOn(client.getBalanceManager(), "getTokenBalance").mockResolvedValue({ amount: 100, balanceUnknown: false } as any);
     vi.spyOn(client.getBalanceManager(), "refundApiKey").mockResolvedValue({ success: false, message: "refund failed" });
     vi.spyOn(client as any, "_spendToken").mockResolvedValue({ token: "fresh", tokenBalance: 100, tokenBalanceUnit: "sat" });
     const request = vi.spyOn(client as any, "_makeRequest").mockResolvedValue(new Response("ok"));
 
-    await (client as any)._handleErrorResponse(params(token), token, mode === "apikeys" ? 401 : 400,
-      undefined, undefined, body("untrusted_mint", "cashu_untrusted_source_mint"));
+    await (client as any)._handleErrorResponse(params(token), token, 401,
+      undefined, body("untrusted_mint", "cashu_untrusted_source_mint"));
 
     expect(request.mock.calls[0][0]).toMatchObject({ baseUrl: NEXT_URL, token: "fresh" });
-    expect(store.removeXcashuToken).not.toHaveBeenCalled();
     expect(store.removeApiKey).not.toHaveBeenCalled();
   });
 
-  it("receives the refund header first and does not receive the original after success", async () => {
-    const store = storage();
-    const providerManager = { markFailed: vi.fn(), findNextBestProvider: () => null, getFailedProviders: () => new Set([BASE_URL]) } as any;
-    const client = new RoutstrClient(wallet(), store, discovery(), "ERROR", "xcashu", { providerManager });
-    const receive = vi.spyOn(client.getCashuSpender(), "receiveToken").mockResolvedValue({ success: true, amount: 100, unit: "sat" });
-    await expect((client as any)._handleErrorResponse(params("cashu_original"), "cashu_original", 400,
-      undefined, "cashu_refund", body("untrusted_mint", "cashu_untrusted_source_mint")))
-      .rejects.toMatchObject({ name: "UntrustedMintError", recoverySucceeded: true });
-    expect(receive.mock.calls).toEqual([["cashu_refund"]]);
-    expect(store.removeXcashuToken).toHaveBeenCalledWith(BASE_URL, "cashu_original");
-  });
 });
 
 describe("unrecovered topup persistence", () => {
@@ -682,9 +617,10 @@ describe("unrecovered topup persistence", () => {
     const create = vi.spyOn(manager, "createProviderToken").mockResolvedValue({ success: true, token: "cashu_topup", selectedMintUrl: MINT_URL });
     const parsedError = { type: "mint_error", code: "cashu_foreign_mint_swap_failed", raw: false };
     vi.spyOn(manager as any, "_postTopUp").mockResolvedValue({ success: false, parsedError });
-    const result = await manager.topUp({ mintUrl: MINT_URL, baseUrl: BASE_URL, amount: 100, token: "api-key" });
+    const result = manager.topUp({ mintUrl: MINT_URL, baseUrl: BASE_URL, amount: 100, token: "api-key" });
+    await expect(result).rejects.toBeInstanceOf(ProviderTopUpUnresolvedError);
+    await expect(result).rejects.toMatchObject({ parsedError });
     expect(create).toHaveBeenCalledOnce();
-    expect(result).toMatchObject({ success: false, recoveredToken: false, parsedError });
     expect(tokens).toEqual(["cashu_topup"]);
     expect(cached).toEqual([]);
     await (manager as any)._recoverFailedTopUp("cashu_topup");

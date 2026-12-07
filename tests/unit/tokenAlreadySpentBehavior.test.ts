@@ -142,43 +142,6 @@ describe("RoutstrClient._handleErrorResponse — token_already_spent", () => {
     vi.unstubAllGlobals();
   });
 
-  it("xcashu mode: removes the spent token, skips refund, throws TokenAlreadySpentError when exhausted", async () => {
-    const { storage, removedXcashu } = createStorage();
-    const client = new RoutstrClient(
-      createWallet(),
-      storage,
-      createDiscovery(),
-      "ERROR",
-      "xcashu"
-    );
-    // Failover is exhausted because discovery has no cached models.
-    const receiveSpy = vi.spyOn(
-      client.getCashuSpender(),
-      "receiveToken"
-    );
-
-    const token = "cashu_spent_token_123";
-    const promise = (client as any)._handleErrorResponse(
-      errorParams(token),
-      token,
-      400,
-      "req-123",
-      undefined, // core deliberately withholds the refund header for spent tokens
-      SPENT_BODY,
-      0
-    );
-
-    await expect(promise).rejects.toBeInstanceOf(TokenAlreadySpentError);
-    await expect(promise).rejects.toMatchObject({
-      statusCode: 400,
-      baseUrl: BASE_URL,
-      requestId: "req-123",
-    });
-    expect(removedXcashu).toEqual([[BASE_URL, token]]);
-    // Refund receive must NOT be attempted — the token is permanently gone.
-    expect(receiveSpy).not.toHaveBeenCalled();
-  });
-
   it("propagates a request ID found only in the response body", async () => {
     const { storage } = createStorage();
     const client = new RoutstrClient(
@@ -186,14 +149,13 @@ describe("RoutstrClient._handleErrorResponse — token_already_spent", () => {
       storage,
       createDiscovery(),
       "ERROR",
-      "xcashu"
+      "apikeys"
     );
 
     const promise = (client as any)._handleErrorResponse(
       errorParams("cashu_spent_token_body_request_id"),
       "cashu_spent_token_body_request_id",
       400,
-      undefined,
       undefined,
       SPENT_BODY,
       0
@@ -220,7 +182,6 @@ describe("RoutstrClient._handleErrorResponse — token_already_spent", () => {
       token,
       400,
       "req-456",
-      undefined,
       SPENT_BODY,
       0
     );
@@ -254,7 +215,6 @@ describe("RoutstrClient._handleErrorResponse — token_already_spent", () => {
       "stale-spent-api-key",
       400,
       "req-stale",
-      undefined,
       SPENT_BODY,
       0
     );
@@ -263,60 +223,6 @@ describe("RoutstrClient._handleErrorResponse — token_already_spent", () => {
     expect(removedApiKeys).toEqual([]);
   });
 
-  it("xcashu mode: fails over to the next provider with a fresh token when available", async () => {
-    const { storage, removedXcashu } = createStorage();
-    const providerManager = {
-      markFailed: vi.fn(),
-      getFailedProviders: () => new Set<string>(),
-      findNextBestProvider: vi.fn(() => SECOND_BASE_URL),
-      getModelForProvider: vi.fn(async () => makeModel()),
-      getRequiredSatsForModel: vi.fn(() => 100),
-    } as any;
-    const client = new RoutstrClient(
-      createWallet(),
-      storage,
-      createDiscovery(),
-      "ERROR",
-      "xcashu",
-      { providerManager }
-    );
-    vi.spyOn(client as any, "_spendToken").mockResolvedValue({
-      token: "cashu_fresh_failover_token",
-      tokenBalance: 1000,
-      tokenBalanceUnit: "sat",
-      tokenBalanceUnknown: false,
-    });
-    const makeRequestSpy = vi
-      .spyOn(client as any, "_makeRequest")
-      .mockResolvedValue(new Response("ok", { status: 200 }));
-
-    const token = "cashu_spent_token_456";
-    const response = await (client as any)._handleErrorResponse(
-      errorParams(token),
-      token,
-      400,
-      "req-789",
-      undefined,
-      SPENT_BODY,
-      0
-    );
-
-    expect(response.status).toBe(200);
-    expect(removedXcashu).toEqual([[BASE_URL, token]]);
-    expect(providerManager.markFailed).toHaveBeenCalledWith(
-      BASE_URL,
-      expect.stringContaining("type=token_already_spent"),
-      "gpt-4o-mini",
-      // no pinned model path: no path-scoped cooldown
-      undefined
-    );
-    expect(providerManager.findNextBestProvider).toHaveBeenCalled();
-    // Retry went to the failover provider with a fresh token, not the spent one.
-    expect(makeRequestSpy).toHaveBeenCalledOnce();
-    const retryParams = makeRequestSpy.mock.calls[0][0];
-    expect(retryParams.baseUrl).toBe(SECOND_BASE_URL);
-    expect(retryParams.token).toBe("cashu_fresh_failover_token");
-  });
 });
 
 describe("BalanceManager.refundApiKey — spent API key", () => {
@@ -442,7 +348,7 @@ describe("BalanceManager.topUp — spent topup token", () => {
     expect(postTopUpSpy).toHaveBeenCalledWith(
       BASE_URL,
       API_KEY,
-      "cashu_topup_token"
+      "cashu_topup_token", "off"
     );
   });
 

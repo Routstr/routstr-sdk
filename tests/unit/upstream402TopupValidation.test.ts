@@ -1,6 +1,7 @@
 import { createMemoryRequestLifecycleDriver } from "../../storage/requestLifecycle";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { RoutstrClient } from "../../client/RoutstrClient";
+import { ProviderTopUpUnresolvedError } from "../../wallet/BalanceManager";
 import { FailoverError, InsufficientBalanceError } from "../../core/errors";
 import type { DiscoveryAdapter } from "../../discovery/interfaces";
 import type { Model } from "../../core/types";
@@ -126,7 +127,6 @@ async function handle402(client: RoutstrClient, body: string, retryCount = 0) {
     API_KEY,
     402,
     "req-402",
-    undefined,
     body,
     retryCount
   );
@@ -142,7 +142,7 @@ describe("RoutstrClient 402 top-up validation", () => {
     vi.spyOn(client as any, "_topUpIfNeeded").mockResolvedValue(undefined);
     vi.spyOn(client as any, "_spendToken").mockResolvedValue({ token: API_KEY, tokenBalance: 20, tokenBalanceUnit: "sat" });
     vi.spyOn(client.getBalanceManager(), "getTokenBalance").mockResolvedValue({ amount: 20, reserved: 0, unit: "sat", apiKey: API_KEY });
-    vi.spyOn(client.getBalanceManager(), "topUp").mockResolvedValue({ success: true, toppedUpAmount: 112, message: "ok" });
+    vi.spyOn(client.getBalanceManager() as any, "_topUpImpl").mockResolvedValue({ success: true, toppedUpAmount: 112, message: "ok" });
     vi.spyOn(client as any, "_handlePostResponseBalanceUpdate").mockResolvedValue(0);
     const fetchMock = vi.fn().mockResolvedValueOnce(new Response(localInsufficientBalanceBody, { status: 402 })).mockResolvedValueOnce(new Response('{}'));
     vi.stubGlobal("fetch", fetchMock);
@@ -164,7 +164,7 @@ describe("RoutstrClient 402 top-up validation", () => {
       unit: "msat",
       apiKey: API_KEY,
     });
-    const topUp = vi.spyOn(balanceManager, "topUp").mockResolvedValue({
+    const topUp = vi.spyOn(balanceManager as any, "_topUpImpl").mockResolvedValue({
       success: true,
       toppedUpAmount: 112,
       message: "ok",
@@ -178,6 +178,7 @@ describe("RoutstrClient 402 top-up validation", () => {
     expect(response.status).toBe(200);
     expect(topUp).toHaveBeenCalledOnce();
     expect(topUp).toHaveBeenCalledWith({
+      mode: "off",
       signal: expect.any(AbortSignal),
       mintUrl: MINT_URL,
       baseUrl: BASE_URL,
@@ -185,6 +186,21 @@ describe("RoutstrClient 402 top-up validation", () => {
       token: API_KEY,
     });
     expect(retry).toHaveBeenCalledOnce();
+  });
+
+  it("does not retry inference or fail over when a top-up outcome is unresolved", async () => {
+    const { client, providerManager } = createClient("https://next.example.com/");
+    const manager = client.getBalanceManager();
+    vi.spyOn(manager, "getTokenBalance").mockResolvedValue({
+      amount: 20_000, reserved: 0, unit: "msat", apiKey: API_KEY, readSeq: 1,
+    });
+    const error = new ProviderTopUpUnresolvedError(BASE_URL);
+    const deposit = vi.spyOn(manager as any, "_topUpImpl").mockRejectedValue(error);
+    const retry = vi.spyOn(client as any, "_makeRequest");
+    await expect(handle402(client, localInsufficientBalanceBody)).rejects.toBe(error);
+    expect(deposit).toHaveBeenCalledOnce();
+    expect(retry).not.toHaveBeenCalled();
+    expect(providerManager.findNextBestProvider).not.toHaveBeenCalled();
   });
 
   const structuredDetails = {
@@ -202,7 +218,7 @@ describe("RoutstrClient 402 top-up validation", () => {
     vi.spyOn(client.getBalanceManager(), "getTokenBalance").mockResolvedValue({
       amount: 21000, reserved: 0, unit: "msat", apiKey: API_KEY,
     });
-    const topUp = vi.spyOn(client.getBalanceManager(), "topUp").mockResolvedValue({
+    const topUp = vi.spyOn(client.getBalanceManager() as any, "_topUpImpl").mockResolvedValue({
       success: true, message: "ok",
     });
     vi.spyOn(client as any, "_makeRequest").mockResolvedValue(Response.json({}));
@@ -215,7 +231,7 @@ describe("RoutstrClient 402 top-up validation", () => {
     vi.spyOn(client.getBalanceManager(), "getTokenBalance").mockResolvedValue({
       amount: 30000, reserved: 0, unit: "msat", apiKey: API_KEY,
     });
-    const topUp = vi.spyOn(client.getBalanceManager(), "topUp");
+    const topUp = vi.spyOn(client.getBalanceManager() as any, "_topUpImpl");
     const retry = vi.spyOn(client as any, "_makeRequest").mockResolvedValue(Response.json({}));
     await handle402(client, JSON.stringify({ error: structuredError }));
     expect(topUp).not.toHaveBeenCalled();
@@ -229,7 +245,7 @@ describe("RoutstrClient 402 top-up validation", () => {
       amount: 0, reserved: 0, unit: "msat", apiKey: API_KEY,
     });
     const parsedError = parseCoreError(JSON.stringify({ error: structuredError, request_id: "node-id" }), 402);
-    vi.spyOn(client.getBalanceManager(), "topUp").mockResolvedValue({
+    vi.spyOn(client.getBalanceManager() as any, "_topUpImpl").mockResolvedValue({
       success: false, message: "no English amount matching required", parsedError,
     });
     await expect(handle402(client, JSON.stringify({ error: structuredError }))).rejects.toMatchObject({
@@ -248,7 +264,7 @@ describe("RoutstrClient 402 top-up validation", () => {
       apiKey: API_KEY,
     });
     const topUp = vi
-      .spyOn(balanceManager, "topUp")
+      .spyOn(balanceManager as any, "_topUpImpl")
       .mockResolvedValue({ success: true, toppedUpAmount: 7, message: "ok" });
     vi.spyOn(client as any, "_makeRequest").mockResolvedValue(
       new Response("ok", { status: 200 })
@@ -260,12 +276,12 @@ describe("RoutstrClient 402 top-up validation", () => {
       API_KEY,
       402,
       "req-402",
-      undefined,
       localInsufficientBalanceBody,
       0
     );
 
     expect(topUp).toHaveBeenCalledWith({
+      mode: "off",
       signal: expect.any(AbortSignal),
       mintUrl: MINT_URL,
       baseUrl: BASE_URL,
@@ -278,7 +294,7 @@ describe("RoutstrClient 402 top-up validation", () => {
     const { client, providerManager } = createClient();
     const balanceManager = client.getBalanceManager();
     const getBalance = vi.spyOn(balanceManager, "getTokenBalance");
-    const topUp = vi.spyOn(balanceManager, "topUp");
+    const topUp = vi.spyOn(balanceManager as any, "_topUpImpl");
     const body = JSON.stringify({
       error: {
         type: "upstream_error",
@@ -302,7 +318,7 @@ describe("RoutstrClient 402 top-up validation", () => {
 
   it("does not top up an unknown or unstructured 402", async () => {
     const { client } = createClient();
-    const topUp = vi.spyOn(client.getBalanceManager(), "topUp");
+    const topUp = vi.spyOn(client.getBalanceManager() as any, "_topUpImpl");
 
     expect((await handle402(client, "Payment Required")).status).toBe(502);
     expect(topUp).not.toHaveBeenCalled();
@@ -321,7 +337,7 @@ describe("RoutstrClient 402 top-up validation", () => {
   it("retries the same provider without a top-up when the API-key balance is already sufficient", async () => {
     const { client } = createClient();
     sufficientBalance(client);
-    const topUp = vi.spyOn(client.getBalanceManager(), "topUp");
+    const topUp = vi.spyOn(client.getBalanceManager() as any, "_topUpImpl");
     const ok = new Response("ok", { status: 200 });
     const retry = vi.spyOn(client as any, "_makeRequest").mockResolvedValue(ok);
 
@@ -353,7 +369,7 @@ describe("RoutstrClient 402 top-up validation", () => {
       apiKey: "",
       balanceUnknown: true,
     });
-    const topUp = vi.spyOn(balanceManager, "topUp");
+    const topUp = vi.spyOn(balanceManager as any, "_topUpImpl");
 
     await expect(
       handle402(client, localInsufficientBalanceBody)
@@ -365,7 +381,7 @@ describe("RoutstrClient 402 top-up validation", () => {
     const { client } = createClient();
     const balanceManager = client.getBalanceManager();
     const getBalance = vi.spyOn(balanceManager, "getTokenBalance");
-    const topUp = vi.spyOn(balanceManager, "topUp");
+    const topUp = vi.spyOn(balanceManager as any, "_topUpImpl");
     const body = JSON.stringify({
       error: {
         type: "insufficient_quota",
@@ -385,7 +401,7 @@ describe("RoutstrClient 402 top-up validation", () => {
     vi.spyOn(balanceManager, "getTokenBalance").mockResolvedValue({
       amount: 0, reserved: 0, unit: "msat", apiKey: API_KEY,
     });
-    vi.spyOn(balanceManager, "topUp").mockResolvedValue({
+    vi.spyOn(balanceManager as any, "_topUpImpl").mockResolvedValue({
       success: false,
       message: "Insufficient balance: need 117 sats, have 349 sats available.",
     });
@@ -418,7 +434,7 @@ describe("RoutstrClient 402 top-up validation", () => {
 
   function keyHeldByOtherRequests(client: RoutstrClient) {
     const balanceManager = client.getBalanceManager();
-    vi.spyOn(balanceManager, "topUp").mockResolvedValue({
+    vi.spyOn(balanceManager as any, "_topUpImpl").mockResolvedValue({
       success: false,
       message: "Insufficient balance: need 112 sats, have 30 sats available.",
     });
@@ -551,7 +567,7 @@ describe("RoutstrClient 402 top-up validation", () => {
       unit: "msat",
       apiKey: API_KEY,
     });
-    vi.spyOn(balanceManager, "topUp").mockResolvedValue({
+    vi.spyOn(balanceManager as any, "_topUpImpl").mockResolvedValue({
       success: false,
       providerMintsShort: true,
       providerBaseUrl: BASE_URL,
@@ -593,7 +609,7 @@ describe("RoutstrClient 402 top-up validation", () => {
       unit: "msat",
       apiKey: API_KEY,
     });
-    vi.spyOn(balanceManager, "topUp").mockResolvedValue({
+    vi.spyOn(balanceManager as any, "_topUpImpl").mockResolvedValue({
       success: false,
       providerMintsShort: true,
       providerBaseUrl: BASE_URL,
@@ -627,7 +643,7 @@ describe("RoutstrClient 402 top-up validation", () => {
       unit: "msat",
       apiKey: API_KEY,
     });
-    vi.spyOn(balanceManager, "topUp").mockResolvedValue({
+    vi.spyOn(balanceManager as any, "_topUpImpl").mockResolvedValue({
       success: false,
       message:
         "Insufficient balance: need 100.5 sats, have 20.25 sats available. Largest mint balance: 15.75 sats from https://mint.small.example",
@@ -655,7 +671,7 @@ describe("RoutstrClient 402 top-up validation", () => {
     vi.spyOn(client.getBalanceManager(), "getTokenBalance").mockResolvedValue({
       amount: 20_000, reserved: 0, unit: "msat", apiKey: API_KEY,
     });
-    vi.spyOn(client.getBalanceManager(), "topUp").mockResolvedValue({
+    vi.spyOn(client.getBalanceManager() as any, "_topUpImpl").mockResolvedValue({
       success: false, providerMintsShort: true, required: 100,
       acceptedMints: [MINT_URL], providerBaseUrl: BASE_URL,
     });
@@ -671,7 +687,7 @@ describe("RoutstrClient 402 top-up validation", () => {
       ...params,
       baseHeaders: {"x-routstr-model-path": "old-path"},
       autoModelPath: {selector: "old-path"},
-    }, API_KEY, 402, "req-402", undefined, localInsufficientBalanceBody, 0);
+    }, API_KEY, 402, "req-402", localInsufficientBalanceBody, 0);
     expect(response.status).toBe(200);
     expect(request).toHaveBeenCalledWith(expect.objectContaining({
       baseUrl: last, baseHeaders: {"x-routstr-model-path": "last-path"},

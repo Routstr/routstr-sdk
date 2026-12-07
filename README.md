@@ -68,12 +68,14 @@ const client = new RoutstrClient(
 await client.fetchAIResponse(fetchOptions, streamingCallbacks);
 ```
 
-## Client Modes
+## Payment mode
 
-The `RoutstrClient` supports two modes via the constructor `mode` parameter (defaults to `"xcashu"` if unspecified):
+The client always settles requests with the provider's API key. The old
+per-request `X-Cashu` mode was removed.
 
-- `"xcashu"` — Default mode. Uses standard Cashu token spending with refunds.
-- `"apikeys"` — Uses API key authentication instead of Cashu tokens; no token spending or refund flow.
+The constructor's `mode` argument is retained for signature compatibility and
+only accepts `"apikeys"`; `getMode()` always returns `"apikeys"`. Pass it
+explicitly if you already do, or omit it:
 
 ```ts
 const client = new RoutstrClient(
@@ -81,10 +83,8 @@ const client = new RoutstrClient(
   storageAdapter,
   providerRegistry,
   "min", // alertLevel
-  "xcashu" // mode (optional, defaults to "xcashu")
+  "apikeys" // deprecated: the only accepted value
 );
-
-const currentMode = client.getMode(); // Returns the active mode
 ```
 
 ## Confidential upstream (Bun/Node)
@@ -97,6 +97,302 @@ for the next request (framing "2", pre-warmed spares): a script that should exit
 after its last request calls `closeConfidentialConnections()` (from
 `@routstr/sdk/node` or `/bun`). See
 [`client/confidential/README.md`](client/confidential/README.md).
+
+## Enclava routing modes (Node.js and Bun)
+
+Enclava is configured on `RoutstrClient`, not on individual requests. The host
+chooses the mode and supplies the trusted provider pins: origin, listing
+coordinate, release signer and image repository. The Routstr team signs the image
+and its platform profile once in a **v2 kind `8428`**; every node operator can
+reference that event. Each node operator signs the org ID, app ID and keyring
+fingerprint it claims for its own origin. The SDK supplies the global security
+baseline and passes the assembled v1 policy to its bundled verifier.
+Neither provider metadata nor request input may select executable verifier code.
+
+A v2 kind `8428` carries the image facts plus a `platform` profile, not a
+finished policy document. The SDK composes the effective verifier policy from
+three signed-or-pinned inputs: the verified release, the node's signed
+`enclava-node-v1` claim, and SDK constants (AMD root, TCB, guest policy, Sigstore
+roots, workflow identity, mandatory checks). It is therefore not a byte-exact
+copy of any team-authored policy file, by design rather than by regression.
+
+| Mode | Eligible origins | Enclava attestation |
+| --- | --- | --- |
+| `off` | All otherwise eligible origins | None, even if an origin is pinned |
+| `auto` | All otherwise eligible origins, with no ranking preference for pins | Required when the selected origin is pinned |
+| `required` | Pinned origins only, including for forced routing and failover | Required |
+| `exclude` | Unpinned origins only, including for forced routing and failover | None; only host-configured pins count, not provider claims |
+
+Omitting `enclava` defaults to `off`. A transport without an explicit mode
+selects `auto`; an empty options object warns and defaults to `off`. Without
+pins, `auto` has nothing to attest and `exclude` has nothing to exclude; the
+client warns once for each such mode. `required` needs a transport at
+construction and when switching modes; an empty pin set cannot route in
+`required`. `off` retains configured trust for a later switch but does not
+use the transport for provider requests.
+
+Use `client.getEnclavaMode()` to read the mode and `client.setEnclavaMode(mode)`
+to switch it without network I/O. An operation keeps the mode it starts with
+through dispatch, failover, and any top-ups it has already queued. A switch
+only affects new operations. `client.isEnclavaPinned(baseUrl)` reports a pin
+regardless of mode, not whether the provider is currently eligible or whether
+its appraisal passed.
+
+Mode governs routing, not whether money can be recovered. For example, a
+`required` client can still refund existing balances at unpinned origins over
+an unattested connection. Pinned wallet operations are attested in `auto` and
+`required`; `off` and `exclude` do not attest. An eligible provider may still
+need a bootstrap deposit or top-up; use an isolated wallet for tests.
+
+### Load trust and configure a shared client
+
+Import the transport and trust APIs from `@routstr/sdk/node` or
+`@routstr/sdk/bun`. The transport needs a Node-compatible `node:https` /
+`node:tls` surface (peer-certificate access, `disableRenegotiation`, and an
+`Agent` whose `createConnection` can be pinned to one socket). Node and Bun
+(verified on Bun 1.4) provide it; the transport is not available in browsers,
+Deno, or workers. Browsers cannot inspect the TLS peer key.
+
+1. Pin the canonical HTTPS origin (no path or trailing slash), the full
+   `38421:<hex node pubkey>:<d>` coordinate, the kind `8428` release signer's
+   hex pubkey and the GHCR image repository. The listing does not name a
+   release; the client resolves one from the attested image digest and SNP measurement. Remove `policyPath` and
+   `policySha256`: no local policy file is needed or accepted. Configure the trusted review
+   signer on the shared manager if not using the default. An enabled review
+   must match the pinned node's pubkey; another node's review at that URL is
+   not enough. An explicit manual enable (`setManuallyEnabledProviders`) is the
+   operator's own trust decision and can stand in for a missing or disabled
+   review label; a later negative review still blocks.
+2. `{ pins }` uses the bundled v0.1.22 verifier.
+   To use an independently approved custom verifier instead, supply `verifier: { jsPath, jsSha256, wasmPath, wasmSha256 }`.
+   `validateEnclavaTrustSpec` validates configuration without I/O;
+   `loadEnclavaTrust` checks those files and returns transport pins. Paths
+   starting with `~/` resolve from the home directory; other relative paths
+   resolve from `process.cwd()`.
+3. Bootstrap providers and fetch models normally. Trust pins are **not** a
+   provider registry. Use the **same** `ModelManager` and discovery adapter for
+   the transport and the routing helpers. Prime the signed identities before
+   routing and inspect each result. Prime again on discovery refresh; pass
+   `true` to force a refresh. Request-time identity checks use loaded discovery
+   state, not relays. Priming signed listings and reviews is **not** TLS appraisal.
+   Forcing a provider does not create a failover pool.
+
+```ts
+import {
+  ModelManager,
+  RoutstrClient,
+  createEnclavaTransport,
+  loadEnclavaTrust,
+  validateEnclavaTrustSpec,
+} from "@routstr/sdk/node";
+
+// approvedTrustSpec, discoveryAdapter, walletAdapter, and storageAdapter
+// are supplied by the host.
+const pins = await loadEnclavaTrust(validateEnclavaTrustSpec(approvedTrustSpec));
+const modelManager = new ModelManager(discoveryAdapter);
+const providers = await modelManager.bootstrapProviders(false);
+await modelManager.fetchModels(providers);
+const transport = createEnclavaTransport({ pins, modelManager, discoveryAdapter });
+const client = new RoutstrClient(walletAdapter, storageAdapter, discoveryAdapter, "min", "apikeys", {
+  enclava: { mode: "required", transport },
+});
+for (const [origin, result] of await client.primeEnclavaProviders()) {
+  if (result.status === "rejected") console.error(origin, result.reason);
+}
+// Pass client and modelManager to routeRequests. No per-request TEE flag.
+```
+
+The [typed Node example](examples/enclava-node.ts) also shows how to prepare
+this client. Importing it does not contact a provider or spend funds.
+
+**Migrating to 0.6.0:** There is no shim for `NodeRoutstrClient` or
+`teeRequired`. Replace the subclass with a `RoutstrClient` using an injected
+transport, and choose `required` on the client instead of adding a flag to
+requests. Use the SDK's branded error predicates (such as
+`isEnclavaNotEligibleError` or `isEnclavaPrewriteError`) rather than `instanceof`
+when recognizing errors across entrypoints. `EnclavaNotEligibleError` reports
+an origin selection or eligibility problem, not a failed TLS appraisal.
+
+### What attestation protects
+
+In `auto` and `required`, a pinned origin requires a `PASS` bound to the TLS
+peer's SPKI before writing inference (including streaming) or `/v1/wallet/info`,
+`/v1/wallet/topup`, or `/v1/wallet/refund` requests. The sensitive request is
+sent on that same socket. Sensitive provider calls do not follow redirects,
+including when the initial provider is unpinned: a redirect must never
+forward the prompt or replay a payment outside the selected transport.
+Configure the final canonical endpoint rather than a redirecting alias.
+The transport keeps a PASS reuse cache keyed by **origin, signed listing id and
+the peer TLS key (SPKI)**, so the proof fetch and WASM appraisal happen once per
+channel rather than once per request. `ttlMs` defaults to 30 s (capped at 300 s)
+and `0` disables reuse, forcing a fresh proof and appraisal for every request.
+A hit means "a PASS for this origin, listing, signer and TLS key was observed
+within `ttlMs`"; it does **not** claim these proof bytes were just appraised, so
+response metadata records the cached appraisal's `bundle_sha256` and
+`policy_sha256`. The listing id is re-read and the authorizing release is
+re-resolved from the store before every write on both paths, so a release that
+expires, is withdrawn or is superseded inside the window still refuses the
+write. `failureTtlMs` (default 5 s, `0` disables) backs off a rejected or
+inconclusive verdict without fetching again; proof-fetch and HTTP 429 failures
+are never cached that way. Proof-endpoint 429s are retried with bounded
+backoff. A synchronous WASM appraisal can block the Node event loop even when
+over budget.
+
+**Residual risk of the reuse window.** Within `ttlMs`, a deployment that changes
+image or measurement while keeping the same TLS key is not re-appraised; that is
+what an attestation TTL means. Pre-write revalidation only proves the signed
+release that authorized the PASS is still current, not that the running host
+still matches it. Use `ttlMs: 0` where every request must be independently
+appraised.
+
+This protects the outbound request to a node serving the approved release, not its upstream
+model vendor, traffic metadata (e.g. TLS SNI), or a malicious pinned image.
+Public reads (`/v1/info`, `/v1/models`, `/v1/models/paths`, and
+`/v1/models/paths/model?model_id=…`) omit credentials and are not attested.
+The per-model lookup exposes the model ID in the query. These responses can
+influence provider ranking, advertised model-path selectors, deposit sizing,
+or choice among funded mints; they can also prevent routing altogether. Mint
+I/O itself is outside the provider TLS gate. If catalog and mint integrity are
+required, do not treat these reads as trusted payment policy.
+
+Removing per-request X-Cashu did not remove the outgoing-token ledger or
+bootstrap/top-up recovery. Creating a local bootstrap token can precede the
+appraisal of its wallet connection. A typed pre-write failure means nothing
+sensitive was sent on **that request**; it does not undo earlier wallet calls.
+After a request is submitted, a timeout or lost response can be ambiguous:
+do not replay a chargeable action solely because no response was received,
+and retain unresolved refund/recovery state. A gated refund is not guaranteed
+recovery. An unrecovered, possibly submitted top-up raises
+`ProviderTopUpUnresolvedError` and blocks another automatic deposit to the
+same provider. The built-in store distinguishes unsent top-ups (recover
+from the mint without blocking new deposits), possibly submitted top-ups
+(recover from the mint while funding stays blocked), and settled top-ups
+whose ledger deletion needs to be retried (cleanup only, no new mint receive).
+Custom `StorageAdapter`s need `setXcashuTopUpState`, persisted
+`XCashuTokenEntry.topUpState`, and `flush()` for equivalent restart protection.
+Do not clear a pending marker merely because the client timed out. If the
+provider did credit a deposit but its reply was lost, the mint cannot return
+those spent proofs. The SDK cannot infer settlement of a specific deposit from
+an aggregate key balance. Once you have independently confirmed the exact
+deposit settled, use
+`await client.getBalanceManager().reconcileSettledTopUp(baseUrl, token)` to
+remove its record, flush storage, and release the funding block on that client.
+Until then the quarantine can persist indefinitely.
+
+On an SDK response, `response.attestation` optionally carries the locally
+recorded `bundle_sha256`, `policy_sha256`, `channel_spki_sha256`, and the
+signed `release_id` and `listing_id`. The SDK
+also records them on the usage row when usage is tracked. These are not
+provider-supplied headers; pin and retain independent appraisal evidence if
+needed for audits. Consume/forward the response body before awaiting the
+optional `response.finalize()` accounting hook.
+
+### Per-request accounting and logging
+
+A shared client can keep each request's accounting and application logs
+separate. Set optional `sessionId` and `logger` on `client.routeRequest`,
+`routeRequests`, or `fetchAIResponse` options. `sessionId` labels the local
+usage row (for example, for `aggregate({ groupBy: "sessionId" })`); it does
+not set an upstream session header. Without it, the row has no session label.
+The client uses its configured usage tracking driver (or the SDK default).
+A per-call `logger` does not replace the client's default logger: requests
+without an override use the client logger, or `deps.logger` for the
+`fetchAIResponse` helper. These options do not change Enclava policy.
+
+### Verifier distribution and browser support
+
+The SDK ships the [Enclava v0.1.22 verifier](vendor/enclava/README.md).
+It is loaded on demand, not downloaded from the provider. The verifier
+implementation is independent of the approved image version: an image update
+requires a new image release, not a new binary for every image. The signed
+release uses the v2 wire format; the generated verifier policy is `enclava-trust-policy-v1`.
+
+Browser applications can use the proof helpers from `@routstr/sdk/enclava`.
+Running the verifier in a browser does not attest a browser `fetch`: ordinary
+browser JavaScript cannot observe the peer TLS key to satisfy a channel-bound
+policy. The Node/Bun attested transport is not exported by this proof-only
+entrypoint.
+
+### Portable release contract: one team signature, many node operators
+
+| Authority | Inputs |
+| --- | --- |
+| Routstr team, signed kind `8428` | Exact image digest, SNP measurement, platform release/runtime, sidecar image digests, Enclava platform signer, exact CI builder run, optional expiry. |
+| Node operator, signed kind `38421` | Pinned listing coordinate, `u` origin, the enclave scheme (no release reference), and **the operator’s own** Enclava org ID, app ID and org keyring SHA-256 for this origin. These constrain the live proof to match the signed listing; the Routstr team does not approve or vouch for a tenant. |
+| Routstr SDK | AMD Genoa ARK, component-wise minimum TCB, CRL age limit, SNP guest-policy mask (DEBUG off), Sigstore public-good roots and Routstr workflow identity, mandatory checks and TLS channel binding. Changing these requires a reviewed SDK update. |
+| Node's live proof | Evidence, **never** the source of expected keys, measurements or other authorization inputs. |
+
+**Publisher wire format.** Regular kind `8428`, `tags: []`, `content` is a JSON string containing *exactly* this object (placeholders, not production values):
+
+```json
+{
+  "schema": "routstr.enclava-image-release.v2",
+  "scheme": "enclava-tee",
+  "image": "ghcr.io/routstr/core@sha256:<64 lowercase hex>",
+  "image_digest": "sha256:<same 64 lowercase hex>",
+  "platform": {
+    "measurement": "<96 lowercase hex>",
+    "runtime_class": "kata-qemu-snp",
+    "platform_release_version": "<approved platform version>",
+    "attestation_proxy_digest": "sha256:<64 lowercase hex>",
+    "caddy_digest": "sha256:<64 lowercase hex>",
+    "policy_signing_pubkey": "<64 lowercase hex>",
+    "provenance_builder_id": "https://github.com/Routstr/routstr-core/actions/runs/1234/attempts/1"
+  },
+  "not_after": 1893456000
+}
+```
+
+Only `not_after` is optional: nonnegative integer Unix seconds through year 9999 (no milliseconds, strings, fractions or exponents). At `now >= not_after` the release is unusable, including when expiry falls during appraisal. Expiry has no grace period and depends on a trustworthy client clock. Publishing a replacement is **not revocation**: an older team approval can remain eligible until its expiry (indefinitely if omitted). No minimum-epoch/rollback rule is implemented.
+
+**Node publisher wire format.** The operator includes both tags in the **same signed `38421`** listing, alongside its usual `d` identifier and `u` origin:
+
+```text
+["attestation", "enclava-tee", canonicalOrigin]
+["enclava-node-v1", canonicalOrigin, organizationId, applicationId, orgKeyringSha256]
+```
+
+The attestation tag is exactly these three elements. A listing no longer names
+a release: the client resolves one from the image digest and SNP measurement in the proof.
+The legacy four-element tag (with a release id) is refused. Exactly one node
+tuple per selected origin; no extra tuple elements. Use the canonical HTTPS origin, lowercase hyphenated org/app UUIDs, and the 64-character lowercase hex SHA-256 fingerprint of the canonical org keyring (not the Nostr signing pubkey). The operator obtains those values from its own Enclava deployment. A tuple for another origin cannot be borrowed. The SDK never fills absent values from the proof. No `deploy_id` is required.
+
+**Migration.** CI prepares the v2 event using approved platform facts and the build's actual provenance. The Routstr team signs **once per image/profile, not once per node**. Each operator publishes its own `enclava-node-v1` tuple, not a release ID, digest or publisher key; no listing change is needed for a new team signature. Priming pages the pinned signer's kind-`8428` events so request-time resolution is store-only. Older four-field v1 releases and listings without the tuple fail closed. Replacing the deployment under the same app/keyring and release needs no signature change. If the org/app/keyring changes, the operator updates its listing without requesting a new team signature.
+
+**Release discovery bounds.** Each prime scans each relay independently in pages
+of 50. Page boundaries include the oldest second already read; when that second
+fills a page, the limit widens to 100, 200, then 400 instead of skipping events.
+Each relay has a budget of 24 pages and 10 seconds per prime. A partial scan
+retains verified records and is retried from the newest page on the next prime.
+A budget limit, saturated timestamp or relay withholding history can still leave
+an older approval undiscovered. Request-time selection checks all stored releases
+from the pinned signer without a 50-record cutoff and fails closed on a miss.
+
+**Verification.** The bundled v0.1.22 verifier checks the org/app identity and verifies descriptor signatures under the **operator-listed keyring**. Independently, the **team-approved platform signer**, image digest, platform facts, and the SDK’s mandatory checks still have to match. A node cannot authorize a different image, sidecar or platform signer by putting it in a listing. One archived production capture passed all 27 WASM checks when replayed at its capture time. Two-node and transport tests use synthetic signed events; this is not a live attestation of either node.
+
+**Release selection.** Before sending a sensitive request, read the image digest
+from `workload_artifacts_json.descriptor_payload.image_digest` and the 48-byte
+launch measurement from the binary `snp_report`. These are **unverified lookup
+hints**, not trusted expectations. Among the pinned signer's stored, non-expired
+approvals for that repository and **both** values, select the newest (lowest
+event ID breaks a tie). Two measurements for the same image can have distinct
+approvals. No match means no write; resolution itself never contacts relays.
+Compose the verifier policy from the signed release, node listing and SDK rules,
+then appraise these exact proof bytes on the request's TLS peer key. The verifier
+must authenticate both the approved image and the hardware measurement. A
+transport that fetched the proof itself may reuse a PASS for the same listing
+and peer key within `ttlMs` (see "What attestation protects"); proof-only callers
+passing their own bundle always appraise it.
+
+**Readiness.** `checkEnclavaPinListing` (formerly `checkEnclavaPinIdentity`)
+checks only that a review-admitted signed listing with a valid
+`enclava-node-v1` claim is stored for the origin and coordinate. It cannot
+verify a release, because the digest is only known at request time, and it
+performs no I/O, no expiry check and no appraisal. Release expiry is enforced
+when the release is resolved for a request and again immediately before the paid
+write. `policy_sha256` hashes the exact **effective** policy bytes (including
+the lossless u64 mask), not the `8428` content. Retain the listing, release and
+SDK version to reproduce it.
 
 ## Exponential model cooldowns
 
@@ -159,13 +455,17 @@ original tokens already have xcashu records, then schedules a tracked cleanup
 write. A failed cleanup does not stop startup: a subsequent `flush()` retries
 the hydrated value, and payments remain blocked until persistence succeeds.
 
-The xcashu list currently holds provider IOUs, temporary wallet handover copies,
-and top-up tokens. Refund sweeps treat these entries through the same recovery
-path; there is no token-purpose field yet. **API-key mode does not automatically
-sweep this list.** Applications must call `refundXcashuTokens` or use
-`scripts/refund-all.ts --xcashu`; default script mode handles cached receive tokens
-and API keys. Do not run recovery sweeps concurrently with active payments.
-Alternate-mint top-up retries require successful recovery of the first token.
+The `xcashuTokens` list is the outgoing-token ledger. It holds temporary wallet
+handover copies and top-up tokens, plus provider IOUs left by older clients that
+used the removed per-request `X-Cashu` mode. **The client does not automatically
+sweep this list.** Use `client.getCashuSpender().refundXcashuTokens(mintUrl)`
+for the ledger, `client.getCashuSpender().recoverCachedReceiveTokens()` for
+already-cached payouts, and `client.getCashuSpender().refundProviders(mintUrl)`
+for API keys. Take the spender from the already-configured client so it keeps
+that client's transport.
+**Pins are per client, not a policy persisted in the credential store.**
+Do not run recovery sweeps concurrently with active payments. Alternate-mint
+top-up retries require successful recovery of the first token.
 
 ### Nostr model ID mapping snapshots
 
@@ -199,6 +499,10 @@ is a complete replacement, for example:
 ```json
 {"version":1,"models":{"canonical-model-id":{"routes":[{"url":"https://upstream.example/v1"}],"nodes":["https://node.example"]}}}
 ```
+
+An entry may also be `{"unpinned": true}`: that model gets no whitelist entry at
+all and routes on the ordinary price ranking, as if it were never curated. It
+matters in the local tier, where omitting a model means "the advertiser decides".
 
 This is a **routing preference, not an egress control**: when no listed node or route
 is usable, the request degrades to the ordinary price ranking and the node picks its own
@@ -269,12 +573,18 @@ already has a first-class local override. Kinds `38423` (curated models) and
 `38426` (model-id mappings) are excluded because nothing can write a local
 version of them — see the note below.
 
-- **Precedence outranks newness.** Your local document wins even when the
-  advertiser publishes a newer one; within each tier the usual newest-wins rule
-  still applies, so a stale local document does not shadow a newer local one.
-  `setModelPathWhitelistFromIdentity({})` clears the local document and falls back
-  to the advertiser.
-- **The widening is store-read only.** Relay queries stay author-scoped, so a local
+- **Local wins per model.** Your whitelist overrides the advertiser only for
+  models it names (including mappings/aliases of those models). The other models
+  continue to use the advertiser's whitelist. An entry of `{"unpinned": true}`
+  turns the advertiser's curation off for that model instead, routing it on
+  plain price order; omitting the model cannot express that, because omission
+  means "the advertiser decides". Each tier tracks its own latest signed
+  document. `setModelPathWhitelistFromIdentity({})` clears the local document
+  and falls back to the advertiser, or to no whitelist if none exists.
+  Both bundled adapters retain both signed documents across restarts. Custom
+  adapters can opt in with `getModelPathWhitelistEvents` and
+  `setModelPathWhitelistEvents`.
+- **The local tier is store-read only.** Relay queries stay author-scoped, so a local
   preference never depends on relay availability and is not published by the act
   of setting it.
 - **Trust is explicit, not inferred.** An unknown author is still rejected. Naming
@@ -282,15 +592,24 @@ version of them — see the note below.
 
 ```ts
 await manager.setModelPathWhitelistFromIdentity({ /* models */ }); // local only
-await manager.publishModelPathWhitelist();                         // separate, explicit
-manager.getLocalModelPathWhitelist();  // only your tier
+await manager.setModelPathWhitelistFromIdentity(
+  { "model-a": { routes: [/* ... */] }, "model-b": { unpinned: true } },
+  { merge: true, remove: ["model-c"] },  // edit one model, keep the rest
+);
+await manager.publishModelPathWhitelist(); // separate, explicit
+manager.getLocalModelPathDocument();   // your tier, including opt-outs
+manager.getLocalModelPathWhitelist();  // your tier's policies only
 manager.getModelPathWhitelist();       // effective merged view
+manager.getModelPathPolicySource(id);  // "local" | "unpinned" | "nostr" | "none"
 ```
 
 `setModelPathWhitelistFromIdentity` signs with `identitySigner`, validates the
 document with the same parser the advertiser's event goes through, and rejects a
 signer whose event does not verify against `identityPubkey` before anything
-reaches the store.
+reaches the store. `remove` is only meaningful together with `merge` — the
+entries it preserves are the ones a replacement would drop — so a call that
+passes `remove` without `merge: true` is rejected instead of clearing every
+local entry.
 
 **Kinds `38423` (curated models) and `38426` (model-id mappings) are not
 identity-widened.** `identitySigner` only signs 38427, so no local document of

@@ -150,7 +150,7 @@ function makeClient(discovery?: DiscoveryAdapter) {
     createStorage(),
     discovery ?? createDiscovery(),
     "ERROR",
-    "xcashu"
+    "apikeys"
   );
 }
 
@@ -190,7 +190,6 @@ describe("RoutstrClient pinned model-path failover", () => {
         TOKEN,
         404,
         "req-1",
-        undefined,
         INVALID_MODEL_PATH_BODY
       )
     ).rejects.toThrow();
@@ -211,7 +210,6 @@ describe("RoutstrClient pinned model-path failover", () => {
         TOKEN,
         404,
         "req-1",
-        undefined,
         INVALID_MODEL_PATH_BODY
       )
     ).rejects.toThrow();
@@ -259,7 +257,6 @@ describe("RoutstrClient pinned model-path failover", () => {
       TOKEN,
       404,
       "req-1",
-      undefined,
       INVALID_MODEL_PATH_BODY
     );
 
@@ -287,6 +284,72 @@ describe("RoutstrClient pinned model-path failover", () => {
     expect(
       new Headers(retry.headers).get("x-routstr-model-path")
     ).toBe(NEXT_SELECTOR);
+  });
+
+  it("does not revisit a node whose transport failed earlier in the same request", async () => {
+    // A socket reset is a single strike now, so no cooldown holds the node out
+    // of this request's failover chain: the request-local provider-wide
+    // exclusion is what keeps a later hop off its remaining routes.
+    const OTRTA = "https://routstr.otrta.me/";
+    const THIRD = "https://c.example/";
+    const OTRTA_SELECTOR =
+      "url=https%3A%2F%2Fopenrouter.ai%2Fapi%2Fv1&model-id=deepseek-v4.1-flash&endpoint=deepseek";
+    const THIRD_SELECTOR =
+      "url=https%3A%2F%2Fopenrouter.ai%2Fapi%2Fv1&model-id=deepseek-v4.1-flash&endpoint=fireworks";
+    const client = makeClient();
+    const candidates = [
+      // BASE_URL's second route is the cheapest, so any re-rank that forgets
+      // BASE_URL already failed comes back to it.
+      { baseUrl: BASE_URL, selector: SELECTOR, satsPricing: null, model: makeModel() },
+      { baseUrl: OTRTA, selector: OTRTA_SELECTOR, satsPricing: null, model: makeModel() },
+      { baseUrl: THIRD, selector: THIRD_SELECTOR, satsPricing: null, model: makeModel() },
+    ];
+    const ranking = vi
+      .spyOn((client as any).providerManager, "getModelPathProviderRanking")
+      .mockImplementation(async (_modelId: string, options: any) => {
+        const excluded = new Set<string>(options?.excludeBaseUrls ?? []);
+        if (options?.excludeBaseUrl) excluded.add(options.excludeBaseUrl);
+        return candidates
+          .filter(({ baseUrl }) => !excluded.has(baseUrl))
+          .slice(0, 1);
+      });
+    vi.spyOn(client as any, "_spendToken").mockResolvedValue({
+      token: "fresh_token",
+      selectedMintUrl: MINT_URL,
+      tokenBalance: 100,
+      tokenBalanceUnit: "sat",
+      tokenBalanceUnknown: false,
+    });
+    const makeRequest = vi
+      .spyOn(client as any, "_makeRequest")
+      .mockResolvedValue(new Response("ok"));
+
+    // Hop 1: a socket reset on BASE_URL, so no HTTP status was produced.
+    await (client as any)._handleErrorResponse(
+      {
+        ...errorParams({ "x-routstr-model-path": SELECTOR }),
+        autoModelPath: { selector: SELECTOR },
+      },
+      TOKEN,
+      -1,
+      undefined,
+      "ECONNRESET: socket hang up"
+    );
+    const hop2 = makeRequest.mock.calls[0][0];
+    expect(hop2.baseUrl).toBe(OTRTA);
+    expect([...hop2.failures.providerWideExclusions]).toEqual([BASE_URL]);
+
+    // Hop 2: OTRTA resets too. Its re-rank must skip BASE_URL, not pin it.
+    await (client as any)._handleErrorResponse(
+      hop2,
+      hop2.token,
+      -1,
+      undefined,
+      "ECONNRESET: socket hang up"
+    );
+    const hop3 = makeRequest.mock.calls[1][0];
+    expect(ranking.mock.calls[1][1].excludeBaseUrls).toContain(BASE_URL);
+    expect(hop3.baseUrl).toBe(THIRD);
   });
 
   it("rewrites the retry body's model to the next node's selector spelling", async () => {
@@ -331,7 +394,6 @@ describe("RoutstrClient pinned model-path failover", () => {
       TOKEN,
       404,
       "req-1",
-      undefined,
       INVALID_MODEL_PATH_BODY
     );
 
@@ -356,7 +418,6 @@ describe("RoutstrClient pinned model-path failover", () => {
         TOKEN,
         404,
         "req-1",
-        undefined,
         INVALID_MODEL_PATH_BODY
       )
     ).rejects.toThrow();
@@ -401,7 +462,6 @@ describe("RoutstrClient pinned model-path failover", () => {
       TOKEN,
       402,
       "req-1",
-      undefined,
       JSON.stringify({
         error:
           "Insufficient credit on credit id 38b602db: this request requires a minimum balance of $0.0104 and your current balance is -$0.0004",
@@ -441,7 +501,6 @@ describe("RoutstrClient pinned model-path failover", () => {
         TOKEN,
         404,
         "req-1",
-        undefined,
         INVALID_MODEL_PATH_BODY
       )
     ).rejects.toThrow();
@@ -461,9 +520,9 @@ describe("RoutstrClient pinned model-path failover", () => {
     (client as any).walletAdapter.getBalances = async () => ({
       [MINT_URL]: 500,
     });
-    // The xcashu recovery preamble only reclaims tokens with a `cashu`
-    // prefix (RoutstrClient._handleErrorResponse), so the mocked spend must
-    // return one — like the real _spendToken does.
+    // The bootstrap-token recovery preamble only reclaims credentials with a
+    // `cashu` prefix (RoutstrClient._handleErrorResponse), so the mocked spend
+    // must return one — like a fresh API-key deposit does.
     vi.spyOn(client as any, "_spendToken").mockImplementation(async (params) => ({
       token: params.baseUrl === BASE_URL ? "cashu_first_token" : "cashu_fresh_token",
       selectedMintUrl: MINT_URL,
@@ -539,10 +598,13 @@ describe("RoutstrClient pinned model-path failover", () => {
     for (const headers of [firstHeaders, secondHeaders]) {
       expect(headers.get("x-session-id")).toBe("stable-session");
       expect(headers.get("x-client-request-id")).toBe("caller-request-id");
-      expect(headers.has("authorization")).toBe(false);
+      // The caller's Authorization never replaces the SDK payment credential.
+      expect(headers.get("authorization")).not.toContain("caller-key");
     }
-    expect(firstHeaders.get("x-cashu")).toBe("cashu_first_token");
-    expect(secondHeaders.get("x-cashu")).toBe("cashu_fresh_token");
+    expect(firstHeaders.get("authorization")).toBe("Bearer cashu_first_token");
+    expect(secondHeaders.get("authorization")).toBe("Bearer cashu_fresh_token");
+    expect(firstHeaders.has("x-cashu")).toBe(false);
+    expect(secondHeaders.has("x-cashu")).toBe(false);
     // The failed node's selector is never forwarded; the retry pins the new
     // node's own selector.
     expect(secondHeaders.get("x-routstr-model-path")).toBe(NEXT_SELECTOR);
@@ -863,6 +925,124 @@ describe("RoutstrClient pinned model-path failover", () => {
     ]);
   });
 
+  it("adapts DeepSeek replay for OpenCode without leaking the rewrite into a Cloudflare retry", async () => {
+    const opencode = "url=https%3A%2F%2Fopencode.ai%2Finference%2Fopenai%2Fv1&model-id=deepseek-v4.1-flash-1017";
+    const cloudflare = "url=https%3A%2F%2Fopenrouter.ai%2Fapi%2Fv1&model-id=deepseek-v4.1-flash-1017&endpoint=cloudflare";
+    const modelId = "deepseek-v4.1-flash-1017";
+    const model = { ...makeModel(), id: modelId };
+    const nextUrl = "https://retry.example/";
+    const client = makeClient();
+    (client as any).walletAdapter.getBalances = async () => ({ [MINT_URL]: 500 });
+    vi.spyOn((client as any).providerManager, "getModelPathProviderRanking").mockResolvedValue([
+      { baseUrl: nextUrl, selector: cloudflare, satsPricing: null, model },
+    ]);
+    vi.spyOn((client as any).providerManager, "getModelForProvider").mockResolvedValue(model);
+    vi.spyOn(client as any, "_spendToken").mockResolvedValue({
+      token: TOKEN, selectedMintUrl: MINT_URL, tokenBalance: 500, tokenBalanceUnit: "sat",
+      tokenBalanceUnknown: false,
+    });
+    vi.spyOn(client as any, "_handlePostResponseBalanceUpdate").mockResolvedValue(0);
+    const original = {
+      model: modelId,
+      stream: false,
+      messages: [{ role: "assistant", content: "answer", reasoning_details: [{
+        type: "reasoning.text", text: "previous reasoning", format: "unknown", index: 0,
+      }] }],
+    };
+    const attempts: unknown[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init: RequestInit) => {
+      attempts.push({ url, selector: new Headers(init.headers).get("x-routstr-model-path"),
+        body: JSON.parse(init.body as string) });
+      if (attempts.length === 1) {
+        return new Response(INVALID_MODEL_PATH_BODY, { status: 404, headers: { "content-type": "application/json" } });
+      }
+      return new Response("ok");
+    }));
+    const response = await client.routeRequest({
+      ...errorParams({}), body: structuredClone(original), modelId,
+      headers: { "x-routstr-model-path": opencode }, autoModelPath: { selector: opencode },
+    });
+    expect(response.status).toBe(200);
+    expect(attempts).toEqual([
+      { url: `${BASE_URL}v1/chat/completions`, selector: opencode, body: {
+        ...original, messages: [{ role: "assistant", content: "answer", reasoning_content: "previous reasoning" }],
+      } },
+      { url: `${nextUrl}v1/chat/completions`, selector: cloudflare, body: original },
+    ]);
+  });
+
+  it("adapts native DeepSeek replay without leaking the rewrite into an OpenRouter failover", async () => {
+    // The node URL (ai.redsh1ft.com) is not the upstream: only the selector
+    // says the first hop is DeepSeek's native API, which requires
+    // reasoning_content. The retry targets OpenRouter, whose schema is
+    // reasoning_details, so its wire body must be derived from the original
+    // history rather than the adapted first attempt.
+    const deepseek =
+      "url=https%3A%2F%2Fapi.deepseek.com&model-id=deepseek-v4.1-flash";
+    const openrouter =
+      "url=https%3A%2F%2Fopenrouter.ai%2Fapi%2Fv1&model-id=deepseek-v4.1-flash&endpoint=deepseek";
+    const modelId = "deepseek-v4.1-flash";
+    const model = { ...makeModel(), id: modelId };
+    const nextUrl = "https://retry.example/";
+    const client = makeClient();
+    (client as any).walletAdapter.getBalances = async () => ({ [MINT_URL]: 500 });
+    vi.spyOn((client as any).providerManager, "getModelPathProviderRanking").mockResolvedValue([
+      { baseUrl: nextUrl, selector: openrouter, satsPricing: null, model },
+    ]);
+    vi.spyOn((client as any).providerManager, "getModelForProvider").mockResolvedValue(model);
+    vi.spyOn(client as any, "_spendToken").mockResolvedValue({
+      token: TOKEN, selectedMintUrl: MINT_URL, tokenBalance: 500, tokenBalanceUnit: "sat",
+      tokenBalanceUnknown: false,
+    });
+    vi.spyOn(client as any, "_handlePostResponseBalanceUpdate").mockResolvedValue(0);
+    const original = {
+      model: modelId,
+      stream: false,
+      tools: [{ type: "function", function: { name: "ping", parameters: { type: "object", properties: {} } } }],
+      messages: [
+        { role: "user", content: "Ping" },
+        { role: "assistant", content: null, tool_calls: [{ id: "call", type: "function",
+          function: { name: "ping", arguments: "{}" } }] },
+        { role: "tool", tool_call_id: "call", content: "ok" },
+        { role: "assistant", content: "Done" },
+        { role: "user", content: "What happened?" },
+        { role: "assistant", content: "answer", reasoning_details: [{
+          type: "reasoning.text", text: "previous reasoning", format: "unknown", index: 0,
+        }] },
+        { role: "user", content: "Next?" },
+      ],
+    };
+    const attempts: unknown[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init: RequestInit) => {
+      attempts.push({ url, selector: new Headers(init.headers).get("x-routstr-model-path"),
+        body: JSON.parse(init.body as string) });
+      if (attempts.length === 1) {
+        return new Response(INVALID_MODEL_PATH_BODY, { status: 404, headers: { "content-type": "application/json" } });
+      }
+      return new Response("ok");
+    }));
+    const response = await client.routeRequest({
+      ...errorParams({}), body: structuredClone(original), modelId,
+      headers: { "x-routstr-model-path": deepseek }, autoModelPath: { selector: deepseek },
+    });
+    expect(response.status).toBe(200);
+    expect(attempts).toEqual([
+      { url: `${BASE_URL}v1/chat/completions`, selector: deepseek, body: {
+        ...original,
+        messages: [
+          original.messages[0],
+          { ...original.messages[1], reasoning_content: "" },
+          original.messages[2],
+          { role: "assistant", content: "Done", reasoning_content: "" },
+          original.messages[4],
+          { role: "assistant", content: "answer", reasoning_content: "previous reasoning" },
+          original.messages[6],
+        ],
+      } },
+      { url: `${nextUrl}v1/chat/completions`, selector: openrouter, body: original },
+    ]);
+  });
+
   it("never fails a caller-pinned request over through the real request seam", async () => {
     const client = makeClient();
     (client as any).walletAdapter.getBalances = async () => ({
@@ -922,7 +1102,6 @@ describe("RoutstrClient pinned model-path failover", () => {
         TOKEN,
         404,
         "req-1",
-        undefined,
         INVALID_MODEL_PATH_BODY
       )
     ).rejects.toThrow();

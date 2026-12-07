@@ -13,7 +13,7 @@ const model = {
   sats_pricing: { prompt: 1, completion: 1, max_cost: 100 },
 } as Model;
 
-function setup(mode: "apikeys" | "xcashu" = "apikeys") {
+function setup() {
   const logger: SdkLogger = {
     log: () => {},
     warn: () => {},
@@ -40,7 +40,7 @@ function setup(mode: "apikeys" | "xcashu" = "apikeys") {
     storage,
     {} as DiscoveryAdapter,
     "max",
-    mode,
+    "apikeys",
     { providerManager: providerManager as any, logger }
   );
   vi.spyOn(client as any, "_checkBalance").mockResolvedValue(undefined);
@@ -95,45 +95,15 @@ describe("streamed confidential response finalization", () => {
     expect(balanceUpdate).toHaveBeenCalledTimes(1);
   });
 
-  it("finalize() takes a one-off bearer's change from the settlement", async () => {
-    for (const outcome of ["settled", "failed"] as const) {
-      const { client, balanceUpdate } = setup("xcashu");
-      const upstream = new Response("data: [DONE]\n\n", {
-        headers: { "content-type": "text/event-stream" },
-      });
-      // The stream's wrapper copied the headers before the change existed.
-      (upstream as any).confidentialSettled =
-        outcome === "settled"
-          ? Promise.resolve({ change: "cashuBchange" })
-          : Promise.reject(Object.assign(new Error("bad receipt"), { cashuChange: "cashuBchange" }));
-      vi.spyOn(client as any, "_makeRequest").mockResolvedValue(upstream);
-      const response = await client.routeRequest({
-        path: "/v1/chat/completions",
-        method: "POST",
-        body: { model: model.id, messages: [{ role: "user", content: "hi" }], stream: true },
-        baseUrl,
-        mintUrl,
-        modelId: model.id,
-        headers: {},
-      });
-      await response.text();
-      await (response as any).finalize();
-      expect(balanceUpdate).toHaveBeenCalledWith(
-        expect.objectContaining({ refundToken: "cashuBchange" })
-      );
-      vi.restoreAllMocks();
-    }
-  });
-
   it("finalize() accounts the receipt's cost, which a chat response's headers do not carry", async () => {
     // The provider's usage event has no msat cost and a stream's headers left
     // before the receipt existed: without the settlement's cost a confidential
-    // chat request is accounted at 0 sats in apikeys mode.
+    // chat request is accounted at 0 sats (API-key settlement).
     const { client, balanceUpdate } = setup();
     const upstream = new Response("data: [DONE]\n\n", {
       headers: { "content-type": "text/event-stream" },
     });
-    (upstream as any).confidentialSettled = Promise.resolve({ change: undefined, costMsats: 1234 });
+    (upstream as any).confidentialSettled = Promise.resolve({ costMsats: 1234 });
     vi.spyOn(client as any, "_makeRequest").mockResolvedValue(upstream);
     const response = await client.routeRequest({
       path: "/v1/chat/completions",
@@ -204,19 +174,8 @@ describe("streamed confidential response finalization", () => {
     expect(accounted.modelId).toBe(model.id);
   });
 
-  it("an upstream error the node charged is accounted (xcashu: its change was taken already, finding 20)", async () => {
-    const { client, balanceUpdate } = setup("xcashu");
-    const track = vi.spyOn(client as any, "_trackResponseUsage").mockResolvedValue(undefined);
-    vi.spyOn(client as any, "_makeRequest").mockResolvedValue(upstreamError(5_000));
-    const response = await client.routeRequest({ ...chat, body: { model: model.id, messages: [] } });
-    await (response as any).finalize();
-    // No second attempt to receive the change.
-    expect(balanceUpdate).not.toHaveBeenCalled();
-    expect(track).toHaveBeenCalledWith(expect.objectContaining({ satsSpent: 5, modelId: model.id }));
-  });
-
-  it("a failed settlement is logged without the change token it carries", async () => {
-    const { client } = setup("xcashu");
+  it("a failed settlement is logged by its message only, never the error's fields", async () => {
+    const { client } = setup();
     const logged: unknown[][] = [];
     for (const level of ["log", "warn", "error", "debug"] as const) {
       vi.spyOn((client as any).logger, level).mockImplementation((...args: unknown[]) => void logged.push(args));

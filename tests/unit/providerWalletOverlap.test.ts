@@ -36,7 +36,7 @@ afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); });
 
 for (const type of ["refund", "topup"] as const) {
   describe(`${type} overlap`, () => {
-    for (const first of [0, 1]) {
+    for (const first of type === "refund" ? [0] : [0, 1]) {
       for (const throws of [false, true]) {
         it(`keeps sibling locked when caller ${first} ${throws ? "throws" : "finishes"} first`, async () => {
           const { managers: m, gates } = setup();
@@ -66,16 +66,16 @@ for (const type of ["refund", "topup"] as const) {
   });
 }
 
-it("a skipped newest refund cannot discard an older live refund", async () => {
+it("a queued same-key refund cannot run or release the guard ahead of a live refund", async () => {
   const { managers: m, gates } = setup();
   const live = m[0].refundApiKey(refund);
   const skipped = m[1].refundApiKey(refund);
   gates[1].resolve({ success: false, skipped: true });
-  await skipped;
   await vi.advanceTimersByTimeAsync(10_001);
+  expect((m[1] as any)._refundApiKeyImpl).not.toHaveBeenCalled();
   expect(await m[2].topUp(topup)).toMatchObject({ success: false, message: expect.stringContaining("refund in progress") });
   gates[0].resolve({ success: true });
-  await live;
+  await Promise.all([live, skipped]);
   expect((await m[2].topUp(topup)).success).toBe(false);
 });
 

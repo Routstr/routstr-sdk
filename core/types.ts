@@ -3,6 +3,17 @@
  * These types are shared across wallet and client modules
  */
 
+/** SHA-256 digests from the SDK's appraisal of the TLS connection that served a reply. */
+export interface AttestationMetadata {
+  readonly bundle_sha256: string;
+  readonly policy_sha256: string;
+  readonly channel_spki_sha256: string;
+  /** Kind-8428 release approving the image used for this appraisal. */
+  readonly release_id?: string;
+  /** Signed kind-38421 listing linking this node origin to the release. */
+  readonly listing_id?: string;
+}
+
 export interface SdkLogger {
   log(...args: unknown[]): void;
   warn(...args: unknown[]): void;
@@ -75,6 +86,8 @@ export interface ModelPricing {
   completion: number;
   request: number;
   image: number;
+  /** Output price ceiling for one generated image, when advertised. */
+  image_output?: number;
   web_search: number;
   internal_reasoning: number;
   /**

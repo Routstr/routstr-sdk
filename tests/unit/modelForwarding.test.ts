@@ -105,7 +105,6 @@ async function prepareRequest(opts: {
   providerModel: Model | null;
 }) {
   const client = Object.create(RoutstrClient.prototype) as any;
-  client.mode = "xcashu";
   client._checkBalance = vi.fn().mockResolvedValue(undefined);
   client._log = vi.fn();
   client.providerManager = {
@@ -201,7 +200,7 @@ describe("RoutstrClient failover upstream model forwarding", () => {
       createStorage(),
       createDiscovery(),
       "ERROR",
-      "xcashu",
+      "apikeys",
       { providerManager }
     );
     vi.spyOn(client as any, "_spendToken").mockResolvedValue({
@@ -231,7 +230,6 @@ describe("RoutstrClient failover upstream model forwarding", () => {
       "cashu_spent_token",
       400,
       "req-789",
-      undefined,
       SPENT_BODY,
       0
     );

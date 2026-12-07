@@ -211,16 +211,22 @@ async function main(): Promise<void> {
 
     console.error(`Using provider: ${baseUrl}`);
     const { breakdown, rates, basket } = cheapest;
-    console.error(
-      `Cost ${cheapest.cost.toFixed(2)} sats for ${basket.promptTokens} prompt @ ` +
-        `${(basket.cacheHitRate * 100).toFixed(0)}% cache hit / ` +
-        `${(basket.cacheWriteRate * 100).toFixed(0)}% cache write + ${basket.outputTokens} output ` +
-        `(fresh=${breakdown.freshInputSats.toFixed(2)} cache-read=${breakdown.cacheReadSats.toFixed(2)} ` +
-        `cache-write=${breakdown.cacheWriteSats.toFixed(2)} out=${breakdown.outputSats.toFixed(2)}); ` +
-        `rates prompt=${rates.prompt} cache-read=${rates.cacheRead} (${rates.cacheReadSource}) ` +
-        `cache-write=${rates.cacheWrite} (${rates.cacheWriteSource}) completion=${rates.completion} ` +
-        `request=${breakdown.requestSats.toFixed(2)} (reserved, not billed)`
-    );
+    if (cheapest.pictureSats !== undefined) {
+      console.error(
+        `Cost ${cheapest.pictureSats.toFixed(2)} sats for one picture at its default size and quality`
+      );
+    } else {
+      console.error(
+        `Cost ${cheapest.cost.toFixed(2)} sats for ${basket.promptTokens} prompt @ ` +
+          `${(basket.cacheHitRate * 100).toFixed(0)}% cache hit / ` +
+          `${(basket.cacheWriteRate * 100).toFixed(0)}% cache write + ${basket.outputTokens} output ` +
+          `(fresh=${breakdown.freshInputSats.toFixed(2)} cache-read=${breakdown.cacheReadSats.toFixed(2)} ` +
+          `cache-write=${breakdown.cacheWriteSats.toFixed(2)} out=${breakdown.outputSats.toFixed(2)}); ` +
+          `rates prompt=${rates.prompt} cache-read=${rates.cacheRead} (${rates.cacheReadSource}) ` +
+          `cache-write=${rates.cacheWrite} (${rates.cacheWriteSource}) completion=${rates.completion} ` +
+          `request=${breakdown.requestSats.toFixed(2)} (reserved, not billed)`
+      );
+    }
   }
 
   if (!selectedModel) {
@@ -291,7 +297,8 @@ async function main(): Promise<void> {
       0
     );
 
-    if (totalBalance <= 0) {
+    const storedProviderKey = storageAdapter.getApiKey(baseUrl);
+    if (totalBalance <= 0 && !storedProviderKey) {
       console.error(
         "Wallet balance is empty. Add a mint and fund it before running this script."
       );
@@ -323,7 +330,7 @@ async function main(): Promise<void> {
       storageAdapter,
       discoveryAdapter,
       alertLevel,
-      "xcashu"
+      "apikeys"
     );
     const logger = consoleLogger.child("routstr-cheapest");
 

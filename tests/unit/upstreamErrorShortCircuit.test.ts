@@ -35,8 +35,8 @@ const tokenAlreadySpentBody = JSON.stringify({
   },
 });
 
-function setup(mode: "apikeys" | "xcashu" = "apikeys", selectedModel: Model = model) {
-  const paymentToken = mode === "xcashu" ? "cashu-original" : credential;
+function setup(selectedModel: Model = model) {
+  const paymentToken = credential;
   const logger: SdkLogger = {
     log: () => {},
     warn: () => {},
@@ -57,7 +57,6 @@ function setup(mode: "apikeys" | "xcashu" = "apikeys", selectedModel: Model = mo
     }),
   } as unknown as WalletAdapter;
   const removeApiKey = vi.fn();
-  const removeXcashuToken = vi.fn();
   let cached: ReturnType<StorageAdapter["getCachedReceiveTokens"]> = [];
   const storage = {
     getCachedReceiveTokens: () => cached,
@@ -66,7 +65,6 @@ function setup(mode: "apikeys" | "xcashu" = "apikeys", selectedModel: Model = mo
     },
     getApiKey: () => ({ key: credential, baseUrl, balance: 399, lastUsed: null }),
     removeApiKey,
-    removeXcashuToken,
     getApiKeyDistribution: () => [],
   } as unknown as StorageAdapter;
   const providerManager = {
@@ -82,7 +80,7 @@ function setup(mode: "apikeys" | "xcashu" = "apikeys", selectedModel: Model = mo
     storage,
     {} as DiscoveryAdapter,
     "max",
-    mode,
+    "apikeys",
     { providerManager: providerManager as any, logger }
   );
   // Everything before/after the transport is irrelevant here: only the error
@@ -110,7 +108,7 @@ function setup(mode: "apikeys" | "xcashu" = "apikeys", selectedModel: Model = mo
   const finalize = vi
     .spyOn(client as any, "_handlePostResponseBalanceUpdate")
     .mockResolvedValue(0);
-  return { client, providerManager, refund, spend, removeApiKey, removeXcashuToken, finalize };
+  return { client, providerManager, refund, spend, removeApiKey, finalize };
 }
 
 /** `_makeRequest` is real here; only the transport is stubbed. */
@@ -166,41 +164,6 @@ describe("upstream request errors keep the key, fail over, and aggregate at exha
     vi.useRealTimers();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
-  });
-
-  it("fails over after a hung refund deadline without redeeming original proofs", async () => {
-    vi.useFakeTimers();
-    const { client, spend } = setup("xcashu");
-    let settle!: (value: any) => void;
-    const receive = vi.spyOn(client.getCashuSpender(), "receiveToken").mockImplementation(() => new Promise(resolve => { settle = resolve; }));
-    stubFetch({ status: 500, statusText: "Error", body: "upstream failed", headers: { "x-cashu": "cashu-refund" } }, okResponse());
-    const pending = routeRequest(client);
-    await vi.advanceTimersByTimeAsync(10_000);
-    expect((await pending).status).toBe(200);
-    expect(receive.mock.calls).toEqual([["cashu-refund"]]);
-    expect(spend).toHaveBeenCalledTimes(2);
-    settle({ success: true, amount: 100, unit: "sat" });
-    await vi.advanceTimersByTimeAsync(0);
-  });
-
-  it("does not fund or dispatch failover after cancellation during recovery", async () => {
-    const { client, spend } = setup("xcashu");
-    const controller = new AbortController();
-    let entered!: () => void;
-    const started = new Promise<void>(resolve => { entered = resolve; });
-    let settle!: (value: any) => void;
-    vi.spyOn(client.getCashuSpender(), "receiveToken").mockImplementation(() => {
-      entered(); return new Promise(resolve => { settle = resolve; });
-    });
-    const transport = stubFetch({ status: 500, statusText: "Error", body: "upstream failed", headers: { "x-cashu": "cashu-refund" } }, okResponse());
-    const pending = routeRequest(client, controller.signal);
-    await started;
-    controller.abort();
-    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
-    settle({ success: true, amount: 100, unit: "sat" });
-    await Promise.resolve(); await Promise.resolve();
-    expect(spend).toHaveBeenCalledTimes(1);
-    expect(transport).toHaveBeenCalledTimes(1);
   });
 
   it("walks three real provider candidates once and groups duplicate errors", async () => {
@@ -325,7 +288,7 @@ describe("upstream request errors keep the key, fail over, and aggregate at exha
     { metadata: "missing metadata", selectedModel: model },
   ])("image 404 with $metadata", ({ selectedModel }) => {
     it.each(imageRequests)("keeps the key and model available for $path ($body)", async ({ path, body }) => {
-      const { client, providerManager, refund } = setup("apikeys", selectedModel);
+      const { client, providerManager, refund } = setup(selectedModel);
       const fetchMock = stubFetch(imageRejection, okResponse());
       const response = await client.routeRequest({
         path, method: "POST", baseUrl, mintUrl, modelId: model.id, headers: {},
@@ -338,7 +301,7 @@ describe("upstream request errors keep the key, fail over, and aggregate at exha
     });
 
     it("preserves the upstream diagnostic when every node rejects the image", async () => {
-      const { client, providerManager, refund } = setup("apikeys", selectedModel);
+      const { client, providerManager, refund } = setup(selectedModel);
       const fetchMock = stubFetch(imageRejection);
       const response = await client.routeRequest({
         ...imageRequests[0], method: "POST", baseUrl, mintUrl, modelId: model.id,
@@ -359,7 +322,7 @@ describe("upstream request errors keep the key, fail over, and aggregate at exha
     { scenario: "a plain-text request", selectedModel: withModalities(["text"]), body: { messages: [{ role: "user", content: "hi" }] } },
     { scenario: "an image request with advertised image support", selectedModel: withModalities(["text", "image"]), body: imageRequests[0].body },
   ])("still refunds and cools down on a 404 for $scenario", async ({ selectedModel, body }) => {
-    const { client, providerManager, refund } = setup("apikeys", selectedModel);
+    const { client, providerManager, refund } = setup(selectedModel);
     const fetchMock = stubFetch(imageRejection, okResponse());
     const response = await client.routeRequest({
       path: "/v1/messages", method: "POST", baseUrl, mintUrl, modelId: model.id,
@@ -388,86 +351,6 @@ describe("upstream request errors keep the key, fail over, and aggregate at exha
     expect(body.error.errors).toHaveLength(1);
     expect(body.error.errors[0].providers).toEqual([baseUrl, nextUrl]);
     expect(body.error.errors[0].message).toContain("web_search_options");
-  });
-
-  it.each([400, 422])("recovers X-Cashu refunds on %i at exhaustion", async (status) => {
-    const { client, providerManager, spend, refund, removeXcashuToken, finalize } = setup("xcashu");
-    providerManager.findNextBestProvider.mockReturnValue(null);
-    const receive = vi.spyOn(client.getCashuSpender(), "receiveToken").mockResolvedValue({ success: true, amount: 100, unit: "sat" });
-    const fetchMock = stubFetch({ status, statusText: "Rejected", body: webSearchOptionsBody, headers: { "x-cashu": "cashu-refund" } });
-
-    const response = await routeRequest(client);
-
-    expect(receive).toHaveBeenCalledExactlyOnceWith("cashu-refund");
-    expect(removeXcashuToken).toHaveBeenCalledExactlyOnceWith(baseUrl, "cashu-original");
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(spend).toHaveBeenCalledTimes(1);
-    expect(refund).not.toHaveBeenCalled();
-    expect(providerManager.markFailed).not.toHaveBeenCalled();
-    expect(providerManager.findNextBestProvider).toHaveBeenCalled();
-    expect(finalize).not.toHaveBeenCalled();
-    expect(response.status).toBe(status);
-    expect((await response.json()).error.errors[0].message).toContain("web_search_options");
-  });
-
-  it("recovers an unredeemed original X-Cashu token when no refund is returned", async () => {
-    const { client, removeXcashuToken, providerManager } = setup("xcashu");
-    providerManager.findNextBestProvider.mockReturnValue(null);
-    const receive = vi.spyOn(client.getCashuSpender(), "receiveToken").mockResolvedValue({ success: true, amount: 100, unit: "sat" });
-    stubFetch({ status: 400, statusText: "Bad Request", body: webSearchOptionsBody });
-    await routeRequest(client);
-    expect(receive).toHaveBeenCalledExactlyOnceWith("cashu-original");
-    expect(removeXcashuToken).toHaveBeenCalledWith(baseUrl, "cashu-original");
-  });
-
-  it("preserves failed refund proofs and the original IOU for later recovery", async () => {
-    const { client, removeXcashuToken, providerManager } = setup("xcashu");
-    providerManager.findNextBestProvider.mockReturnValue(null);
-    const receive = vi.spyOn(client.getCashuSpender(), "receiveToken").mockResolvedValue({ success: false, amount: 100, unit: "sat", message: "mint unavailable" });
-    const cache = vi.spyOn(client.getCashuSpender(), "cacheReceiveToken");
-    stubFetch({ status: 400, statusText: "Bad Request", body: webSearchOptionsBody, headers: { "x-cashu": "cashu-refund" } });
-    const response = await routeRequest(client);
-    expect(receive.mock.calls).toEqual([["cashu-refund"], ["cashu-original"]]);
-    expect(cache.mock.calls.map(([token]) => token)).toEqual(["cashu-refund", "cashu-original"]);
-    expect(removeXcashuToken).not.toHaveBeenCalled();
-    expect(providerManager.findNextBestProvider).toHaveBeenCalled();
-    expect(response.status).toBe(400);
-  });
-
-  it("does not receive identical refund and original proofs twice", async () => {
-    const { client, removeXcashuToken, providerManager } = setup("xcashu");
-    providerManager.findNextBestProvider.mockReturnValue(null);
-    const receive = vi.spyOn(client.getCashuSpender(), "receiveToken").mockResolvedValue({ success: false, amount: 100, unit: "sat" });
-    vi.spyOn(client.getCashuSpender(), "cacheReceiveToken");
-    stubFetch({ status: 400, statusText: "Bad Request", body: webSearchOptionsBody, headers: { "x-cashu": "cashu-original" } });
-    await routeRequest(client);
-    expect(receive).toHaveBeenCalledExactlyOnceWith("cashu-original");
-    expect(removeXcashuToken).not.toHaveBeenCalled();
-  });
-
-  it("fails an X-Cashu unknown-path 404 over without a strike, keeping an unredeemed token", async () => {
-    const { client, removeXcashuToken, providerManager, spend } = setup("xcashu");
-    const receive = vi.spyOn(client.getCashuSpender(), "receiveToken").mockResolvedValue({ success: false, amount: 100, unit: "sat", message: "mint unavailable" });
-    const cache = vi.spyOn(client.getCashuSpender(), "cacheReceiveToken");
-    const fetchMock = stubFetch(
-      {
-        status: 404,
-        statusText: "Not Found",
-        body: JSON.stringify({ error: { type: "not_found", message: "Path '/v1/messages' not found", code: 404 } }),
-        headers: { "x-cashu": "cashu-refund" },
-      },
-      okResponse()
-    );
-
-    const response = await routeRequest(client);
-
-    expect(response.status).toBe(200);
-    expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual([`${baseUrl}v1/messages`, `${nextUrl}v1/messages`]);
-    expect(receive.mock.calls).toEqual([["cashu-refund"], ["cashu-original"]]);
-    expect(cache.mock.calls.map(([token]) => token)).toEqual(["cashu-refund", "cashu-original"]);
-    expect(removeXcashuToken).not.toHaveBeenCalled();
-    expect(spend).toHaveBeenCalledTimes(2);
-    expect(providerManager.markFailed).not.toHaveBeenCalled();
   });
 
   it("does not inspect or finalize a passthrough event-stream error", async () => {

@@ -4,9 +4,8 @@ import { RoutstrClient } from "../../client/RoutstrClient";
 const selector = "url=https%3A%2F%2Fopenrouter.ai%2Fapi%2Fv1&model-id=glm-5.3-flash&endpoint=z-ai%2Ffp8";
 
 // Run real request preparation up to the transport boundary, without wallet spend.
-async function prepare(headers: Record<string, string>, mode = "xcashu") {
+async function prepare(headers: Record<string, string>) {
   const client = Object.create(RoutstrClient.prototype) as any;
-  client.mode = mode;
   // Object.create skips the constructor, so instance fields are missing;
   // the proactive-topup path reads this map unconditionally.
   client._inflightTopups = new Map();
@@ -39,20 +38,19 @@ describe("routed request header allowlist", () => {
       const request = await prepare({ [name]: selector });
       expect(request.baseHeaders["x-routstr-model-path"]).toBe(selector);
       expect(new Headers(request.headers).get("x-routstr-model-path")).toBe(selector);
-      expect(new Headers(request.headers).get("x-cashu")).toBe("sdk-payment");
+      expect(new Headers(request.headers).get("authorization")).toBe("Bearer sdk-payment");
     },
   );
 
-  it.each(["xcashu", "apikeys"])("does not forward client credentials or arbitrary headers in %s mode", async (mode) => {
+  it("does not forward client credentials or arbitrary headers", async () => {
     const request = await prepare({
       "x-routstr-model-path": selector,
       Authorization: "Bearer client-secret", authorization: "Bearer another-secret",
       "X-Cashu": "client-token", cookie: "session=private", host: "localhost:8008",
       "x-routstr-provider": "https://other.example/", "x-custom": "private",
-    }, mode);
+    });
     expect(request.baseHeaders).toEqual({ "Content-Type": "application/json", "x-routstr-model-path": selector });
-    expect(new Headers(request.headers).get(mode === "xcashu" ? "x-cashu" : "authorization"))
-      .toBe(mode === "xcashu" ? "sdk-payment" : "Bearer sdk-payment");
+    expect(new Headers(request.headers).get("authorization")).toBe("Bearer sdk-payment");
     expect(JSON.stringify(request.headers)).not.toMatch(/client-secret|another-secret|client-token|session=private|other\.example|x-custom/);
   });
 
@@ -124,7 +122,6 @@ describe("forwarded inference header values", () => {
 
   it("names the dropped header in a warning", async () => {
     const client = Object.create(RoutstrClient.prototype) as any;
-    client.mode = "xcashu";
     client._inflightTopups = new Map();
     client._checkBalance = vi.fn().mockResolvedValue(undefined);
     client.debugLevel = "WARN";

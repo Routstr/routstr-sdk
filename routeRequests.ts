@@ -7,7 +7,7 @@ import { beginRequestLifecycle, shouldTrackRequestLifecycle, type RequestLifecyc
  * provider based on model pricing, with automatic Cashu token handling.
  */
 
-import { ConfidentialError } from "./client/confidential/errors";
+import { confidentialErrorCode } from "./client/confidential/errors";
 import type { ConfidentialRequestOptions } from "./client/confidential/transport";
 import type { Model, Message, SdkLogger } from "./core/types";
 import type { DiscoveryAdapter } from "./discovery/interfaces";
@@ -22,6 +22,7 @@ import {
   type RoutstrResponse,
   type DebugLevel,
   type RequestResponseLogSink,
+  type RoutstrClientMode,
 } from "./client/RoutstrClient";
 import type { UsageTrackingDriver } from "./storage/usageTracking";
 import type { SdkStore } from "./storage/store";
@@ -30,7 +31,7 @@ import {
   type ResolveContextInput,
   type ResolvedContext,
 } from "./client/resolveRequestContext";
-import { InsufficientBalanceError } from "./core/errors";
+import { isInsufficientBalanceError } from "./core/errors";
 import type { InferenceDeadlines } from "./client/deadlines";
 import { MODEL_PATH_HEADER } from "./utils/modelPaths";
 
@@ -42,6 +43,7 @@ export type { ResolveContextInput, ResolvedContext };
  * Options for routeRequests function
  */
 export interface RouteRequestOptions {
+  sessionId?: string;
   requestLifecycleDriver?: RequestLifecycleDriver;
   lifecycle?: RequestLifecycleContext;
   /** Optional: abort the in-flight request and stream consumption. */
@@ -108,8 +110,8 @@ export interface RouteRequestOptions {
   modelManager?: ModelManager;
   /** Optional: set RoutstrClient debug level */
   debugLevel?: DebugLevel;
-  /** Optional: client mode (xcashu or apikeys) */
-  mode?: "xcashu" | "apikeys";
+  /** @deprecated Only `"apikeys"` is accepted. */
+  mode?: RoutstrClientMode;
   /** Optional: explicit usage tracking driver */
   usageTrackingDriver?: UsageTrackingDriver;
   /** Optional: explicit SDK store (for using correct DB path) */
@@ -145,8 +147,12 @@ export interface RouteRequestResult {
   };
 }
 
-async function resolveRouteRequestContext(options: RouteRequestOptions): Promise<{
+async function resolveRouteRequestContext(
+  options: RouteRequestOptions,
+  startedOperation?: ResolvedContext["operation"],
+): Promise<{
   client: RoutstrClient;
+  operation: ResolvedContext["operation"];
   baseUrl: string;
   mintUrl: string;
   path: string;
@@ -184,7 +190,7 @@ async function resolveRouteRequestContext(options: RouteRequestOptions): Promise
   // path") and returns the selector to pin; every other model — and every
   // request whose caller pinned its own path — resolves exactly as before.
   const {
-    client: resolvedClient,
+    client: resolvedClient, operation,
     baseUrl,
     mintUrl,
     selectedModel,
@@ -214,7 +220,7 @@ async function resolveRouteRequestContext(options: RouteRequestOptions): Promise
       logger,
       requestResponseLogSink,
       client: options.client,
-    });
+    }, startedOperation);
 
   const client = resolvedClient;
 
@@ -243,7 +249,7 @@ async function resolveRouteRequestContext(options: RouteRequestOptions): Promise
   }
 
   return {
-    client,
+    client, operation,
     baseUrl,
     mintUrl,
     path,
@@ -268,13 +274,14 @@ async function resolveRouteRequestContext(options: RouteRequestOptions): Promise
 export async function routeRequests(
   options: RouteRequestOptions
 ): Promise<RoutstrResponse> {
+  const startedOperation = options.client?.beginEnclavaOperation?.();
   const lifecycle = options.lifecycle ?? (options.trackLifecycle !== false && shouldTrackRequestLifecycle("POST", options.path ?? "/v1/chat/completions")
     ? await beginRequestLifecycle({ driver: options.requestLifecycleDriver ?? options.client?.getRequestLifecycleDriver(), method: "POST", path: options.path ?? "/v1/chat/completions", modelId: options.modelId, stream: extractStream(options.requestBody), mode: options.mode, logger: options.logger })
     : undefined);
   try {
     await lifecycle?.updateRequest({ modelId: options.modelId, stream: extractStream(options.requestBody) });
     const {
-      client,
+      client, operation,
       baseUrl,
       mintUrl,
       path,
@@ -283,9 +290,10 @@ export async function routeRequests(
       proxiedBody,
       modelPath,
       pinnedProvider,
-    } = await awaitWithAbort(resolveRouteRequestContext(options), options.signal);
+    } = await awaitWithAbort(resolveRouteRequestContext(options, startedOperation), options.signal);
 
     const response = await client.routeRequest({
+      sessionId: options.sessionId, logger: options.logger,
       lifecycle,
       requestLifecycleDriver: options.requestLifecycleDriver,
       trackLifecycle: options.trackLifecycle,
@@ -310,7 +318,7 @@ export async function routeRequests(
             satsPricing: modelPath.satsPricing,
           }
         : undefined,
-    });
+    }, operation);
 
     // A proxy caller forwards the node's own envelope (status + headers + body)
     // verbatim. `client.routeRequest` has already recovered, failed over, or
@@ -323,9 +331,10 @@ export async function routeRequests(
   } catch (error) {
     await lifecycle?.finish({ outcome: options.signal?.aborted || (error instanceof Error && error.name === "AbortError") ? "aborted" : "failed", errorType: error instanceof Error ? error.name : "Error" });
     if (error instanceof Error && lifecycle) Object.assign(error, { requestId: lifecycle.requestId });
-    // Preserve typed SDK errors so callers (e.g. routstrd) can instanceof-check
-    // them and map to the correct HTTP status (e.g. 402 for InsufficientBalanceError).
-    if (error instanceof InsufficientBalanceError || error instanceof ConfidentialError) {
+    // Consumers should use the branded predicates: bundles contain separate class copies.
+    // A confidential error is read by shape: the transport that threw it may
+    // come from another entrypoint's bundle.
+    if (isInsufficientBalanceError(error) || confidentialErrorCode(error) !== undefined) {
       throw error;
     }
 

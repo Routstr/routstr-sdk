@@ -32,8 +32,6 @@ function prepared(response: Response) {
     response,
     tokenUsed: "secret",
     baseUrlUsed: params.baseUrl,
-    tokenBalanceInSats: 1,
-    tokenBalanceUnknown: false,
     modelId: "model",
     usagePromise: Promise.resolve({}),
   };
@@ -384,7 +382,9 @@ describe("preflight and usage lifecycle", () => {
     const driver = createMemoryRequestLifecycleDriver();
     const c = client();
     c.requestLifecycleDriver = driver;
-    c._prepareRoutedRequest = vi.fn(async () => {
+    c.providerManager = { getModelForProvider: vi.fn(async () => null) };
+    c._checkBalance = vi.fn(async () => {});
+    c._spendToken = vi.fn(async () => {
       throw new ProviderMintBalanceError(100, 200, params.baseUrl, [
         params.mintUrl,
       ]);
@@ -424,7 +424,7 @@ describe("preflight and usage lifecycle", () => {
       response,
       modelId: "model",
       satsSpent: 2,
-      requestId,
+      lifecycleRequestId: requestId,
     });
     expect(entries[0]).toMatchObject({
       id: requestId,

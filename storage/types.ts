@@ -40,13 +40,9 @@ export interface SdkStorageState {
     validityDate?: number;
     createdAt: number;
   }>;
-  xcashuTokens: Record<string, Array<{
-    baseUrl: string;
-    token: string;
-    createdAt: number;
-    tryCount: number;
-  }>>;
+  xcashuTokens: Record<string, import("../wallet/interfaces").XCashuTokenEntry[]>;
   modelIdMappingsEvent: import("applesauce-core/helpers").NostrEvent | null;
+  modelPathWhitelistEvents: import("../discovery/interfaces").ModelPathWhitelistEvents | null;
   modelPathWhitelistEvent: import("applesauce-core/helpers").NostrEvent | null;
   modelIdMappings: import("../core/modelMappings").ModelIdMappings | null;
   modelPathWhitelist: import("../core/modelPathWhitelist").ModelPathWhitelist | null;
@@ -84,5 +80,6 @@ export interface SdkStorageState {
     modelPath?: string;
     timestamp: number;
     cooldownUntil?: number;
+    transportFailure?: true;
   }>;
 }
