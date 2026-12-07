@@ -411,7 +411,7 @@ describe("http 2: the offer's h2 block", () => {
     const h2 = offer.h2;
     const first = signedOffer({ http: ["2", "1.1"], h2 });
     const a = verifyConfidentialOffer(first.offer, policy(first.pubHex));
-    const repriced = signedOffer({ http: ["2", "1.1"], h2, price_list: { cheap: { in: 1100, cached_in: 1100, out: 1200 } }, session_fee_msat: 5 });
+    const repriced = signedOffer({ http: ["2", "1.1"], h2, price_list: { cheap: { in: 1100, cached_in: 1100, out: 1200 } }, session_fee_msat: 5, abandon_fee_msat: 5 });
     const b = verifyConfidentialOffer(repriced.offer, policy(repriced.pubHex));
     expect(a.sig).not.toBe(b.sig);
     expect(connectionTerms(b)).toBe(connectionTerms(a));

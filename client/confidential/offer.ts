@@ -438,6 +438,16 @@ export function validateOfferShape(offer: unknown): asserts offer is Confidentia
   ) {
     throw new OfferMalformedError("offer.abandon_fee_msat is not a non-negative integer");
   }
+  // The abandon fee is never below the session fee (PROTOCOL-V3.md §12.1,
+  // §12.8): the money rules, the request-outcome ceilings and the receipt
+  // checks rely on it, so an offer that breaks it is refused before any setup.
+  const sessionFee = offer.session_fee_msat ?? 0;
+  const abandonFee = offer.abandon_fee_msat ?? 0;
+  if (abandonFee < sessionFee) {
+    throw new OfferMalformedError(
+      `offer.abandon_fee_msat ${abandonFee} is below offer.session_fee_msat ${sessionFee}`,
+    );
+  }
   if (
     offer.rate_surcharge_pct !== undefined &&
     (typeof offer.rate_surcharge_pct !== "number" ||
