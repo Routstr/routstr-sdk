@@ -90,10 +90,12 @@ describe("model path policy contract", () => {
   it("matches normalized identities but returns advertised bytes and per-route metadata", () => {
     const selector = "url=HTTPS%3A%2F%2FEXAMPLE.COM%3A443&model-id=native&provider-id=legacy";
     const node = { data: [{ id: "native", alias_ids: ["canonical"], paths: [
-      { path: selector, model: { sats_pricing: { completion: 2, max_cost: 50 } } },
+      { path: selector, model: { sats_pricing: { completion: 2, max_cost: 50 }, context_length: 8192,
+        top_provider: { context_length: 8192, max_completion_tokens: 1024 } } },
     ] }], updatedAt: null };
     expect(resolveModelPathSelectors(node, "canonical", [{ url: "https://example.com/" }], {}))
-      .toEqual({ selectors: [selector], satsPricing: [{ completion: 2, max_cost: 50 }] });
+      .toEqual({ selectors: [selector], satsPricing: [{ completion: 2, max_cost: 50 }],
+        limits: [{ context_length: 8192, top_provider: { context_length: 8192, max_completion_tokens: 1024 } }] });
     expect(resolveModelPathSelectors(node, "canonical", [{ url: "https://other.example/" }], {})?.selectors).toEqual([null]);
   });
 });

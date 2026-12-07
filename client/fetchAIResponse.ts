@@ -329,7 +329,7 @@ export async function fetchAIResponse(
       signal: options.abortSignal,
       pinnedProvider,
       autoModelPath: modelPath
-        ? { selector: modelPath.selector, satsPricing: modelPath.satsPricing }
+        ? { selector: modelPath.selector, satsPricing: modelPath.satsPricing, limits: modelPath.limits }
         : undefined,
     }, operation);
 

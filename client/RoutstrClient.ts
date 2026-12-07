@@ -47,7 +47,7 @@ import { CashuSpender } from "../wallet/CashuSpender";
 import { BalanceManager, ProviderTopUpUnresolvedError, isProviderTopUpUnresolvedError } from "../wallet/BalanceManager";
 import { ProviderManager, completionCapFromBody } from "./ProviderManager";
 import { MODEL_PATH_HEADER, canonicalModelPath, modelPathCandidateKey, selectorModelId } from "../utils/modelPaths";
-import type { ModelPathSatsPricing } from "../utils/modelPaths";
+import type { ModelPathLimits, ModelPathSatsPricing } from "../utils/modelPaths";
 import {
   ProviderError,
   FailoverError,
@@ -370,14 +370,15 @@ async function awaitUntilDeadline<T>(
 }
 
 /**
- * An SDK-pinned x-routstr-model-path selector and the per-route pricing the
- * node advertised for it. Marks the request as auto-pinned (failover may
- * re-resolve a selector on the next model-path node); caller-supplied
- * selectors never fail over.
+ * An SDK-pinned x-routstr-model-path selector and the per-route pricing and
+ * limits the node advertised for it. Marks the request as auto-pinned
+ * (failover may re-resolve a selector on the next model-path node);
+ * caller-supplied selectors never fail over.
  */
 export interface ModelPathPin {
   selector: string;
   satsPricing?: ModelPathSatsPricing;
+  limits?: ModelPathLimits;
 }
 
 export interface RoutstrResponse extends Response {
@@ -1114,6 +1115,7 @@ export class RoutstrClient {
             autoModelPath: {
               selector: nextSelector,
               satsPricing: next.satsPricing ?? undefined,
+              limits: next.limits,
             },
           };
           continue;
@@ -1212,7 +1214,8 @@ export class RoutstrClient {
           requestMessages,
           requestMaxTokens,
           requestBodyForPricing,
-          params.autoModelPath?.satsPricing
+          params.autoModelPath?.satsPricing,
+          params.autoModelPath?.limits
         );
       }
     }
@@ -2989,6 +2992,7 @@ export class RoutstrClient {
     let nextProvider: string | null;
     let nextModelPathSelector: string | undefined;
     let nextModelPathPricing: ModelPathSatsPricing | undefined;
+    let nextModelPathLimits: ModelPathLimits | undefined;
     let nextTriedModelPaths: string[] | undefined;
     // Set when an auto-pinned request fails over to a provider outside the
     // model-path ranking: the retry must carry no selector, since a node
@@ -3042,6 +3046,7 @@ export class RoutstrClient {
         nextProvider = next?.baseUrl ?? null;
         nextModelPathSelector = next?.selector;
         nextModelPathPricing = next?.satsPricing ?? undefined;
+        nextModelPathLimits = next?.limits;
         if (nextProvider) {
           this._log(params.logger,
             "DEBUG",
@@ -3067,6 +3072,7 @@ export class RoutstrClient {
           }
           nextModelPathSelector = undefined;
           nextModelPathPricing = undefined;
+          nextModelPathLimits = undefined;
           if (nextProvider) {
             dropModelPathPin = true;
             this._log(params.logger,
@@ -3138,7 +3144,8 @@ export class RoutstrClient {
             body && typeof body === "object"
               ? (body as Record<string, unknown>)
               : undefined,
-            nextModelPathPricing
+            nextModelPathPricing,
+            nextModelPathLimits
           );
 
         if (params.tinfoilEnabled) {
@@ -3203,6 +3210,7 @@ export class RoutstrClient {
               nextProvider = next?.baseUrl ?? null;
               nextModelPathSelector = next?.selector;
               nextModelPathPricing = next?.satsPricing ?? undefined;
+              nextModelPathLimits = next?.limits;
               nextTriedModelPaths = [...tried];
               if (!nextProvider) {
                 // Same degradation as above: no fundable model-path route
@@ -3219,6 +3227,7 @@ export class RoutstrClient {
                 }
                 nextModelPathSelector = undefined;
                 nextModelPathPricing = undefined;
+                nextModelPathLimits = undefined;
                 dropModelPathPin = nextProvider !== null;
               } else {
                 dropModelPathPin = false;
@@ -3321,6 +3330,7 @@ export class RoutstrClient {
               ? {
                   selector: nextModelPathSelector,
                   satsPricing: nextModelPathPricing,
+                  limits: nextModelPathLimits,
                 }
               : undefined,
           headers: this._withAuthAndTinfoilHeaders(

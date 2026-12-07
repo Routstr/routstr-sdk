@@ -60,6 +60,23 @@ export interface NodeModelPathMetadata {
   sats_pricing?: ModelPathSatsPricing;
   context_length?: number;
   max_completion_tokens?: number | null;
+  /** Present on direct routes, whose metadata is the upstream's own model. */
+  top_provider?: ModelPathLimits["top_provider"];
+}
+
+/**
+ * The limits a node sizes a pinned route's deposit gate with: routstr-core's
+ * apply_model_path_pricing rebuilds an OpenRouter endpoint route from that
+ * endpoint's own context_length / max_completion_tokens, and a direct route
+ * is gated as the pinned upstream's own model. Overlaid on the catalog model
+ * together with the route's sats_pricing.
+ */
+export interface ModelPathLimits {
+  context_length?: number;
+  top_provider: {
+    context_length: number | null;
+    max_completion_tokens: number | null;
+  } | null;
 }
 
 /**
@@ -217,7 +234,39 @@ function parsePathMetadata(raw: unknown): NodeModelPathMetadata | undefined {
     metadata.max_completion_tokens =
       record.max_completion_tokens as number | null;
   }
+  const top = record.top_provider;
+  if (top === null) {
+    metadata.top_provider = null;
+  } else if (top && typeof top === "object") {
+    const { context_length, max_completion_tokens } = top as Record<string, unknown>;
+    metadata.top_provider = {
+      context_length: typeof context_length === "number" ? context_length : null,
+      max_completion_tokens:
+        typeof max_completion_tokens === "number" ? max_completion_tokens : null,
+    };
+  }
   return Object.keys(metadata).length > 0 ? metadata : undefined;
+}
+
+/** What a node gates a request pinned to `path` with; null keeps the catalog's. */
+function modelPathLimits(
+  path: string,
+  model: NodeModelPathMetadata | undefined
+): ModelPathLimits | null {
+  if (!model) return null;
+  if (parseSelector(path)?.endpoint) {
+    const { context_length: cl, max_completion_tokens: mct } = model;
+    if (!cl && !mct) return null;
+    return {
+      ...(cl ? { context_length: cl } : {}),
+      top_provider: { context_length: cl ?? null, max_completion_tokens: mct ?? null },
+    };
+  }
+  if (model.top_provider === undefined) return null;
+  return {
+    ...(model.context_length ? { context_length: model.context_length } : {}),
+    top_provider: model.top_provider,
+  };
 }
 
 /** Parse a selector into its fields; null when malformed or incomplete. */
@@ -354,6 +403,8 @@ export interface DeepSeekModelPathSelectors {
    * alongside selectors[i], or null when the node provides no metadata.
    */
   satsPricing: Array<NodeModelPathMetadata["sats_pricing"] | null>;
+  /** limits[i] sizes selectors[i]'s deposit gate, or null to keep the catalog's. */
+  limits: Array<ModelPathLimits | null>;
 }
 
 /**
@@ -428,6 +479,7 @@ export function resolveModelPathSelectors(
   );
   const satsPricing: Array<NodeModelPathMetadata["sats_pricing"] | null> =
     routes.map(() => null);
+  const limits: Array<ModelPathLimits | null> = routes.map(() => null);
   for (const entry of ordered) {
     for (const { path, model } of entry.paths) {
       const route = whitelistedModelPathRoute(path, routes);
@@ -436,10 +488,11 @@ export function resolveModelPathSelectors(
       if (index >= 0 && selectors[index] === null) {
         selectors[index] = path;
         satsPricing[index] = model?.sats_pricing ?? null;
+        limits[index] = modelPathLimits(path, model);
       }
     }
   }
-  return { selectors, satsPricing };
+  return { selectors, satsPricing, limits };
 }
 
 
