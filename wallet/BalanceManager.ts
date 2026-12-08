@@ -26,6 +26,7 @@ import {
   guardedProviderFetch,
   ProviderDeadlineError,
   ProviderPrewriteError,
+  isProviderDeadlineError,
   isProviderPrewriteError,
   type ProviderFetch,
 } from "../client/ProviderFetch";
@@ -294,6 +295,20 @@ export interface BalanceState {
 const walletSendQueues = new WeakMap<WalletAdapter, Promise<unknown>>();
 
 const RATE_LIMITED_MINT_SKIP_MS = 60_000;
+/**
+ * How long a mint is deprioritised after a top-up POST to a provider that
+ * accepts it produced no answer at all.
+ *
+ * A structured `mint_rate_limited` arrives with the provider's own verdict and
+ * a `retry-after`. A hang carries no verdict: the provider had to redeem this
+ * token at that mint before crediting anything, so an unanswered deposit is
+ * evidence about the mint at least as often as about the provider, but it is
+ * evidence, not proof. The window therefore matches the rate-limit one instead
+ * of being longer: enough to stop re-picking the mint on the next attempt,
+ * short enough that a wrong guess cannot strand a provider that accepts only
+ * that mint for more than a minute.
+ */
+const UNRESPONSIVE_MINT_SKIP_MS = 60_000;
 const rateLimitedMints = new WeakMap<WalletAdapter, Map<string, number>>();
 
 function runWalletSend<T>(
@@ -1468,12 +1483,21 @@ export class BalanceManager {
           throw new ProviderTopUpUnresolvedError(baseUrl, requestId, topUpResult.parsedError);
         }
 
+        // A mint the provider explicitly rate-limits, or one that produced no
+        // answer at all, must not be the first choice next time. The entry is
+        // keyed per provider because funding is; a global key would also be
+        // defensible, since the mint is the shared resource and every provider
+        // redeems from the same one.
         if (
           tokenResult.selectedMintUrl &&
-          topUpResult.parsedError?.type === CoreErrorType.MINT_RATE_LIMITED
+          (topUpResult.parsedError?.type === CoreErrorType.MINT_RATE_LIMITED || topUpResult.timedOut)
         ) {
           const skip = rateLimitedMints.get(this.walletAdapter) ?? new Map();
-          const skipMs = topUpResult.retryAfterSeconds ? topUpResult.retryAfterSeconds * 1000 : RATE_LIMITED_MINT_SKIP_MS;
+          const skipMs = topUpResult.timedOut
+            ? UNRESPONSIVE_MINT_SKIP_MS
+            : topUpResult.retryAfterSeconds
+              ? topUpResult.retryAfterSeconds * 1000
+              : RATE_LIMITED_MINT_SKIP_MS;
           skip.set(`${baseUrl}|${tokenResult.selectedMintUrl}`, Date.now() + skipMs);
           rateLimitedMints.set(this.walletAdapter, skip);
         }
@@ -1486,11 +1510,22 @@ export class BalanceManager {
         // could double-charge, even with a different provider. Keep the
         // exclusion local to this topup operation; fee/amount and unknown mint
         // errors do not qualify.
+        //
+        // A wallet-deadline timeout belongs here even though it carries no
+        // envelope: the provider had to redeem this token at that mint before
+        // it could credit anything, so an unanswered deposit is evidence about
+        // the mint at least as often as about the provider. Retrying with the
+        // token replaced is also the only way to distinguish the two, and it is
+        // still gated on the recovery above: never mint a second token while
+        // this one may be in flight.
+        const mintWorthReplacing =
+          topUpResult.timedOut === true ||
+          (topUpResult.parsedError !== undefined &&
+            shouldFailoverToAnotherMint(topUpResult.parsedError));
         if (
           recoveredToken &&
           tokenResult.selectedMintUrl &&
-          topUpResult.parsedError &&
-          shouldFailoverToAnotherMint(topUpResult.parsedError) &&
+          mintWorthReplacing &&
           !excludeMints.includes(tokenResult.selectedMintUrl)
         ) {
           this.logger.warn(
@@ -1975,6 +2010,12 @@ export class BalanceManager {
     error?: string;
     parsedError?: ParsedCoreError;
     retryAfterSeconds?: number;
+    /**
+     * The wallet deadline expired before the provider answered. There is no
+     * structured envelope to attribute: the deposit may have been received or
+     * not, which is why this is reported separately from `parsedError`.
+     */
+    timedOut?: boolean;
   }> {
     if (!baseUrl) {
       return {
@@ -2048,8 +2089,12 @@ export class BalanceManager {
     } catch (error) {
       if (isProviderPrewriteError(error)) throw error;
       this.logger.error("_postTopUp fetch error", error);
+      // A transport that ignores the abort surfaces the runtime's own
+      // TimeoutError, so accept both spellings of "no answer in time".
+      const timedOut =
+        isProviderDeadlineError(error) || (error as Error | undefined)?.name === "TimeoutError";
 
-      if (error instanceof Error) return { success: false, requestId, error: error.message };
+      if (error instanceof Error) return { success: false, requestId, timedOut, error: error.message };
 
       return {
         success: false,

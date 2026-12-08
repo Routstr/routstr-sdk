@@ -60,6 +60,27 @@
   (`all_spent` | `none_spent` | `mixed` | `unknown`).
 - A `settled_cleanup_pending` row still needs only the local cleanup and makes
   no network calls.
+### A top-up that never answers retries with another mint
+
+- A provider that accepts the deposit and then says nothing for the full 30 s
+  wallet deadline now counts as a mint worth replacing. `_postTopUp` reports
+  `timedOut`, and the same-provider retry that already existed for
+  untrusted/foreign/rate-limited mints also covers it. A hang carried no
+  envelope, so `shouldFailoverToAnotherMint` could never see it and the
+  operation gave up on the first attempt.
+- Still gated on reclaiming the token. A failed recovery means the first token
+  may be in flight, and spending a second one is the double-charge the guard
+  exists to prevent; the unresolved error is thrown instead.
+- The unanswered mint is remembered for 60 s per provider — the same window and
+  mechanism as a `mint_rate_limited` skip — so the next top-up does not walk
+  into the same hang. It is keyed by provider because the observation is made on
+  that provider's deposit path, and a provider that accepts only that mint
+  remains fundable.
+- Why it matters: the provider redeems the token at the mint inside its handler,
+  so a mint that is slow for the provider hangs every provider that accepts it.
+  Observed in the field: a 30 s hang while the wallet's own swap at that mint
+  took 16 ms.
+
 
 ## 0.6.1
 

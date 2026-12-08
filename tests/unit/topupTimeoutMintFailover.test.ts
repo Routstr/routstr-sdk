@@ -1,0 +1,185 @@
+/**
+ * A top-up POST that never answers is the case the mint fallback could not
+ * reach: `shouldFailoverToAnotherMint` needs a parsed envelope, and a hang has
+ * none, so the operation gave up instead of trying another mint.
+ *
+ * Field evidence: a provider answered nothing for the full 30 s wallet
+ * deadline while our own swap at that mint took 16 ms. The provider redeems the
+ * token at the mint inside its handler, so a mint that is slow for the provider
+ * hangs every provider that accepts it — and the next attempt picked the same
+ * mint again.
+ *
+ * These tests drive `topUp` with the real mint selection and stub only the two
+ * side effects that need a network: the POST and the reclaim.
+ */
+
+import { describe, expect, it, vi } from "vitest";
+import { BalanceManager, ProviderTopUpUnresolvedError } from "../../wallet/BalanceManager";
+import { ProviderDeadlineError } from "../../client/ProviderFetch";
+import type { DiscoveryAdapter } from "../../discovery/interfaces";
+import type { StorageAdapter, WalletAdapter } from "../../wallet/interfaces";
+
+const PROVIDER = "https://provider.example.com/";
+const OTHER_PROVIDER = "https://other.example.com/";
+const MINT_A = "https://mint-a.example.com";
+const MINT_B = "https://mint-b.example.com";
+
+/**
+ * Per-test storage: the recovery ledger and the top-up guard are keyed by the
+ * storage object, so a shared instance would carry one test's guarded row into
+ * the next.
+ */
+function createStorage(): StorageAdapter {
+  return {
+    getApiKey: () => null,
+    getApiKeyDistribution: () => [],
+    getXcashuTokens: () => ({}),
+    addXcashuToken: () => {},
+    removeXcashuToken: () => {},
+    getAllApiKeys: () => [],
+    flush: async () => {},
+  } as unknown as StorageAdapter;
+}
+
+const discovery = {
+  getCachedMints: () => ({ [PROVIDER]: [MINT_A, MINT_B], [OTHER_PROVIDER]: [MINT_A] }),
+} as unknown as DiscoveryAdapter;
+
+function wallet() {
+  return {
+    getBalances: async () => ({ [MINT_A]: 100, [MINT_B]: 100 }),
+    getMintUnits: () => ({ [MINT_A]: "sat", [MINT_B]: "sat" }),
+    sendToken: vi.fn(async (mint: string) => `token:${mint}`),
+  } as unknown as WalletAdapter;
+}
+
+const timeout = {
+  success: false,
+  timedOut: true,
+  error: "Request timed out after 30 seconds",
+};
+
+describe("top-up timeout: mint failover", () => {
+  it("reports a wallet deadline as timedOut instead of an unattributed error", async () => {
+    // The classification the retry below depends on: a deadline must be
+    // distinguishable from a structured refusal, which carries `parsedError`.
+    const providerFetch = () => async () => {
+      throw new ProviderDeadlineError("Request timed out after 30 seconds");
+    };
+    const manager = new BalanceManager(
+      wallet(),
+      createStorage(),
+      discovery,
+      undefined,
+      undefined,
+      providerFetch as any
+    );
+
+    const result = await (manager as any)._postTopUp(PROVIDER, "api-key", "token:x", "off");
+
+    expect(result).toMatchObject({ success: false, timedOut: true });
+    expect(result.parsedError).toBeUndefined();
+  });
+
+  it("retries the same provider with another mint once the token is reclaimed", async () => {
+    const w = wallet();
+    const manager = new BalanceManager(w, createStorage(), discovery);
+    const createTokenSpy = vi
+      .spyOn(manager, "createProviderToken")
+      .mockResolvedValueOnce({ success: true, token: "token-a", selectedMintUrl: MINT_A })
+      .mockResolvedValueOnce({ success: true, token: "token-b", selectedMintUrl: MINT_B });
+    vi.spyOn(manager as any, "_recoverFailedTopUp").mockResolvedValue(true);
+    const postSpy = vi
+      .spyOn(manager as any, "_postTopUp")
+      .mockResolvedValueOnce(timeout)
+      .mockResolvedValueOnce({ success: true, requestId: "req-2" });
+
+    const result = await manager.topUp({
+      mintUrl: MINT_A,
+      baseUrl: PROVIDER,
+      amount: 10,
+      token: "api-key",
+    });
+
+    expect(result.success).toBe(true);
+    expect(postSpy).toHaveBeenCalledTimes(2);
+    expect(postSpy.mock.calls[1]![2]).toBe("token-b");
+    // The failed mint is excluded for this operation, so the retry cannot mint
+    // from it again.
+    expect(createTokenSpy).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({ mintUrl: MINT_A, excludeMints: [MINT_A] }),
+      true
+    );
+  });
+
+  it("does not mint a second token when the first could not be reclaimed", async () => {
+    const manager = new BalanceManager(wallet(), createStorage(), discovery);
+    const createTokenSpy = vi
+      .spyOn(manager, "createProviderToken")
+      .mockResolvedValue({ success: true, token: "token-a", selectedMintUrl: MINT_A });
+    vi.spyOn(manager as any, "_recoverFailedTopUp").mockResolvedValue(false);
+    vi.spyOn(manager as any, "_postTopUp").mockResolvedValue(timeout);
+
+    await expect(
+      manager.topUp({ mintUrl: MINT_A, baseUrl: PROVIDER, amount: 10, token: "api-key" })
+    ).rejects.toBeInstanceOf(ProviderTopUpUnresolvedError);
+
+    // The recovery gate: the first token may still be in flight, so spending a
+    // second one is exactly the double-charge the guard exists to prevent.
+    expect(createTokenSpy).toHaveBeenCalledOnce();
+  });
+
+  it("stops selecting the unanswered mint on the next top-up", async () => {
+    const manager = new BalanceManager(wallet(), createStorage(), discovery);
+    const postSpy = vi
+      .spyOn(manager as any, "_postTopUp")
+      .mockResolvedValueOnce(timeout) // first attempt, from MINT_A
+      .mockResolvedValue({ success: true }); // the retry, and everything after
+    vi.spyOn(manager as any, "_recoverFailedTopUp").mockResolvedValue(true);
+
+    const first = await manager.topUp({
+      mintUrl: MINT_A,
+      baseUrl: PROVIDER,
+      amount: 10,
+      token: "api-key",
+    });
+    expect(first.success).toBe(true);
+    expect(postSpy.mock.calls.map((call) => call[2])).toEqual(["token:" + MINT_A, "token:" + MINT_B]);
+
+    // A separate operation (new request, same wallet) must not walk into the
+    // same 30 s hang: MINT_A is remembered as unanswered for this provider.
+    const second = await manager.topUp({
+      mintUrl: MINT_A,
+      baseUrl: PROVIDER,
+      amount: 10,
+      token: "api-key",
+    });
+    expect(second.success).toBe(true);
+    expect(postSpy.mock.calls[2]![2]).toBe("token:" + MINT_B);
+  });
+
+  it("keeps the memory scoped to the provider that hung", async () => {
+    const manager = new BalanceManager(wallet(), createStorage(), discovery);
+    const postSpy = vi
+      .spyOn(manager as any, "_postTopUp")
+      .mockResolvedValueOnce(timeout)
+      .mockResolvedValue({ success: true });
+    vi.spyOn(manager as any, "_recoverFailedTopUp").mockResolvedValue(true);
+
+    await manager.topUp({ mintUrl: MINT_A, baseUrl: PROVIDER, amount: 10, token: "api-key" });
+    postSpy.mockClear();
+
+    // A different provider accepting only MINT_A must still be fundable: the
+    // hang was observed on the other provider's deposit path.
+    const other = await manager.topUp({
+      mintUrl: MINT_A,
+      baseUrl: OTHER_PROVIDER,
+      amount: 10,
+      token: "api-key",
+    });
+
+    expect(other.success).toBe(true);
+    expect(postSpy.mock.calls[0]![2]).toBe("token:" + MINT_A);
+  });
+});
