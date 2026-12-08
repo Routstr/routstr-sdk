@@ -424,14 +424,9 @@ describe("unresolved top-up failover", () => {
     expect(fetchedUrls(fetchMock).some((url) => url.startsWith(NEXT_URL))).toBe(true);
   });
 
-  it("keeps the dispatched pointer when the TEE stop lands on a later candidate", async () => {
-    // Reactive TEE exit: A deposits into doubt, B is attested and blocked.
-    // Failing closed is right; reporting B's guard instead of A's deposit is not.
+  it("keeps the dispatched pointer when the last candidate hits a reactive guard", async () => {
     const { client } = createClient((current) =>
       current === BASE_URL ? NEXT_URL : null
-    );
-    vi.spyOn(client as any, "treatAsTee").mockImplementation(
-      (baseUrl: string) => baseUrl === NEXT_URL
     );
     vi.spyOn(client.getBalanceManager(), "getTokenBalance").mockResolvedValue({
       amount: 1000,
@@ -476,14 +471,9 @@ describe("unresolved top-up failover", () => {
     });
   });
 
-  it("keeps the dispatched pointer when the TEE stop lands in the failover spend", async () => {
-    // Same precedence where the failover loop itself refuses to fund the next
-    // attested candidate: the loop already recorded A's deposit.
+  it("keeps the dispatched pointer when the last candidate is blocked during failover spend", async () => {
     const { client } = createClient((current) =>
       current === BASE_URL ? NEXT_URL : null
-    );
-    vi.spyOn(client as any, "treatAsTee").mockImplementation(
-      (baseUrl: string) => baseUrl === NEXT_URL
     );
     vi.spyOn(client.getBalanceManager(), "getTokenBalance").mockResolvedValue({
       amount: 1000,

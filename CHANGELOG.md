@@ -17,9 +17,9 @@
   for this attempt: nothing new left the wallet) or `dispatched` (a token may
   have reached the provider). Routing treats both as provider-specific; the
   operator signal does not. `isPreDispatch` exposes the same distinction.
-- Caller pins and the TEE policy still fail closed: an attested or explicitly
-  pinned request does not move to another origin because funding failed. A
-  pinned request therefore still surfaces the error.
+- Explicit caller pins stay on their origin. Otherwise failover follows the
+  caller's mode: `required` only tries eligible TEE nodes; `auto` can also
+  use an ordinary provider, even if the blocked node was attested.
 - When every candidate is blocked, the caller gets the unresolved error rather
   than a generic `FailoverError`, with the node correlation id preserved as
   `nodeRequestId` (`requestId` belongs to the lifecycle).
@@ -27,11 +27,8 @@
   A later `guard` hit or a 503 on the retry provider no longer replaces it: the
   most informative unresolved error is kept in the request's shared history
   (dispatched with a correlation id outranks dispatched without one, which
-  outranks a guard refusal). That ranking decides what a TEE stop throws and it
-  outranks a later candidate's pre-write refusal at exhaustion.
-- The TEE rule applies to the *failing candidate*, not only to the provider
-  selected first. If an attested failover target is the one blocked, the request
-  fails closed instead of moving to a later unpinned candidate in `auto` mode.
+  outranks a guard refusal). The unresolved error takes precedence over a later
+  candidate's pre-write refusal at exhaustion.
 - Lifecycle: `topup_unresolved` (with `stage`) for the reactive path, and
   `preflight_funding_failed` with reason `provider_topup_unresolved` for the
   preflight path.

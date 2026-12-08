@@ -1088,13 +1088,8 @@ export class RoutstrClient {
           : isRefundPendingKeyError(error) ? "refund_pending" : "provider_mint_balance";
         await current.lifecycle?.event("preflight_funding_failed", { reason }, { baseUrl: current.baseUrl });
         const selector = this._findModelPathHeader(current.headers ?? {});
-        // Pins and the TEE policy are caller constraints, not routing hints. A
-        // mint shortfall or a pre-write appraisal failure may still move (the
-        // next origin is attested separately); money in doubt on an attested
-        // origin fails closed, because the policy is what makes the request
-        // admissible at all.
-        if (current.pinnedProvider || (selector && !current.autoModelPath) ||
-            (isProviderTopUpUnresolvedError(error) && this.treatAsTee(current.baseUrl, current.mode))) {
+        // A caller pin fixes the origin. Otherwise rank alternatives in the caller's mode.
+        if (current.pinnedProvider || (selector && !current.autoModelPath)) {
           throw unresolvedTopUp ?? error;
         }
         attempted.add(current.baseUrl);
@@ -2626,17 +2621,8 @@ export class RoutstrClient {
           if (topupResult === undefined) {
             // Stop planning against this node's balance, skip it for the rest
             // of this request, and let funding move to a node we can fund. The
-            // unresolved row stays put; recovery clears it out of band. An
-            // attested origin is the one case that still fails closed: the
-            // policy promises where the request may go, and a silent move
-            // would break it.
+            // unresolved row stays put; recovery clears it out of band.
             const unresolved = unresolvedTopUp!;
-            if (this.treatAsTee(baseUrl, params.mode)) {
-              // Fail closed exactly as before, but never with a weaker claim
-              // than the request already holds: shared history may carry a
-              // dispatched deposit from a provider tried earlier.
-              throw keepUnresolvedTopUp(failures.topUpUnresolved, unresolved) ?? unresolved;
-            }
             this.providerManager.markFailed(baseUrl, unresolved.name);
             failures.providerWideExclusions.add(baseUrl);
             failures.topUpUnresolved = keepUnresolvedTopUp(failures.topUpUnresolved, unresolved);
@@ -3275,12 +3261,8 @@ export class RoutstrClient {
               failures.topUpUnresolved = keepUnresolvedTopUp(failures.topUpUnresolved, error);
             }
             // Neither another route on this provider nor a fresh deposit can
-            // resolve a quarantined key or a possibly-dispatched deposit. Skip
-            // the node, just as for a mint shortfall — except where the policy
-            // promised this origin: moving on would quietly place an attested
-            // request on a node the attestation never covered.
-            if (params.pinnedProvider || (pinnedModelPath && !params.autoModelPath) ||
-                (isProviderTopUpUnresolvedError(error) && this.treatAsTee(nextProvider, params.mode))) {
+            // resolve a quarantined key or a possibly-dispatched deposit.
+            if (params.pinnedProvider || (pinnedModelPath && !params.autoModelPath)) {
               // This is an exhaustion for the request even though the chain had
               // candidates left, so the same precedence applies: a deposit
               // pointer already recorded outranks this candidate's failure.
