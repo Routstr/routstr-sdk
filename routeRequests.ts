@@ -307,6 +307,7 @@ export async function routeRequests(
         ? {
             selector: modelPath.selector,
             satsPricing: modelPath.satsPricing,
+            limits: modelPath.limits,
           }
         : undefined,
     }, operation);

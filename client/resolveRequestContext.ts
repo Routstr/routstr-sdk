@@ -33,6 +33,7 @@ import {
   MODEL_PATH_HEADER,
   resolveModelPathSelectors,
   sameNodeUrl,
+  type ModelPathLimits,
   type ModelPathSatsPricing,
 } from "../utils/modelPaths";
 
@@ -121,6 +122,7 @@ export interface ResolvedContext {
   modelPath?: {
     selector: string;
     satsPricing?: ModelPathSatsPricing;
+    limits?: ModelPathLimits;
     autoPinned: true;
   };
   /**
@@ -326,6 +328,7 @@ export async function resolveRequestContext(
         modelPath = {
           selector: resolved.selectors[index]!,
           satsPricing: resolved.satsPricing[index] ?? undefined,
+          limits: resolved.limits[index] ?? undefined,
           autoPinned: true,
         };
       }
@@ -354,6 +357,7 @@ export async function resolveRequestContext(
       modelPath = {
         selector: best.selector,
         satsPricing: best.satsPricing ?? undefined,
+        limits: best.limits,
         autoPinned: true,
       };
     } else {

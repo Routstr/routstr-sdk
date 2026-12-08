@@ -29,6 +29,7 @@ import {
   MODEL_PATHS_FETCH_TIMEOUT_MS,
   modelPathCandidateKey,
   resolveModelPathSelectors,
+  type ModelPathLimits,
   type ModelPathSatsPricing,
 } from "../utils/modelPaths";
 import { withProviderDeadline } from "../discovery/providerDeadline";
@@ -73,6 +74,8 @@ export interface ModelPathRouteCandidate {
   selector: string;
   /** This route's advertised pricing (required for automatic selection). */
   satsPricing: ModelPathSatsPricing;
+  /** This route's own context and output limits, when the node advertises them. */
+  limits?: ModelPathLimits;
   model: Model;
   /** Warm-basket cost this candidate was ranked on, in sats. */
   cost: number;
@@ -1915,8 +1918,9 @@ export class ProviderManager {
               ? estimateCost(satsPricing, WARM_COST_BASKET).total
               : undefined;
           if (cost === undefined || !Number.isFinite(cost) || cost < 0) continue;
+          const limits = resolved.limits[i] ?? undefined;
           routes.push({
-            candidate: { baseUrl, selector, satsPricing, model, cost },
+            candidate: { baseUrl, selector, satsPricing, limits, model, cost },
             routeIndex: i,
           });
         }
@@ -2220,7 +2224,8 @@ export class ProviderManager {
     apiMessages: any[],
     maxTokens?: number,
     requestBody?: Record<string, unknown>,
-    pathPricing?: ModelPathSatsPricing
+    pathPricing?: ModelPathSatsPricing,
+    pathLimits?: ModelPathLimits
   ): number {
     try {
       // A pinned model path prices itself: the node advertises a full
@@ -2233,6 +2238,9 @@ export class ProviderManager {
       // allowances mis-sizes the deposit in both directions (e.g. one live
       // node: 537 sats reserved against an 804-sat gate without max_tokens,
       // 243 sats against a ~4-sat true cost with max_tokens=4000).
+      if (pathLimits) {
+        model = { ...model, ...pathLimits } as Model;
+      }
       if (pathPricing) {
         const routePricing = Object.fromEntries(
           Object.entries(pathPricing).filter(([, value]) => value !== undefined)
