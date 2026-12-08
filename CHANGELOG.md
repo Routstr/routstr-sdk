@@ -1,6 +1,29 @@
 # Changelog
 
-## Unreleased
+## 0.6.2
+
+### A pinned model path reserves against that route's own limits
+
+- The node gates a pinned route with that route's own token limits: core's
+  `apply_model_path_pricing` rebuilds an endpoint route from its endpoint's
+  `context_length` / `max_completion_tokens`, and a direct route is gated as the
+  pinned upstream's own model. `/v1/models/paths` advertises those limits next
+  to the route's `sats_pricing`; the SDK only carried the pricing, so
+  `nodeGateSats` took the prompt allowance from the catalog entry's
+  `top_provider`.
+- A route whose limits differ from the catalog's was therefore held too high or
+  too low. On one live node the SDK reserved 490 sats against a 10.8-sat gate,
+  which a small wallet cannot fund; a route with less prompt room than the
+  catalog needed 35.1 sats and the SDK held 7, costing a 402 and a top-up round
+  trip on the first try.
+- `resolveModelPathSelectors` now returns each route's `limits` beside its
+  `satsPricing`, built the way core builds them. The limits travel with the
+  pin: ranking candidates, `ModelPathPin`, the resolved request context, every
+  failover that swaps the route, and the retry.
+- `getRequiredSatsForModel` takes them as a new optional last argument and
+  overlays them on the catalog model next to the route's pricing. Nothing
+  changes for requests that are not pinned, or for routes that advertise no
+  limits.
 
 ### An unresolved top-up blocks a provider, not the request
 
