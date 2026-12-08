@@ -219,21 +219,17 @@ export interface DepositContext {
 /**
  * Whether a `request_refused` marks the connection for §12.10 row 6 (the
  * deposit released when the connection ends before another request is
- * accepted): a 5xx of the node's own reservation path. A 5xx about the
- * credential the request named is not one (a Cashu token the node cannot
- * redeem now, the wallet lock its redemption waited for, `wallet_busy`): the
- * client chose that credential, so the node may charge the deposit then. The
- * client tells them apart by what it sent: only a refusal of a request that
- * named an API key (not a Cashu token) and no `wallet_busy` marks it.
+ * accepted): a 5xx the node itself declares its own failure (`node_fault:
+ * true`: its database, the sidecar offer it could not fetch, its pricing
+ * mode). A refusal about what the request named (its credential, model or
+ * parameters) never marks it, whatever its status. The client cannot tell
+ * them apart by itself; it holds the node to its own word, so a deposit
+ * charged after such a refusal is a deviation.
  */
-export function refusalMarksNodeFailure(refused: unknown, requestAuth: unknown): boolean {
-  const m = (refused ?? {}) as { status?: unknown; detail?: unknown };
+export function refusalMarksNodeFailure(refused: unknown): boolean {
+  const m = (refused ?? {}) as { status?: unknown; node_fault?: unknown };
   const status = m.status;
-  if (!(typeof status === "number" && Number.isSafeInteger(status) && status >= 500 && status <= 599)) return false;
-  if (typeof requestAuth !== "string" || requestAuth.trim() === "" || /^cashu/i.test(requestAuth.trim())) return false;
-  const detail = m.detail as { error?: { type?: unknown }; type?: unknown } | undefined;
-  const type = detail && typeof detail === "object" ? (detail.error?.type ?? detail.type) : undefined;
-  return type !== "wallet_busy";
+  return typeof status === "number" && Number.isSafeInteger(status) && status >= 500 && status <= 599 && m.node_fault === true;
 }
 
 /**
@@ -1218,7 +1214,7 @@ export class ConfidentialConnection {
       }
       case "request_refused":
         // A 5xx of the node's own marks the connection for §12.10 row 6.
-        if (refusalMarksNodeFailure(m, this.cur?.auth)) this.refused5xx = true;
+        if (refusalMarksNodeFailure(m)) this.refused5xx = true;
         this.inbox.push(m.type, m);
         return;
       case "request_ok":
@@ -1721,15 +1717,18 @@ export class ConfidentialConnection {
     // epoch 1. This reaches the provider, but it is the node's own probe: no
     // request of ours, nothing reserved.
     this.sendText({ type: "release_head" });
-    await this.wait(["head_written"], this.timeouts.headWritten);
+    const head = await this.wait(["head_written"], this.timeouts.headWritten);
     const tHead = (this.tHeadWritten = Date.now());
+    // The node counts the first idle time from the provider's first byte, not
+    // from the head (`since_answer_ms`, PROTOCOL-V3.md §8.2): so does the pool.
+    const sinceAnswer = sinceAnswerMs(head.msg) ?? tHead - this.tSetup;
     await this.until(() => this.gotSettings, "the provider's SETTINGS", this.timeouts.settings);
     // §12.6: required before the first request; sent again when a later SETTINGS carries the parameter.
     this.sendSettingsSeen();
     this.opened = true;
     this.phaseNow = "ready";
     this.tOpen = Date.now();
-    this.tLastSettled = this.tOpen;
+    this.tLastSettled = tHead - sinceAnswer;
     this.setupBytes = this.byteCounts();
     Object.assign(this.setupTimings, {
       handshakeMs: tHs - t0,
@@ -2217,7 +2216,7 @@ export class ConfidentialConnection {
         if (err instanceof RequestRefusedError && !this.failure && this.cur === cur && !cur.accepted) {
           this.cur = undefined;
           over = true;
-          this.tLastSettled = Math.max(this.tLastSettled, this.tOpen);
+          // The node's idle time runs on: a refusal is no activity.
           this.event({ ev: "request_refused", n, status: err.status });
           this.kick();
           throw err;
@@ -3412,4 +3411,14 @@ function rejectAfter(ms: number, what: string): Promise<never> {
     const t = setTimeout(() => rej(new ConfidentialTimeoutError(`timeout waiting for ${what}`)), ms);
     (t as { unref?: () => void }).unref?.();
   });
+}
+
+/**
+ * `head_written.since_answer_ms`: how long after the provider's first byte
+ * the node wrote the head (ms; at most the 600 s a head may take). Undefined
+ * when absent or malformed: the caller then counts from the setup.
+ */
+export function sinceAnswerMs(msg: unknown): number | undefined {
+  const v = (msg as { since_answer_ms?: unknown } | null)?.since_answer_ms;
+  return typeof v === "number" && Number.isSafeInteger(v) && v >= 0 && v <= 600_000 ? v : undefined;
 }

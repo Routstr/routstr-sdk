@@ -560,7 +560,7 @@ export const REQUEST_OUTCOME_RULES: Record<string, { before: Ceiling; after: Cei
   provider_refused: { before: "session_fee", after: null },
   provider_unreachable: { before: "zero", after: null },
   sidecar_failure: { before: "zero", after: null },
-  evicted: { before: "zero", after: null },
+  evicted: { before: "abandon_fee", after: null },
   request_abandoned: { before: "abandon_fee", after: null },
   not_started: { before: "zero", after: null },
 };

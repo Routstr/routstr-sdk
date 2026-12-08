@@ -31,7 +31,7 @@
    "after": null
   },
   "evicted": {
-   "before": "zero",
+   "before": "abandon_fee",
    "after": null
   },
   "request_abandoned": {
@@ -635,7 +635,7 @@
    "match": "at most 0 msat"
   },
   {
-   "name": "evicted never costs anything",
+   "name": "evicted above the abandon fee",
    "outcome": {
     "v": 1,
     "sid": "abababababababababababababababababababababababababababababababab",
@@ -643,7 +643,7 @@
     "n": 2,
     "outcome": "charged",
     "reason": "evicted",
-    "cost_msats": 300,
+    "cost_msats": 600,
     "reserved_msats": 9000,
     "balance_msats": 1,
     "time": 1
@@ -668,7 +668,82 @@
     }
    },
    "ok": false,
-   "match": "at most 0 msat"
+   "match": "at most 500 msat"
+  },
+  {
+   "name": "evicted with no deposit keeps the abandon fee",
+   "outcome": {
+    "v": 1,
+    "sid": "abababababababababababababababababababababababababababababababab",
+    "http": "2",
+    "n": 2,
+    "outcome": "charged",
+    "reason": "evicted",
+    "cost_msats": 500,
+    "reserved_msats": 9000,
+    "balance_msats": 1,
+    "time": 1
+   },
+   "signed": true,
+   "ctx": {
+    "sid": "abababababababababababababababababababababababababababababababab",
+    "framing": "2",
+    "open": {
+     "n": 2,
+     "accepted": true,
+     "reservedMsats": 9000,
+     "bodyReleased": false,
+     "disclosed": false
+    },
+    "sessionFeeMsat": 300,
+    "abandonFeeMsat": 500,
+    "frame": {
+     "type": "closed",
+     "reason": "evicted",
+     "unused": true
+    }
+   },
+   "ok": true
+  },
+  {
+   "name": "evicted: the abandon fee beside a charged deposit",
+   "outcome": {
+    "v": 1,
+    "sid": "abababababababababababababababababababababababababababababababab",
+    "http": "2",
+    "n": 2,
+    "outcome": "charged",
+    "reason": "evicted",
+    "cost_msats": 500,
+    "reserved_msats": 9000,
+    "balance_msats": 1,
+    "time": 1
+   },
+   "signed": true,
+   "ctx": {
+    "sid": "abababababababababababababababababababababababababababababababab",
+    "framing": "2",
+    "open": {
+     "n": 2,
+     "accepted": true,
+     "reservedMsats": 9000,
+     "bodyReleased": false,
+     "disclosed": false
+    },
+    "sessionFeeMsat": 300,
+    "abandonFeeMsat": 500,
+    "frame": {
+     "type": "closed",
+     "reason": "evicted",
+     "unused": true
+    },
+    "deposit": {
+     "outcome": "charged",
+     "reason": "evicted"
+    }
+   },
+   "ok": false,
+   "match": "same frame as a charged deposit"
   },
   {
    "name": "unattested never costs anything",
