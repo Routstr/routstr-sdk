@@ -199,7 +199,7 @@ export function isRefundPendingKeyError(e: unknown): e is RefundPendingKeyError 
 // Only the preflight funding block may hand these failures to its failover
 // loop. A typed error from exhausted inference failover must not restart it.
 class PreflightFundingError extends Error {
-  constructor(readonly failure: ProviderPrewriteError | ProviderMintBalanceError | RefundPendingKeyError) {
+  constructor(readonly failure: ProviderPrewriteError | ProviderMintBalanceError | RefundPendingKeyError | ProviderTopUpUnresolvedError) {
     super("Provider funding failed before inference", { cause: failure });
   }
 }
@@ -1045,12 +1045,24 @@ export class RoutstrClient {
         throwIfFundingAborted(current.signal);
         if (!(caught instanceof PreflightFundingError)) throw caught;
         const error = caught.failure;
-        if (isProviderPrewriteError(error)) this.providerManager.markFailed(current.baseUrl, error.name);
+        // A blocked deposit does not establish that the node is down, but it
+        // does rule it out for funding, so it earns a provider-wide strike and
+        // a skip for the rest of this request.
+        if (isProviderPrewriteError(error) || isProviderTopUpUnresolvedError(error)) {
+          this.providerManager.markFailed(current.baseUrl, error.name);
+        }
         const reason = isProviderPrewriteError(error) ? "provider_prewrite"
+          : isProviderTopUpUnresolvedError(error) ? "provider_topup_unresolved"
           : isRefundPendingKeyError(error) ? "refund_pending" : "provider_mint_balance";
         await current.lifecycle?.event("preflight_funding_failed", { reason }, { baseUrl: current.baseUrl });
         const selector = this._findModelPathHeader(current.headers ?? {});
-        if (current.pinnedProvider || (selector && !current.autoModelPath)) {
+        // Pins and the TEE policy are caller constraints, not routing hints. A
+        // mint shortfall or a pre-write appraisal failure may still move (the
+        // next origin is attested separately); money in doubt on an attested
+        // origin fails closed, because the policy is what makes the request
+        // admissible at all.
+        if (current.pinnedProvider || (selector && !current.autoModelPath) ||
+            (isProviderTopUpUnresolvedError(error) && this.treatAsTee(current.baseUrl, current.mode))) {
           throw error;
         }
         attempted.add(current.baseUrl);
@@ -1342,7 +1354,7 @@ export class RoutstrClient {
         });
         return spendResult;
       } catch (error) {
-        if (isProviderPrewriteError(error) || isProviderMintBalanceError(error) || isRefundPendingKeyError(error)) {
+        if (isProviderPrewriteError(error) || isProviderMintBalanceError(error) || isRefundPendingKeyError(error) || isProviderTopUpUnresolvedError(error)) {
           throw new PreflightFundingError(error);
         }
         throw error;
@@ -2250,6 +2262,10 @@ export class RoutstrClient {
     // mint this one does not. Deferred so it surfaces (as a 402) only when
     // every provider is exhausted, never mid-failover.
     let providerMintBalance: ProviderMintBalanceError | undefined;
+    // A top-up whose outcome is unknown blocks deposits to that provider, not
+    // the request: another node can still serve it. Deferred so the honest
+    // error surfaces only when no provider is left.
+    let providerTopUpUnresolved: ProviderTopUpUnresolvedError | undefined;
     // routstr-core's own API-key balance error authorizes a top-up. It is a
     // local wallet condition, so the provider must not be cooled down for it.
     const localWalletShortfall =
@@ -2542,32 +2558,67 @@ export class RoutstrClient {
           // this key — join it instead of stacking a second deposit.
           const pendingReservations = [...(inFlightRequests.get(providerKey(baseUrl, params.token)) ?? [])];
           await params.lifecycle?.event("topup_started", undefined, { baseUrl });
-          const topupResult = await this._topUpOnce(
-            JSON.stringify([params.mode, baseUrl, params.token]),
-            (signal) =>
-              this._ensureProviderBalance({
-                mode: params.mode, signal, mintUrl, baseUrl, token: params.token,
-                requiredSats: params.requiredSats,
-                targetSats: params.requiredSats,
-                shortfallMultiplier: TOPUP_MARGIN,
-                minimumFraction: 0.21 * TOPUP_MARGIN,
-                minimumDeposit: MIN_DEPOSIT_SATS,
-              }),
-            params.signal
-          ).catch(error => {
-            if (isProviderPrewriteError(error)) return error;
-            throw error;
-          });
+          // A deposit to this provider may already be in flight. That makes the
+          // provider unfit for this request, but it must not cost the caller the
+          // response: another provider may still serve it, and the unresolved
+          // row belongs to this node alone.
+          let unresolvedTopUp: ProviderTopUpUnresolvedError | undefined;
+          let topupResult: TopUpResult | ProviderPrewriteError | undefined;
+          try {
+            topupResult = await this._topUpOnce(
+              JSON.stringify([params.mode, baseUrl, params.token]),
+              (signal) =>
+                this._ensureProviderBalance({
+                  mode: params.mode, signal, mintUrl, baseUrl, token: params.token,
+                  requiredSats: params.requiredSats,
+                  targetSats: params.requiredSats,
+                  shortfallMultiplier: TOPUP_MARGIN,
+                  minimumFraction: 0.21 * TOPUP_MARGIN,
+                  minimumDeposit: MIN_DEPOSIT_SATS,
+                }),
+              params.signal
+            );
+          } catch (error) {
+            if (isProviderPrewriteError(error)) topupResult = error;
+            else if (isProviderTopUpUnresolvedError(error)) unresolvedTopUp = error;
+            else throw error;
+          }
           if (isProviderPrewriteError(topupResult)) {
             return this._handleErrorResponse(params, token, -1, undefined, undefined, retryCount, undefined, topupResult);
           }
-          this._log(params.logger,
-            "DEBUG",
-            `[RoutstrClient] _handleErrorResponse: Topup result for ${baseUrl}: success=${topupResult.success}, message=${topupResult.message}`
-          );
+          if (topupResult === undefined) {
+            // Stop planning against this node's balance, skip it for the rest
+            // of this request, and let funding move to a node we can fund. The
+            // unresolved row stays put; recovery clears it out of band. An
+            // attested origin is the one case that still fails closed: the
+            // policy promises where the request may go, and a silent move
+            // would break it.
+            const unresolved = unresolvedTopUp!;
+            if (this.treatAsTee(baseUrl, params.mode)) throw unresolved;
+            this.providerManager.markFailed(baseUrl, unresolved.name);
+            failures.providerWideExclusions.add(baseUrl);
+            providerTopUpUnresolved ??= unresolved;
+            await params.lifecycle?.event(
+              "topup_unresolved",
+              { stage: unresolved.stage },
+              { baseUrl }
+            );
+            this._log(params.logger,
+              unresolved.isPreDispatch ? "WARN" : "ERROR",
+              `[RoutstrClient] _handleErrorResponse: ${unresolved.isPreDispatch
+                ? "provider funding is blocked by an earlier unresolved top-up"
+                : "top-up outcome unresolved; a deposit may be in flight"} on ${baseUrl}; failing over`
+            );
+            tryNextProvider = true;
+          } else {
+            this._log(params.logger,
+              "DEBUG",
+              `[RoutstrClient] _handleErrorResponse: Topup result for ${baseUrl}: success=${topupResult.success}, message=${topupResult.message}`
+            );
 
-          await params.lifecycle?.event(topupResult.success ? "topup_succeeded" : "topup_failed", undefined, { baseUrl });
-          if (!topupResult.success) {
+            await params.lifecycle?.event(topupResult.success ? "topup_succeeded" : "topup_failed", undefined, { baseUrl });
+          }
+          if (topupResult !== undefined && !topupResult.success) {
             const message = topupResult.message || "";
             const nodeBalanceError = topupResult.parsedError
               ? toInsufficientBalanceError(topupResult.parsedError) : undefined;
@@ -2648,7 +2699,7 @@ export class RoutstrClient {
               );
               tryNextProvider = true;
             }
-          } else {
+          } else if (topupResult !== undefined) {
             this._log(params.logger,
               "DEBUG",
               `[RoutstrClient] _handleErrorResponse: Topup successful, will retry with new token`
@@ -3168,13 +3219,16 @@ export class RoutstrClient {
           break;
         } catch (error) {
           throwIfFundingAborted(params.signal);
-          if (isProviderMintBalanceError(error) || isRefundPendingKeyError(error) || isProviderPrewriteError(error)) {
-            if (isProviderPrewriteError(error)) {
-              prewriteError ??= error;
+          if (isProviderMintBalanceError(error) || isRefundPendingKeyError(error) || isProviderPrewriteError(error) || isProviderTopUpUnresolvedError(error)) {
+            if (isProviderPrewriteError(error) || isProviderTopUpUnresolvedError(error)) {
+              if (isProviderPrewriteError(error)) prewriteError ??= error;
+              // A funded but blocked node is not a transport failure; strike it
+              // provider-wide so routing stops offering it while it is stuck.
               this.providerManager.markFailed(nextProvider, error.name);
             }
             // Neither another route on this provider nor a fresh deposit can
-            // resolve a quarantined key. Skip the node, just as for a mint shortfall.
+            // resolve a quarantined key or a possibly-dispatched deposit. Skip
+            // the node, just as for a mint shortfall.
             if (params.pinnedProvider || (pinnedModelPath && !params.autoModelPath)) {
               throw error;
             }
@@ -3183,6 +3237,7 @@ export class RoutstrClient {
               `[RoutstrClient] _handleErrorResponse: ${error.name} on ${nextProvider}; trying another provider`
             );
             if (isProviderMintBalanceError(error)) providerMintBalance ??= error;
+            if (isProviderTopUpUnresolvedError(error)) providerTopUpUnresolved ??= error;
             attemptedForSpend.add(nextProvider);
             failures.attemptedProviders.add(nextProvider);
             failures.providerWideExclusions.add(nextProvider);
@@ -3348,6 +3403,8 @@ export class RoutstrClient {
     // A provider-mint shortfall that survived every provider is genuine
     // exhaustion from this request's perspective: surface the honest 402.
     if (prewriteError) throw prewriteError;
+
+    if (providerTopUpUnresolved) throw providerTopUpUnresolved;
 
     if (providerMintBalance) throw providerMintBalance;
 

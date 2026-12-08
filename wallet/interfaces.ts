@@ -52,6 +52,30 @@ export interface WalletAdapter {
     unit: "sat" | "msat";
     message?: string;
   }>;
+
+  /**
+   * Ask the mint which of these proofs it reports as SPENT (NUT-07).
+   *
+   * Recovery uses this to decide whether a top-up whose reclaim failed can
+   * never be reclaimed again. It is the only acceptable source for that
+   * decision: a swap error string is not evidence, and neither is a balance
+   * delta on the provider key.
+   *
+   * Contract:
+   * - return a secret only when the mint explicitly answered SPENT for it.
+   *   UNSPENT, PENDING, and missing answers must all be omitted.
+   * - throw when the answer is incomplete or untrustworthy (mint unreachable,
+   *   timeout, malformed response, unknown keyset) so the caller can log it.
+   *   Returning nothing is also safe — it never clears a row — but it hides a
+   *   mint that cannot answer.
+   * - never infer a state from local wallet bookkeeping or a swap error string.
+   *
+   * Optional: without it, recovery keeps the guard instead of clearing it.
+   */
+  checkProofsSpent?(
+    mintUrl: string,
+    proofs: Array<{ id: string; secret: string }>,
+  ): Promise<ReadonlySet<string>>;
 }
 
 /**
