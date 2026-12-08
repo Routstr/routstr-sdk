@@ -410,6 +410,55 @@ describe("Enclava client routing on the API-key flow", () => {
     await response.finalize?.();
   });
 
+  it("does not move an attested deposit's doubt onto an unpinned failover candidate", async () => {
+    // A fails, so the chain moves to B — attested, and blocked before it can be
+    // funded. In `auto` mode C (unpinned) would be eligible next. The policy
+    // that makes an attested failure fail closed must apply to the candidate
+    // that hit the guard, not only to the provider that was selected first.
+    const h = harness({ noKeys: true });
+    h.client.setEnclavaMode("auto");
+    const failure = new ProviderTopUpUnresolvedError(B, "req-B", undefined, "dispatched");
+    vi.spyOn(h.client.getBalanceManager(), "assertNoUnresolvedTopUp").mockImplementation(
+      (baseUrl: string) => {
+        if (baseUrl === B) throw failure;
+      }
+    );
+    // A -> B -> OPEN, driven by what was already attempted: the loop asks for
+    // the next best candidate, it does not pass in the candidate that failed.
+    vi.spyOn(h.client.getProviderManager(), "findNextBestProvider").mockImplementation(
+      ((_modelId: string, _current: string, attempted: ReadonlySet<string>) =>
+        !attempted.has(B) ? B : !attempted.has(OPEN) ? OPEN : null) as never
+    );
+    h.wire.mockImplementation(async (input) => {
+      const url = new URL(input instanceof Request ? input.url : input);
+      if (url.pathname === "/v1/wallet/info") return Response.json({ balance: 0, api_key: KEY });
+      // Let A fund itself; only its inference request fails, which is what
+      // starts the failover chain.
+      if (url.pathname === "/v1/wallet/topup") return Response.json({ ok: true });
+      // A's only failure is a spent bootstrap credential: enough to start the
+      // failover chain, with no refund/recovery detour of its own.
+      if (url.origin === new URL(A).origin && url.pathname === "/v1/responses") {
+        return Response.json(
+          { detail: { error: { message: "token already spent", type: "token_already_spent" } } },
+          { status: 409 }
+        );
+      }
+      const response = Response.json(PASS);
+      setAttestationMetadata(response, PROOF);
+      return response;
+    });
+
+    await expect(h.request()).rejects.toBe(failure);
+
+    // B was attested, then refused to be funded. OPEN is never funded, never
+    // contacted, and never even attested.
+    expect(h.readyOrigins()).toContain(new URL(B).origin);
+    expect(h.keys.has(B)).toBe(false);
+    expect(h.keys.has(OPEN)).toBe(false);
+    expect(h.names().some(name => name.includes(OPEN))).toBe(false);
+    expect(h.readyOrigins()).not.toContain(new URL(OPEN).origin);
+  });
+
   it("keeps an unresolved topup authoritative over a fresh bootstrap", async () => {
     const h = harness({ noKeys: true });
     const failure = new ProviderTopUpUnresolvedError(A);

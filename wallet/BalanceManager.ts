@@ -1,6 +1,6 @@
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex, utf8ToBytes } from "@noble/hashes/utils.js";
-import { getDecodedToken } from "@cashu/cashu-ts";
+import { getTokenMetadata } from "@cashu/cashu-ts";
 import { FundingCallers, throwIfFundingAborted } from "./fundingCancellation";
 /**
  * BalanceManager - Handles refunding and topping up tokens from providers
@@ -1152,33 +1152,37 @@ export class BalanceManager {
    * Trust boundary: only an explicit SPENT for *every* proof may clear a
    * recovery row, and only the mint's own NUT-07 answer counts. A swap failure
    * string is never evidence, and a missing secret is not evidence of anything.
+   *
+   * Expected proofs come from the token envelope itself (`getTokenMetadata`
+   * needs no keysets), never from the adapter's answer, so a short or partial
+   * answer cannot clear a row. Decoding the token to query it stays with the
+   * adapter: a valid token may carry a short v2 keyset id that only the wallet's
+   * keyset list can resolve, and treating that as "unknown" would leave a spent
+   * deposit guarded forever.
    */
   private async _checkTokenProofState(token: string): Promise<TopUpProofState> {
-    const check = this.walletAdapter.checkProofsSpent;
+    const check = this.walletAdapter.checkTokenProofsSpent;
     if (typeof check !== "function") return "unknown";
-    let decoded: ReturnType<typeof getDecodedToken>;
+    let expected: Set<string>;
+    let mintUrl: string;
     try {
-      decoded = getDecodedToken(token, []);
+      const metadata = getTokenMetadata(token);
+      mintUrl = metadata.mint;
+      expected = new Set(metadata.incompleteProofs.map((proof) => proof.secret));
     } catch (error) {
-      this.logger.warn("recoverPendingTopUp: cannot decode the stored token for a proof-state check", error);
+      this.logger.warn("recoverPendingTopUp: cannot read the stored token for a proof-state check", error);
       return "unknown";
     }
-    const proofs = decoded?.proofs ?? [];
-    const mintUrl = decoded?.mint;
-    if (!proofs.length || !mintUrl) return "unknown";
+    if (!mintUrl || expected.size === 0) return "unknown";
     let spent: ReadonlySet<string>;
     try {
-      spent = await check.call(
-        this.walletAdapter,
-        mintUrl,
-        proofs.map((proof) => ({ id: proof.id, secret: proof.secret })),
-      );
+      spent = await check.call(this.walletAdapter, mintUrl, token);
     } catch (error) {
       this.logger.warn("recoverPendingTopUp: mint proof-state check failed", error);
       return "unknown";
     }
-    const confirmed = proofs.filter((proof) => spent.has(proof.secret)).length;
-    if (confirmed === proofs.length) return "all_spent";
+    const confirmed = [...expected].filter((secret) => spent.has(secret)).length;
+    if (confirmed === expected.size) return "all_spent";
     return confirmed === 0 ? "none_spent" : "mixed";
   }
 

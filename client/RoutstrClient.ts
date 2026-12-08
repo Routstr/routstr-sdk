@@ -204,6 +204,26 @@ class PreflightFundingError extends Error {
   }
 }
 
+/**
+ * Rank an unresolved top-up by how much it can tell an operator. A dispatched
+ * deposit with a node correlation id is strictly better evidence than a guard
+ * refusal, which carries no deposit of its own.
+ */
+function unresolvedTopUpRank(error: ProviderTopUpUnresolvedError): number {
+  if (error.stage === "dispatched") return error.requestId ? 3 : 2;
+  return error.requestId ? 1 : 0;
+}
+
+/** Keep the most informative unresolved top-up across attempts. */
+function keepUnresolvedTopUp(
+  current: ProviderTopUpUnresolvedError | undefined,
+  candidate: ProviderTopUpUnresolvedError | undefined,
+): ProviderTopUpUnresolvedError | undefined {
+  if (!candidate) return current;
+  if (!current) return candidate;
+  return unresolvedTopUpRank(candidate) > unresolvedTopUpRank(current) ? candidate : current;
+}
+
 function providerRequestUrl(baseUrl: string, path: string): string {
   if (!path.startsWith("/") || path.startsWith("//") || path.includes("\\") || path.includes("#")) {
     throw new ProviderPrewriteError("Expected an absolute path on the selected provider");
@@ -215,6 +235,12 @@ interface RequestFailures {
   attemptedProviders: Set<string>;
   /** Nodes whose ingress rejected this body before choosing a model path. */
   providerWideExclusions: Set<string>;
+  /**
+   * The most informative unresolved top-up seen in this request. Money in doubt
+   * outlives the attempt that discovered it: a later 503 or guard hit on another
+   * node must not swallow the deposit's correlation id.
+   */
+  topUpUnresolved?: ProviderTopUpUnresolvedError;
   statuses: number[];
   /** Earliest valid Retry-After deadline across rate-limited attempts. */
   retryAfterAt?: number;
@@ -1035,16 +1061,22 @@ export class RoutstrClient {
     let previousPreflightBaseUrl = params.baseUrl;
     const attempted = new Set<string>();
     const triedModelPaths = new Set<string>();
+    // Survives later hops: the deposit pointer belongs to the request, not to
+    // the candidate that happened to fail last.
+    let unresolvedTopUp: ProviderTopUpUnresolvedError | undefined;
     for (;;) {
       if (current.signal?.aborted) throw new DOMException("The operation was aborted.", "AbortError");
       try {
         if (current !== params) await current.lifecycle?.event("preflight_provider_failover", { from: previousPreflightBaseUrl, to: current.baseUrl, reason: "preflight_funding" });
         previousPreflightBaseUrl = current.baseUrl;
-        return await this._prepareRoutedRequest(current, attempted);
+        return await this._prepareRoutedRequest(current, attempted, unresolvedTopUp);
       } catch (caught) {
         throwIfFundingAborted(current.signal);
         if (!(caught instanceof PreflightFundingError)) throw caught;
         const error = caught.failure;
+        if (isProviderTopUpUnresolvedError(error)) {
+          unresolvedTopUp = keepUnresolvedTopUp(unresolvedTopUp, error);
+        }
         // A blocked deposit does not establish that the node is down, but it
         // does rule it out for funding, so it earns a provider-wide strike and
         // a skip for the rest of this request.
@@ -1063,10 +1095,10 @@ export class RoutstrClient {
         // admissible at all.
         if (current.pinnedProvider || (selector && !current.autoModelPath) ||
             (isProviderTopUpUnresolvedError(error) && this.treatAsTee(current.baseUrl, current.mode))) {
-          throw error;
+          throw unresolvedTopUp ?? error;
         }
         attempted.add(current.baseUrl);
-        if (!current.modelId) throw error;
+        if (!current.modelId) throw unresolvedTopUp ?? error;
         // Prefer providers the funded mints can already pay. A provider that
         // needs a fresh bootstrap key is still a candidate: the deposit is
         // sized by this request, exactly as for any other provider.
@@ -1106,7 +1138,7 @@ export class RoutstrClient {
               fundedMints,
               current.mode
             );
-            if (!fallback || attempted.has(fallback)) throw error;
+            if (!fallback || attempted.has(fallback)) throw unresolvedTopUp ?? error;
             this._log(params.logger,
               "WARN",
               `[RoutstrClient] routeRequest: ${reason} on ${current.baseUrl} and no model-path route left; failing over unpinned to ${fallback}`
@@ -1137,7 +1169,7 @@ export class RoutstrClient {
           fundedMints,
           current.mode
         );
-        if (!nextProvider || attempted.has(nextProvider)) throw error;
+        if (!nextProvider || attempted.has(nextProvider)) throw unresolvedTopUp ?? error;
         this._log(params.logger,
           "WARN",
           `[RoutstrClient] routeRequest: ${reason} on ${current.baseUrl}; failing over to ${nextProvider}`
@@ -1147,7 +1179,11 @@ export class RoutstrClient {
     }
   }
 
-  private async _prepareRoutedRequest(params: RouteRequestParams & { mode: EnclavaMode }, priorExclusions?: ReadonlySet<string>): Promise<{
+  private async _prepareRoutedRequest(
+    params: RouteRequestParams & { mode: EnclavaMode },
+    priorExclusions?: ReadonlySet<string>,
+    priorUnresolvedTopUp?: ProviderTopUpUnresolvedError,
+  ): Promise<{
     response: Response;
     tokenUsed: string;
     baseUrlUsed: string;
@@ -1399,9 +1435,10 @@ export class RoutstrClient {
       pinnedProvider: params.pinnedProvider,
       logger: params.logger, mode: params.mode,
       requestedModelId: modelId,
-      ...(priorExclusions?.size ? { failures: {
-        attemptedProviders: new Set(priorExclusions),
-        providerWideExclusions: new Set(priorExclusions),
+      ...(priorExclusions?.size || priorUnresolvedTopUp ? { failures: {
+        attemptedProviders: new Set(priorExclusions ?? []),
+        providerWideExclusions: new Set(priorExclusions ?? []),
+        ...(priorUnresolvedTopUp ? { topUpUnresolved: priorUnresolvedTopUp } : {}),
         statuses: [], errors: [],
       } } : {}),
     });
@@ -2263,9 +2300,9 @@ export class RoutstrClient {
     // every provider is exhausted, never mid-failover.
     let providerMintBalance: ProviderMintBalanceError | undefined;
     // A top-up whose outcome is unknown blocks deposits to that provider, not
-    // the request: another node can still serve it. Deferred so the honest
-    // error surfaces only when no provider is left.
-    let providerTopUpUnresolved: ProviderTopUpUnresolvedError | undefined;
+    // the request: another node can still serve it. It lives in the request's
+    // shared history so a later failure on another node cannot swallow this
+    // deposit's correlation id.
     // routstr-core's own API-key balance error authorizes a top-up. It is a
     // local wallet condition, so the provider must not be cooled down for it.
     const localWalletShortfall =
@@ -2597,7 +2634,7 @@ export class RoutstrClient {
             if (this.treatAsTee(baseUrl, params.mode)) throw unresolved;
             this.providerManager.markFailed(baseUrl, unresolved.name);
             failures.providerWideExclusions.add(baseUrl);
-            providerTopUpUnresolved ??= unresolved;
+            failures.topUpUnresolved = keepUnresolvedTopUp(failures.topUpUnresolved, unresolved);
             await params.lifecycle?.event(
               "topup_unresolved",
               { stage: unresolved.stage },
@@ -3226,10 +3263,16 @@ export class RoutstrClient {
               // provider-wide so routing stops offering it while it is stuck.
               this.providerManager.markFailed(nextProvider, error.name);
             }
+            if (isProviderTopUpUnresolvedError(error)) {
+              failures.topUpUnresolved = keepUnresolvedTopUp(failures.topUpUnresolved, error);
+            }
             // Neither another route on this provider nor a fresh deposit can
             // resolve a quarantined key or a possibly-dispatched deposit. Skip
-            // the node, just as for a mint shortfall.
-            if (params.pinnedProvider || (pinnedModelPath && !params.autoModelPath)) {
+            // the node, just as for a mint shortfall — except where the policy
+            // promised this origin: moving on would quietly place an attested
+            // request on a node the attestation never covered.
+            if (params.pinnedProvider || (pinnedModelPath && !params.autoModelPath) ||
+                (isProviderTopUpUnresolvedError(error) && this.treatAsTee(nextProvider, params.mode))) {
               throw error;
             }
             this._log(params.logger,
@@ -3237,7 +3280,6 @@ export class RoutstrClient {
               `[RoutstrClient] _handleErrorResponse: ${error.name} on ${nextProvider}; trying another provider`
             );
             if (isProviderMintBalanceError(error)) providerMintBalance ??= error;
-            if (isProviderTopUpUnresolvedError(error)) providerTopUpUnresolved ??= error;
             attemptedForSpend.add(nextProvider);
             failures.attemptedProviders.add(nextProvider);
             failures.providerWideExclusions.add(nextProvider);
@@ -3404,7 +3446,9 @@ export class RoutstrClient {
     // exhaustion from this request's perspective: surface the honest 402.
     if (prewriteError) throw prewriteError;
 
-    if (providerTopUpUnresolved) throw providerTopUpUnresolved;
+    // Money in doubt outranks every other deferred failure: it is the only one
+    // an operator must act on, and the only one carrying a deposit pointer.
+    if (failures.topUpUnresolved) throw failures.topUpUnresolved;
 
     if (providerMintBalance) throw providerMintBalance;
 

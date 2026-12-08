@@ -10,7 +10,7 @@
  * answer for **every** proof in the token. Nothing here may infer settlement
  * from a swap error string, a missing answer, or the provider's balance.
  */
-import { getEncodedToken } from "@cashu/cashu-ts";
+import { getDecodedToken, getEncodedToken } from "@cashu/cashu-ts";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   BalanceManager,
@@ -45,11 +45,11 @@ const discovery = {
   getCachedMints: () => ({ [PROVIDER]: [MINT] }),
 } as unknown as DiscoveryAdapter;
 
-type CheckProofsSpent = NonNullable<WalletAdapter["checkProofsSpent"]>;
+type CheckTokenProofsSpent = NonNullable<WalletAdapter["checkTokenProofsSpent"]>;
 
 interface Options {
   token?: string;
-  checkProofsSpent?: CheckProofsSpent;
+  checkTokenProofsSpent?: CheckTokenProofsSpent;
   receiveToken?: WalletAdapter["receiveToken"];
 }
 
@@ -70,7 +70,9 @@ async function pendingRow(options: Options = {}) {
     }));
   const wallet = {
     receiveToken,
-    ...(options.checkProofsSpent ? { checkProofsSpent: options.checkProofsSpent } : {}),
+    ...(options.checkTokenProofsSpent
+      ? { checkTokenProofsSpent: options.checkTokenProofsSpent }
+      : {}),
   } as unknown as WalletAdapter;
   const manager = new BalanceManager(wallet, storage, discovery);
   vi.spyOn(manager, "createProviderToken").mockResolvedValue({
@@ -107,10 +109,10 @@ describe("recoverPendingTopUp: mint proof state decides", () => {
   });
 
   it("clears the row and unblocks when the mint confirms every proof is spent", async () => {
-    const checkProofsSpent = vi.fn<CheckProofsSpent>(
+    const checkTokenProofsSpent = vi.fn<CheckTokenProofsSpent>(
       async () => new Set(SECRETS)
     );
-    const t = await pendingRow({ checkProofsSpent });
+    const t = await pendingRow({ checkTokenProofsSpent });
 
     const result = await t.manager.recoverPendingTopUp(PROVIDER, t.token);
 
@@ -125,15 +127,57 @@ describe("recoverPendingTopUp: mint proof state decides", () => {
     expect(t.storage.getApiKey(PROVIDER)).toBeNull();
     // Durable, not just in memory.
     expect((await t.reload()).getXcashuTokensForBaseUrl(PROVIDER)).toEqual([]);
-    expect(checkProofsSpent).toHaveBeenCalledWith(MINT, [
-      { id: KEYSET, secret: SECRETS[0] },
-      { id: KEYSET, secret: SECRETS[1] },
-    ]);
+    expect(checkTokenProofsSpent).toHaveBeenCalledWith(MINT, t.token);
+  });
+
+  it("clears a token whose short v2 keyset id only the wallet can resolve", async () => {
+    // Version byte 0x01 marks a short keyset id: cashu-ts refuses to decode it
+    // without the mint's keyset list, so an SDK-side decode must not run. The
+    // offline metadata still names every proof, which is what the policy needs.
+    const shortV2 = getEncodedToken({
+      mint: MINT,
+      unit: "sat",
+      proofs: SECRETS.map((secret, index) => ({
+        id: "01abcdef",
+        amount: 4 + index,
+        secret,
+        C: `02${"22".repeat(32)}`,
+      })),
+    } as never);
+    const checkTokenProofsSpent = vi.fn<CheckTokenProofsSpent>(
+      async () => new Set(SECRETS)
+    );
+    const t = await pendingRow({ token: shortV2, checkTokenProofsSpent });
+
+    expect(() => getDecodedToken(shortV2, [])).toThrow(/short keyset ID v2/i);
+
+    const result = await t.manager.recoverPendingTopUp(PROVIDER, t.token);
+
+    expect(result).toMatchObject({
+      success: true,
+      cleared: "proof_state_spent",
+      proofState: "all_spent",
+    });
+    expect(t.storage.getXcashuTokensForBaseUrl(PROVIDER)).toEqual([]);
+    expect(() => t.manager.assertNoUnresolvedTopUp(PROVIDER)).not.toThrow();
+  });
+
+  it("keeps the guard when the adapter's answer omits a proof", async () => {
+    // A partial answer must never clear: expected proofs come from the token,
+    // not from whatever the adapter happened to report.
+    const t = await pendingRow({
+      checkTokenProofsSpent: async () => new Set([SECRETS[0]]),
+    });
+
+    const result = await t.manager.recoverPendingTopUp(PROVIDER, t.token);
+
+    expect(result).toMatchObject({ success: false, proofState: "mixed" });
+    expect(t.storage.getXcashuTokensForBaseUrl(PROVIDER)).toHaveLength(1);
   });
 
   it("keeps the guard when the mint says no proof is spent", async () => {
-    const checkProofsSpent = vi.fn<CheckProofsSpent>(async () => new Set<string>());
-    const t = await pendingRow({ checkProofsSpent });
+    const checkTokenProofsSpent = vi.fn<CheckTokenProofsSpent>(async () => new Set<string>());
+    const t = await pendingRow({ checkTokenProofsSpent });
 
     const result = await t.manager.recoverPendingTopUp(PROVIDER, t.token);
 
@@ -148,7 +192,7 @@ describe("recoverPendingTopUp: mint proof state decides", () => {
 
   it("keeps the guard on a mixed answer, even though one proof is spent", async () => {
     const t = await pendingRow({
-      checkProofsSpent: async () => new Set([SECRETS[0]]),
+      checkTokenProofsSpent: async () => new Set([SECRETS[0]]),
     });
 
     const result = await t.manager.recoverPendingTopUp(PROVIDER, t.token);
@@ -162,7 +206,7 @@ describe("recoverPendingTopUp: mint proof state decides", () => {
 
   it("keeps the guard when the proof-state check fails", async () => {
     const t = await pendingRow({
-      checkProofsSpent: async () => {
+      checkTokenProofsSpent: async () => {
         throw new Error("mint unreachable");
       },
     });
@@ -186,27 +230,27 @@ describe("recoverPendingTopUp: mint proof state decides", () => {
   });
 
   it("keeps the guard when the stored token cannot be decoded", async () => {
-    const checkProofsSpent = vi.fn<CheckProofsSpent>(
+    const checkTokenProofsSpent = vi.fn<CheckTokenProofsSpent>(
       async () => new Set(SECRETS)
     );
     const t = await pendingRow({
       token: "cashu-not-a-real-token",
-      checkProofsSpent,
+      checkTokenProofsSpent,
     });
 
     const result = await t.manager.recoverPendingTopUp(PROVIDER, t.token);
 
     expect(result).toMatchObject({ success: false, proofState: "unknown" });
     // Nothing was asked, because there was nothing trustworthy to ask about.
-    expect(checkProofsSpent).not.toHaveBeenCalled();
+    expect(checkTokenProofsSpent).not.toHaveBeenCalled();
     expect(t.storage.getXcashuTokensForBaseUrl(PROVIDER)).toHaveLength(1);
   });
 
   it("finishes a settled row's cleanup without touching the network", async () => {
-    const checkProofsSpent = vi.fn<CheckProofsSpent>(
+    const checkTokenProofsSpent = vi.fn<CheckTokenProofsSpent>(
       async () => new Set(SECRETS)
     );
-    const t = await pendingRow({ checkProofsSpent });
+    const t = await pendingRow({ checkTokenProofsSpent });
     const receiveToken = vi.spyOn(t.wallet, "receiveToken");
     receiveToken.mockClear();
     (t.manager as unknown as {
@@ -218,14 +262,14 @@ describe("recoverPendingTopUp: mint proof state decides", () => {
     expect(result).toMatchObject({ success: true, cleared: "cleanup_only" });
     expect(t.storage.getXcashuTokensForBaseUrl(PROVIDER)).toEqual([]);
     expect(receiveToken).not.toHaveBeenCalled();
-    expect(checkProofsSpent).not.toHaveBeenCalled();
+    expect(checkTokenProofsSpent).not.toHaveBeenCalled();
   });
 
   it("reports a successful reclaim as reclaimed, not as proof-state settlement", async () => {
-    const checkProofsSpent = vi.fn<CheckProofsSpent>(
+    const checkTokenProofsSpent = vi.fn<CheckTokenProofsSpent>(
       async () => new Set(SECRETS)
     );
-    const t = await pendingRow({ checkProofsSpent });
+    const t = await pendingRow({ checkTokenProofsSpent });
     vi.spyOn(t.wallet, "receiveToken").mockResolvedValue({
       success: true,
       amount: 10,
@@ -235,7 +279,7 @@ describe("recoverPendingTopUp: mint proof state decides", () => {
     const result = await t.manager.recoverPendingTopUp(PROVIDER, t.token);
 
     expect(result).toMatchObject({ success: true, cleared: "reclaimed" });
-    expect(checkProofsSpent).not.toHaveBeenCalled();
+    expect(checkTokenProofsSpent).not.toHaveBeenCalled();
     expect(t.storage.getXcashuTokensForBaseUrl(PROVIDER)).toEqual([]);
   });
 });

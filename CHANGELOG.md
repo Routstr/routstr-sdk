@@ -23,6 +23,13 @@
 - When every candidate is blocked, the caller gets the unresolved error rather
   than a generic `FailoverError`, with the node correlation id preserved as
   `nodeRequestId` (`requestId` belongs to the lifecycle).
+- The deposit pointer survives the whole request. A later `guard` hit or a 503
+  on the retry provider no longer replaces it: the most informative unresolved
+  error is kept in the request's shared history (dispatched with a correlation
+  id outranks dispatched without one, which outranks a guard refusal).
+- The TEE rule applies to the *failing candidate*, not only to the provider
+  selected first. If an attested failover target is the one blocked, the request
+  fails closed instead of moving to a later unpinned candidate in `auto` mode.
 - Lifecycle: `topup_unresolved` (with `stage`) for the reactive path, and
   `preflight_funding_failed` with reason `provider_topup_unresolved` for the
   preflight path.
@@ -39,11 +46,15 @@
 - Anything short of all-spent keeps the guard: none, mixed, `PENDING`, an
   unreachable mint, an undecodable token, or an adapter without the hook. A swap
   error string is never evidence.
-- New optional `WalletAdapter.checkProofsSpent(mintUrl, proofs)` is the only
-  accepted source for that answer. It must return only secrets the mint
-  explicitly reported SPENT and must throw when the answer is incomplete.
-  Adapters that omit it keep today's behaviour: the row stays guarded and the
-  next sweep retries.
+- New optional `WalletAdapter.checkTokenProofsSpent(mintUrl, token)` is the only
+  accepted source for that answer. It takes the **token**, not decoded proofs,
+  because a valid token may carry a short v2 keyset id that only the wallet's
+  own keyset list can resolve; decoding it in the SDK would report `unknown` and
+  leave a spent deposit guarded forever. The hook must return only secrets the
+  mint explicitly reported SPENT and must throw when the answer is incomplete.
+  Expected proofs come from the token envelope offline, so a partial answer
+  cannot clear a row. Adapters that omit the hook keep today's behaviour: the
+  row stays guarded and the next sweep retries.
 - `recoverPendingTopUp` reports what happened: `cleared`
   (`reclaimed` | `proof_state_spent` | `cleanup_only`) and, when a check ran and
   did not clear the row, `proofState`

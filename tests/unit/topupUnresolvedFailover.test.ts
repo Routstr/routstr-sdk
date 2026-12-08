@@ -141,16 +141,20 @@ const insufficient402 = () =>
   });
 
 /** Let the real transport run against a scripted provider. */
-const installFetch = (respond: (url: string) => Response) =>
-  vi.stubGlobal(
-    "fetch",
-    vi.fn(async (input: unknown) => {
-      const url =
-        typeof input === "string"
-          ? input
-          : String((input as { url?: string })?.url ?? "");
-      return respond(url);
-    })
+const installFetch = (respond: (url: string) => Response) => {
+  const mock = vi.fn(async (input: unknown) => {
+    const url =
+      typeof input === "string"
+        ? input
+        : String((input as { url?: string })?.url ?? "");
+    return respond(url);
+  });
+  vi.stubGlobal("fetch", mock);
+  return mock;
+};
+const fetchedUrls = (mock: ReturnType<typeof installFetch>) =>
+  mock.mock.calls.map(([input]) =>
+    typeof input === "string" ? input : String((input as { url?: string })?.url ?? "")
   );
 
 const insufficientBody = JSON.stringify({
@@ -328,6 +332,95 @@ describe("unresolved top-up failover", () => {
           (event.data as { stage?: string })?.stage === "guard"
       )
     ).toBe(true);
+  });
+
+  it("keeps a dispatched deposit's pointer when a later candidate only hits the guard", async () => {
+    const { client } = createClient((current) =>
+      current === BASE_URL ? NEXT_URL : null
+    );
+    const dispatched = new ProviderTopUpUnresolvedError(
+      BASE_URL,
+      "req-A",
+      undefined,
+      "dispatched"
+    );
+    const guardOnly = new ProviderTopUpUnresolvedError(
+      NEXT_URL,
+      undefined,
+      undefined,
+      "guard"
+    );
+    // A deposited something it cannot account for; B is merely blocked already.
+    vi.spyOn(client as any, "_topUpIfNeeded").mockImplementation(
+      async ({ baseUrl }: { baseUrl: string }) => {
+        throw baseUrl === BASE_URL ? dispatched : guardOnly;
+      }
+    );
+    vi.spyOn(client as any, "_spendToken").mockResolvedValue(spendResultFor(MINT_B));
+    vi.spyOn(client as any, "_handlePostResponseBalanceUpdate").mockResolvedValue(0);
+
+    const failure = await client
+      .routeRequest(routeParams as any)
+      .then(() => undefined, (e: any) => e);
+
+    // B's guard refusal must not overwrite A's deposit: A's id is the only
+    // handle an operator can use.
+    expect(failure).toMatchObject({
+      name: "ProviderTopUpUnresolvedError",
+      baseUrl: BASE_URL,
+      stage: "dispatched",
+      nodeRequestId: "req-A",
+    });
+  });
+
+  it("keeps a dispatched deposit's pointer when the retry provider returns 503", async () => {
+    const { client } = createClient((current) =>
+      current === BASE_URL ? NEXT_URL : null
+    );
+    vi.spyOn(client.getBalanceManager(), "getTokenBalance").mockResolvedValue({
+      amount: 1000,
+      reserved: 0,
+      unit: "msat",
+      apiKey: "",
+      isInvalidApiKey: false,
+      balanceUnknown: false,
+    });
+    vi.spyOn(client as any, "_assertFundingReady").mockResolvedValue(undefined);
+    const dispatched = new ProviderTopUpUnresolvedError(
+      BASE_URL,
+      "req-A",
+      undefined,
+      "dispatched"
+    );
+    vi.spyOn(client as any, "_topUpOnce").mockRejectedValue(dispatched);
+    vi.spyOn(client as any, "_spendToken").mockImplementation(
+      async ({ baseUrl }: { baseUrl: string }) =>
+        spendResultFor(baseUrl === BASE_URL ? MINT_A : MINT_B)
+    );
+    const fetchMock = installFetch((url) =>
+      url.includes("blocked.example.com")
+        ? insufficient402()
+        : new Response(
+            JSON.stringify({ detail: { error: { message: "upstream down", type: "server_error" } } }),
+            { status: 503, headers: { "content-type": "application/json" } }
+          )
+    );
+    vi.spyOn(client as any, "_handlePostResponseBalanceUpdate").mockResolvedValue(0);
+
+    const failure = await client
+      .routeRequest(routeParams as any)
+      .then(() => undefined, (e: any) => e);
+
+    // The retry provider's own failure is transient; the deposit is not. The
+    // caller must see the deposit.
+    expect(failure).toMatchObject({
+      name: "ProviderTopUpUnresolvedError",
+      baseUrl: BASE_URL,
+      stage: "dispatched",
+      nodeRequestId: "req-A",
+    });
+    // The retry provider really was tried: this is not A failing twice.
+    expect(fetchedUrls(fetchMock).some((url) => url.startsWith(NEXT_URL))).toBe(true);
   });
 
   it("throws the unresolved error mid-request only when no provider is left", async () => {
