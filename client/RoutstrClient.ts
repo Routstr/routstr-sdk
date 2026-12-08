@@ -103,6 +103,18 @@ import {
 } from "./usage";
 import { inspectSSEWebStream, isEventStreamContentType } from "./sse";
 import { createDeadlineHandle, withProgress, type InferenceDeadlines } from "./deadlines";
+import type {
+  ConfidentialFetchParams,
+  ConfidentialRequestOptions,
+} from "./confidential/transport";
+import type { ConfidentialOffer } from "./confidential/offer";
+import { chooseImageVariant } from "./confidential/imagePlan";
+import {
+  confidentialErrorCode,
+  confidentialFailoverError,
+  mayHaveReachedProvider,
+} from "./confidential/errors";
+import { confidentialKind } from "./confidential/endpoints";
 import {
   isTinfoilModel,
   getTinfoilUpstreamModelId,
@@ -442,6 +454,8 @@ function rewrapRoutstrResponse(
     "requestId", "nodeRequestId", "upstreamResponseId", "satsSpent", "usage",
     "usageEntryId", "usagePromise", "baseUrl", "token", "selectedMintUrl",
     "requestResponseLogId", "lifecycleAttemptId", "passthrough", "streamError",
+    // A confidential session's settlement (receipt check and charge).
+    "confidentialSettled",
   ]) {
     Object.defineProperty(target, key, {
       configurable: true,
@@ -457,6 +471,355 @@ function rewrapRoutstrResponse(
   return target;
 }
 
+// The confidential transport is Node/Bun-only (it spawns the prover and uses
+// node:fs); the node/bun entrypoints register it, so the browser-safe bundle
+// never imports it. The registry lives on globalThis because each entrypoint
+// is a separate bundle with its own copy of this module.
+type ConfidentialTransport = (params: ConfidentialFetchParams) => Promise<Response>;
+/**
+ * Checks, without a credential, that a node would run a confidential session
+ * for a model (its signed offer verifies under the caller's policy and names
+ * the model) and, given the request body, that the request can be pinned
+ * under that offer; throws the error the session would raise.
+ */
+type ConfidentialQualifier = (
+  baseUrl: string,
+  model: string,
+  options: ConfidentialRequestOptions,
+  kind?: "chat" | "images",
+  request?: unknown,
+  qualify?: { probe?: boolean }
+) => Promise<unknown>;
+const CONFIDENTIAL_TRANSPORT = Symbol.for("@routstr/sdk/confidentialTransport");
+const CONFIDENTIAL_QUALIFIER = Symbol.for("@routstr/sdk/confidentialQualifier");
+
+export function setConfidentialTransport(
+  transport: ConfidentialTransport,
+  qualify?: ConfidentialQualifier
+): void {
+  (globalThis as Record<symbol, unknown>)[CONFIDENTIAL_TRANSPORT] = transport;
+  if (qualify) (globalThis as Record<symbol, unknown>)[CONFIDENTIAL_QUALIFIER] = qualify;
+}
+
+/**
+ * Qualify `baseUrl` for a confidential request before any token is spent on
+ * it. Without a registered qualifier (an older entrypoint) the transport's
+ * own check after the spend still fails closed.
+ */
+async function qualifyConfidentialNode(
+  baseUrl: string,
+  model: unknown,
+  options: ConfidentialRequestOptions,
+  kind: "chat" | "images" = "chat",
+  request?: unknown,
+  probe = false
+): Promise<ConfidentialDepositOffer | undefined> {
+  requireConfidentialTransport();
+  const qualify = (globalThis as Record<symbol, unknown>)[CONFIDENTIAL_QUALIFIER] as
+    | ConfidentialQualifier
+    | undefined;
+  if (!qualify) return undefined;
+  const offer = await qualify(
+    baseUrl,
+    typeof model === "string" ? model : "",
+    options,
+    kind,
+    request,
+    probe ? { probe: true } : undefined
+  );
+  return offer && typeof offer === "object" && "price_list" in offer
+    ? (offer as ConfidentialDepositOffer)
+    : undefined;
+}
+
+/**
+ * Errors raised while a node was being qualified for a confidential request
+ * (nothing was spent on it), so the first pick can be replaced like a
+ * failover candidate is.
+ */
+const confidentialQualifyFailures = new WeakSet<object>();
+
+/**
+ * Nodes one request skipped only because their offer is in its cooldown (no
+ * fetch was made): when the cooldown ends, and when the node may be tried
+ * again as the last candidate (the transport's `coolingUntil`, `probeAt`).
+ */
+type ConfidentialCooling = Map<string, { until: number; probeAt: number }>;
+
+function noteConfidentialCooling(cooling: ConfidentialCooling, baseUrl: string, error: unknown): void {
+  const e = error as { coolingUntil?: unknown; probeAt?: unknown } | null;
+  if (e && typeof e.coolingUntil === "number" && typeof e.probeAt === "number") {
+    cooling.set(baseUrl, { until: e.coolingUntil, probeAt: e.probeAt });
+  }
+}
+
+/**
+ * The cooldown orders nodes rather than excluding them: once no other
+ * candidate is left, the skipped node whose cooldown ends first is tried
+ * (`probe`), if its last failure is old enough. Taken from the map: one
+ * request probes at most once.
+ */
+function takeConfidentialProbe(cooling: ConfidentialCooling): string | undefined {
+  const now = Date.now();
+  let best: [string, number] | undefined;
+  for (const [baseUrl, c] of cooling) {
+    if (c.probeAt <= now && (!best || c.until < best[1])) best = [baseUrl, c.until];
+  }
+  cooling.clear();
+  return best?.[0];
+}
+
+/** A qualification failure that is this client's own: no other node would differ. */
+function isLocalConfidentialFailure(error: unknown): boolean {
+  return (error as { code?: unknown } | null)?.code === "prover_missing";
+}
+
+function requireConfidentialTransport(): ConfidentialTransport {
+  const confidentialTransport = (globalThis as Record<symbol, unknown>)[
+    CONFIDENTIAL_TRANSPORT
+  ] as ConfidentialTransport | undefined;
+  if (!confidentialTransport) {
+    throw new Error(
+      "confidential requests need the @routstr/sdk node or bun entrypoint"
+    );
+  }
+  return confidentialTransport;
+}
+
+/** The endpoints a confidential session implements (see the transport). */
+function isConfidentialEndpoint(method: string, path: string): boolean {
+  return method.toUpperCase() === "POST" && confidentialKind(path) !== undefined;
+}
+
+/**
+ * The deposit (sats) a confidential image request needs: the price of the
+ * variant the request selects times the image count, plus the larger fee
+ * (what the node reserves). Undefined when the offer does not price the
+ * model; throws when the offer cannot serve the request.
+ */
+export function confidentialImageRequiredSats(
+  offer: ConfidentialDepositOffer | undefined,
+  model: string,
+  body: Record<string, unknown>
+): number | undefined {
+  const images = offer?.images;
+  const variants = images?.price_list?.[model];
+  if (!images || !Array.isArray(variants) || variants.length === 0) return undefined;
+  // The variant and count the request itself will ask for. A request the
+  // offer cannot serve throws here, before a deposit is spent on it (the
+  // session would refuse it after the spend, with the same error).
+  const chosen = chooseImageVariant({ ...body, model }, images);
+  const price = chosen.variant.msat_per_image;
+  const count = chosen.count;
+  const fee = (v: unknown) => (typeof v === "number" && Number.isSafeInteger(v) && v > 0 ? v : 0);
+  const msats = Math.ceil(price * count) + Math.max(fee(offer!.session_fee_msat), fee(offer!.abandon_fee_msat));
+  // The connection deposit is held beside the reservation until the request settles.
+  return Math.ceil((msats + confidentialDepositMsats(offer)) / 1000);
+}
+
+/** Reserve margin assumed when the node's signed offer is not at hand. */
+export const CONFIDENTIAL_DEFAULT_RESERVE_MARGIN_TOKENS = 16;
+
+/** The signed-offer fields the deposit depends on. */
+type ConfidentialDepositOffer = Pick<
+  ConfidentialOffer,
+  | "price_list"
+  | "max_tokens_cap"
+  | "session_fee_msat"
+  | "abandon_fee_msat"
+  | "rate_surcharge_pct"
+  | "reserve_margin_tokens"
+  | "images"
+  | "connection_deposit_msat"
+  | "context_lengths"
+>;
+
+/**
+ * The connection deposit (msats) of a node's signed offer: held from a
+ * connection's setup until its first request settles, so the balance a
+ * request needs before a connection is opened is the deposit plus the
+ * request's reservation (PROTOCOL-V3 §8).
+ */
+export function confidentialDepositMsats(offer?: ConfidentialDepositOffer): number {
+  const d = offer?.connection_deposit_msat;
+  return typeof d === "number" && Number.isSafeInteger(d) && d > 0 ? d : 0;
+}
+
+/**
+ * The reservation (msats) a confidential node holds for this request, by the
+ * node's own formula. The prompt is opaque, so it reserves the model's full
+ * context length (the one the signed offer names in `context_lengths`, else
+ * the larger of the listing's and its `top_provider`'s, at the dearer of the input and cache-write rates) plus the pinned completion cap
+ * and the offer's `reserve_margin_tokens` at the signed (surcharged) rates; without a known
+ * context length, the model's undiscounted maximum cost scaled by
+ * max(1, cache_write / in) (when both rates are positive: the prompt may be
+ * all cache writes) and raised by the surcharge, plus the same margin at the
+ * output rate. The larger of the session and abandon fees
+ * comes on top. With the signed offer every input is the node's; without it
+ * the rates come from the model listing (sats per token, raised by the
+ * listed surcharge), the fees from its `confidential_upstream` field, and the
+ * margin is a conservative default.
+ */
+export function confidentialReservationMsats(
+  model: Model,
+  maxTokens: number | undefined,
+  offer?: ConfidentialDepositOffer
+): number | undefined {
+  const sp = model.sats_pricing as
+    | {
+        max_cost?: number;
+        max_completion_cost?: number;
+        prompt?: number;
+        completion?: number;
+        input_cache_write?: number;
+      }
+    | undefined;
+  const cu = model.confidential_upstream;
+  const positive = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v > 0 ? v : 0);
+  const pct = positive(offer ? offer.rate_surcharge_pct : cu?.rate_surcharge_pct);
+  const factor = 1 + pct / 100;
+  const signed = offer?.price_list?.[model.id];
+  // The prompt is opaque and may be all prompt-cache writes: the node prices
+  // it at max(in, cache_write) (cache writes cost more than input on some
+  // models, and every signed entry carries the rate).
+  const inRate = signed
+    ? Math.max(Number(signed.in), positive(signed.cache_write))
+    : Math.max(positive(sp?.prompt), positive(sp?.input_cache_write)) * 1_000_000 * factor;
+  const outRate = signed ? Number(signed.out) : positive(sp?.completion) * 1_000_000 * factor;
+  // Integer offer fields as the offer helpers read them (kept local so the
+  // browser bundle does not pull in the offer verifier).
+  const count = (v: unknown) => (typeof v === "number" && Number.isSafeInteger(v) && v > 0 ? v : 0);
+  const margin = offer ? count(offer.reserve_margin_tokens) : CONFIDENTIAL_DEFAULT_RESERVE_MARGIN_TOKENS;
+  const feeMsat = offer
+    ? Math.max(count(offer.session_fee_msat), count(offer.abandon_fee_msat))
+    : Math.max(positive(cu?.session_fee_msat), positive(cu?.abandon_fee_msat));
+  // The completion cap the transport pins: the request's, clamped to the
+  // offer's cap; the offer's cap when the request names none.
+  const cap = offer && positive(offer.max_tokens_cap) ? Math.trunc(offer.max_tokens_cap) : undefined;
+  let completion: number;
+  if (maxTokens !== undefined && Number.isFinite(maxTokens) && maxTokens > 0) {
+    const asked = Math.max(1, Math.trunc(maxTokens));
+    completion = cap !== undefined ? Math.min(asked, cap) : asked;
+  } else if (cap !== undefined) {
+    completion = cap;
+  } else if (positive(sp?.completion) && positive(sp?.max_completion_cost)) {
+    completion = Math.ceil(sp!.max_completion_cost! / sp!.completion!);
+  } else {
+    completion = 4096;
+  }
+  // The node's own number when its offer signs one; the listing's row may be
+  // another upstream's (another context length), or stale.
+  const limit = signedContextLimit(offer, model.id) ?? confidentialContextLimit(model);
+  let msats: number;
+  if (limit !== undefined) {
+    if (!inRate || !outRate) return undefined;
+    msats = Math.ceil((limit * inRate + (completion + margin) * outRate) / 1000);
+  } else {
+    if (!sp || !positive(sp.max_cost)) return undefined;
+    // The node scales the undiscounted maximum by the cache-write premium of
+    // the signed rates (the listing's without an offer), in the same order:
+    // ceil(undiscounted × ratio × (1 + pct/100) + margin × out / 1000).
+    const baseIn = signed ? positive(signed.in) : positive(sp.prompt);
+    const write = signed ? positive(signed.cache_write) : positive(sp.input_cache_write);
+    const ratio = baseIn && write ? Math.max(1, write / baseIn) : 1;
+    msats = Math.ceil(Math.ceil(sp.max_cost! * 1000) * ratio * factor + (margin * outRate) / 1000);
+  }
+  return msats + feeMsat;
+}
+
+/** The prompt limit the node's signed offer names for `id` (`context_lengths`), if any. */
+function signedContextLimit(offer: ConfidentialDepositOffer | undefined, id: string): number | undefined {
+  const m = offer?.context_lengths;
+  const v = m && typeof m === "object" && Object.hasOwn(m, id) ? m[id] : undefined;
+  return typeof v === "number" && Number.isSafeInteger(v) && v > 0 ? v : undefined;
+}
+
+/**
+ * The node's prompt limit for a model: the larger of the positive integer
+ * context lengths (the catalogue's `top_provider` one may describe another
+ * provider); undefined when none is known.
+ */
+function confidentialContextLimit(model: Model): number | undefined {
+  const top = (model as { top_provider?: { context_length?: unknown } }).top_provider;
+  const known = [top?.context_length, model.context_length].filter(
+    (cl): cl is number => typeof cl === "number" && Number.isSafeInteger(cl) && cl > 0
+  );
+  return known.length ? Math.max(...known) : undefined;
+}
+
+/**
+ * The ceiling (msats) a client may hold a node's announced reservation for a
+ * confidential chat request to (`maxReservationMsat`): never below what an
+ * honest node reserves. Only computed where the node's formula depends on
+ * nothing but the signed offer: the offer prices the model, signs the prompt
+ * limit it reserves for (`context_lengths`; the listing's row may be another
+ * upstream's, and without a context length the node's fallback branch reads
+ * the model's maximum cost in sats, which moves with the exchange rate) and
+ * takes a connection deposit, whose amount the
+ * node never sets below its minimum reservation (`min_request_msat`, the
+ * floor of every reservation). Undefined: no ceiling.
+ */
+export function confidentialReservationCeilingMsats(
+  model: Model,
+  maxTokens: number | undefined,
+  offer: ConfidentialDepositOffer | undefined
+): number | undefined {
+  if (!offer || !offer.price_list || !Object.hasOwn(offer.price_list, model.id)) return undefined;
+  // Only with the prompt limit the node signed (`context_lengths`): the
+  // listing's row is the node's best-ranked upstream for the id, which need
+  // not be the provider the node reserves for.
+  if (signedContextLimit(offer, model.id) === undefined) return undefined;
+  const deposit = confidentialDepositMsats(offer);
+  if (deposit <= 0) return undefined;
+  const msats = confidentialReservationMsats(model, maxTokens, offer);
+  if (msats === undefined || !Number.isFinite(msats)) return undefined;
+  const count = (v: unknown) => (typeof v === "number" && Number.isSafeInteger(v) && v > 0 ? v : 0);
+  const fee = Math.max(count(offer.session_fee_msat), count(offer.abandon_fee_msat));
+  // max(min_request_msat, formula) + fee, with min_request_msat ≤ deposit.
+  return Math.max(msats, deposit + fee);
+}
+
+/**
+ * The reservation ceiling a confidential chat request passes to the transport:
+ * for the model the client selected on this node, by the offer the request is
+ * priced by (`confidentialReservationCeilingMsats`). A request whose body
+ * names another model gets none.
+ */
+function confidentialCeiling(
+  model: Model | undefined
+): ConfidentialFetchParams["maxReservationMsat"] {
+  if (!model) return undefined;
+  return (offer, request) =>
+    request.model === model.id
+      ? confidentialReservationCeilingMsats(model, request.maxTokens, offer)
+      : undefined;
+}
+
+/**
+ * The smallest output-token limit a request body sets, the cap a
+ * confidential session pins before the node's cap applies.
+ */
+function callerMaxTokens(body: Record<string, unknown>): number | undefined {
+  const limits = ["max_tokens", "max_completion_tokens", "max_output_tokens"]
+    .map((k) => body[k])
+    .filter((v): v is number => typeof v === "number" && Number.isFinite(v) && v > 0);
+  return limits.length ? Math.min(...limits) : undefined;
+}
+
+/**
+ * The balance (sats) a confidential request needs before its connection is
+ * opened: the node's reservation for it (see `confidentialReservationMsats`)
+ * plus the offer's connection deposit, rounded up.
+ */
+export function confidentialRequiredSats(
+  model: Model,
+  maxTokens: number | undefined,
+  offer?: ConfidentialDepositOffer
+): number | undefined {
+  const msats = confidentialReservationMsats(model, maxTokens, offer);
+  return msats === undefined ? undefined : Math.ceil((msats + confidentialDepositMsats(offer)) / 1000);
+}
+
 export interface RouteRequestParams {
   sessionId?: string;
   logger?: SdkLogger;
@@ -465,6 +828,8 @@ export interface RouteRequestParams {
   trackLifecycle?: boolean;
   /** @internal Request-local final transport correlation. */
   transportState?: { nodeRequestId?: string; baseUrl?: string; attemptId?: string; errorType?: string; errorCode?: string };
+  /** @internal The node qualified even in its offer cooldown: the last candidate left. */
+  confidentialOfferProbe?: string;
   path: string;
   method: string;
   body?: unknown;
@@ -507,6 +872,14 @@ export interface RouteRequestParams {
    * never fail over to a different node.
    */
   pinnedProvider?: boolean;
+  /**
+   * Run the request as a confidential-upstream session (the node relays TLS
+   * to the provider and never sees the prompt or response) instead of a
+   * plain HTTP request. Node-only (Bun/Node entrypoints). The options are
+   * per request: `reuseScope` in them names what this request may share a
+   * connection with (failover and retries keep it).
+   */
+  confidential?: ConfidentialRequestOptions;
 }
 
 export interface RequestResponseLogRequestInput {
@@ -902,7 +1275,52 @@ export class RoutstrClient {
     }
   }
 
+  /**
+   * The usage row and the key balance of an upstream error a confidential
+   * session returned: the charge is the verified receipt's
+   * (`confidentialSettled`, also in `x-routstr-cost-msats`).
+   */
+  private async _accountConfidentialUpstreamError(
+    params: RouteRequestParams & { mode: EnclavaMode },
+    prepared: Awaited<ReturnType<RoutstrClient["_prepareRoutedRequest"]>>
+  ): Promise<number> {
+    const source = prepared.response;
+    const settlement = (await (source as any).confidentialSettled?.catch(() => undefined)) as
+      | { costMsats?: unknown }
+      | undefined;
+    // Headers only: the body is the caller's to read.
+    const headers = new Headers(source.headers);
+    const cost = settlement?.costMsats;
+    if (typeof cost === "number" && Number.isFinite(cost) && cost >= 0) {
+      headers.set("x-routstr-cost-msats", String(cost));
+    }
+    const response = new Response(null, { status: source.status, headers });
+    const satsSpent = await this._handlePostResponseBalanceUpdate({
+      sessionId: params.sessionId,
+      logger: params.logger,
+      mode: params.mode,
+      token: prepared.tokenUsed,
+      baseUrl: prepared.baseUrlUsed,
+      response,
+      responseBody: null,
+      modelId: prepared.modelId,
+      lifecycleRequestId: params.lifecycle?.requestId,
+      clientApiKey: prepared.clientApiKey,
+    });
+    (source as any).satsSpent = satsSpent;
+    if ((response as any).usageEntryId !== undefined) (source as any).usageEntryId = (response as any).usageEntryId;
+    return satsSpent;
+  }
+
   private async _routeRequest(params: RouteRequestParams & { mode: EnclavaMode }): Promise<Response> {
+    // Refuse before any credential or deposit: the confidential transport
+    // only speaks chat completions and image generation, and must never
+    // fall back to plaintext.
+    if (params.confidential && !isConfidentialEndpoint(params.method, params.path)) {
+      throw new Error(
+        `confidential mode supports only POST /v1/chat/completions and /v1/images/generations, not ${params.method} ${params.path}`
+      );
+    }
     const preparing = this._prepareRoutedRequestWithMintFailover(params);
     let prepared: Awaited<typeof preparing>;
     try {
@@ -920,6 +1338,17 @@ export class RoutstrClient {
       // Error payment recovery is handled in _handleErrorResponse. There is no
       // successful usage to account for; keep finalization off passthrough errors.
       if ((prepared.response as any).passthrough) {
+        // Except an upstream error through a confidential session: the node
+        // settled it (the session fee, the abandon fee, or for a 5xx up to the
+        // reservation) and its receipt names the charge, so it is accounted
+        // like any settled request.
+        if (prepared.response.headers.has("x-routstr-confidential-sid")) {
+          const accounting = this._accountConfidentialUpstreamError(params, prepared).catch((error) => {
+            this._log(params.logger, "ERROR", "[RoutstrClient] accounting a confidential upstream error failed:", error);
+            return 0;
+          });
+          (prepared.response as any).finalize = () => accounting;
+        }
         return prepared.response;
       }
 
@@ -973,6 +1402,38 @@ export class RoutstrClient {
       }
 
       const runFinalize = async (): Promise<number> => {
+        // A confidential response settles on the node after its body ends
+        // (usage proof + charge); balance accounting must read it afterwards.
+        // A failed settlement check already errored the response stream; the
+        // balance is still re-read, since the node may have charged.
+        const settlement = (await (prepared.response as any).confidentialSettled?.catch((error: unknown) => {
+          // The message only: never the error object, whose fields are the
+          // transport's.
+          this._log(
+            params.logger,
+            "ERROR",
+            "[RoutstrClient] confidential settlement check failed:",
+            error instanceof Error ? `${error.name}: ${error.message}` : String(error)
+          );
+          return undefined;
+        })) as { costMsats?: unknown } | undefined;
+        // The node's charge from the verified receipt. A confidential chat
+        // response carries no cost of its own (the provider's usage event
+        // has none, and a stream's headers left before the receipt existed):
+        // without this the request is accounted at 0 sats.
+        if (
+          typeof settlement?.costMsats === "number" &&
+          Number.isFinite(settlement.costMsats) &&
+          settlement.costMsats >= 0
+        ) {
+          try {
+            if (!accountingResponse.headers.has("x-routstr-cost-msats")) {
+              accountingResponse.headers.set("x-routstr-cost-msats", String(settlement.costMsats));
+            }
+          } catch {
+            // Immutable headers: accounting falls back to the usage event.
+          }
+        }
         const { capturedUsage, capturedResponseId } = await prepared.usagePromise;
         const usage = capturedUsage ?? prepared.capturedUsage ??
           (!isSSE ? extractUsageFromResponseBody(jsonBody) ?? undefined : undefined);
@@ -1035,16 +1496,82 @@ export class RoutstrClient {
     let previousPreflightBaseUrl = params.baseUrl;
     const attempted = new Set<string>();
     const triedModelPaths = new Set<string>();
+    let failoverReason = "preflight_funding";
+    // The first node that did not qualify for a confidential session: its
+    // error is the one reported when no other node qualifies either.
+    let firstQualifyError: unknown;
+    const cooling: ConfidentialCooling = new Map();
     for (;;) {
       if (current.signal?.aborted) throw new DOMException("The operation was aborted.", "AbortError");
       try {
-        if (current !== params) await current.lifecycle?.event("preflight_provider_failover", { from: previousPreflightBaseUrl, to: current.baseUrl, reason: "preflight_funding" });
+        if (current !== params) await current.lifecycle?.event("preflight_provider_failover", { from: previousPreflightBaseUrl, to: current.baseUrl, reason: failoverReason });
         previousPreflightBaseUrl = current.baseUrl;
         return await this._prepareRoutedRequest(current, attempted);
       } catch (caught) {
         throwIfFundingAborted(current.signal);
+        // A node whose signed offer does not qualify (unreachable, not signed
+        // by a pinned key, another upstream host, the model not priced, the
+        // request not one it can pin): nothing was spent on it, so the next
+        // confidential node is tried, as the failover path does for its
+        // candidates. Never for a caller-pinned provider or model path, and
+        // never for a failure that is this client's own.
+        if (
+          caught !== null &&
+          typeof caught === "object" &&
+          confidentialQualifyFailures.has(caught) &&
+          current.confidential
+        ) {
+          // A probe's own failure replaces the cooldown error that skipped
+          // the node earlier: the probe did ask it.
+          if (current.confidentialOfferProbe === current.baseUrl) firstQualifyError = caught;
+          firstQualifyError ??= caught;
+          if (isLocalConfidentialFailure(caught)) throw firstQualifyError;
+          if (current.confidentialOfferProbe !== current.baseUrl) noteConfidentialCooling(cooling, current.baseUrl, caught);
+          const pinnedSelector = this._findModelPathHeader(current.headers ?? {});
+          let next: string | null = null;
+          if (current.modelId && !current.pinnedProvider && !(pinnedSelector && !current.autoModelPath)) {
+            attempted.add(current.baseUrl);
+            next = this._findNextBestProvider(
+              current.modelId,
+              current.baseUrl,
+              attempted,
+              await this._fundedMintUrls(),
+              current.mode,
+              true
+            );
+            if (next && attempted.has(next)) next = null;
+          }
+          // Every candidate left is cooling: the one whose cooldown ends first.
+          const probe = next ? undefined : takeConfidentialProbe(cooling);
+          if (probe === current.baseUrl) {
+            current = { ...current, confidentialOfferProbe: probe };
+            continue;
+          }
+          next ??= probe ?? null;
+          if (!next) throw firstQualifyError;
+          this._log(params.logger,
+            "WARN",
+            `[RoutstrClient] routeRequest: ${current.baseUrl} does not qualify for a confidential session; trying ${next}`,
+            caught instanceof Error ? caught.message : String(caught)
+          );
+          failoverReason = "confidential_not_qualified";
+          // An SDK-chosen model path belongs to the node it was chosen for.
+          current = {
+            ...current,
+            baseUrl: next,
+            headers: Object.fromEntries(
+              Object.entries(current.headers ?? {}).filter(
+                ([name]) => name.toLowerCase() !== MODEL_PATH_HEADER
+              )
+            ),
+            autoModelPath: undefined,
+            confidentialOfferProbe: probe,
+          };
+          continue;
+        }
         if (!(caught instanceof PreflightFundingError)) throw caught;
         const error = caught.failure;
+        failoverReason = "preflight_funding";
         if (isProviderPrewriteError(error)) this.providerManager.markFailed(current.baseUrl, error.name);
         const reason = isProviderPrewriteError(error) ? "provider_prewrite"
           : isRefundPendingKeyError(error) ? "refund_pending" : "provider_mint_balance";
@@ -1058,13 +1585,7 @@ export class RoutstrClient {
         // Prefer providers the funded mints can already pay. A provider that
         // needs a fresh bootstrap key is still a candidate: the deposit is
         // sized by this request, exactly as for any other provider.
-        const fundedMints = Object.entries(
-          await this.walletAdapter.getBalances()
-        )
-          .filter(([, balance]) => typeof balance === "number" && balance > 0)
-          .map(([mintUrl]) =>
-            mintUrl.endsWith("/") ? mintUrl.slice(0, -1) : mintUrl
-          );
+        const fundedMints = await this._fundedMintUrls();
         if (current.autoModelPath) {
           triedModelPaths.add(modelPathCandidateKey(
             current.baseUrl, current.autoModelPath.selector
@@ -1092,7 +1613,8 @@ export class RoutstrClient {
               current.baseUrl,
               attempted,
               fundedMints,
-              current.mode
+              current.mode,
+              Boolean(current.confidential)
             );
             if (!fallback || attempted.has(fallback)) throw error;
             this._log(params.logger,
@@ -1123,7 +1645,8 @@ export class RoutstrClient {
           current.baseUrl,
           attempted,
           fundedMints,
-          current.mode
+          current.mode,
+          Boolean(current.confidential)
         );
         if (!nextProvider || attempted.has(nextProvider)) throw error;
         this._log(params.logger,
@@ -1133,6 +1656,13 @@ export class RoutstrClient {
         current = { ...current, baseUrl: nextProvider };
       }
     }
+  }
+
+  /** The mints the wallet holds a balance on (no trailing slash). */
+  private async _fundedMintUrls(): Promise<string[]> {
+    return Object.entries(await this.walletAdapter.getBalances())
+      .filter(([, balance]) => typeof balance === "number" && balance > 0)
+      .map(([mintUrl]) => (mintUrl.endsWith("/") ? mintUrl.slice(0, -1) : mintUrl));
   }
 
   private async _prepareRoutedRequest(params: RouteRequestParams & { mode: EnclavaMode }, priorExclusions?: ReadonlySet<string>): Promise<{
@@ -1183,6 +1713,34 @@ export class RoutstrClient {
         modelId
       );
       selectedModel = providerModel ?? undefined;
+    }
+
+    // A confidential request: the node must hold a valid offer for the model
+    // before a token is spent on it, and the request must be one the session
+    // can pin under that offer; the offer also sizes the deposit. The model
+    // is the id the body will carry to this node (its own spelling of the
+    // caller's id, see the body rewrite below), which is what its offer prices.
+    const confidentialImages =
+      params.confidential !== undefined && confidentialKind(requestPath) === "images";
+    const confidentialModelId = params.confidential
+      ? this._confidentialBodyModelId(body, headers, selectedModel)
+      : undefined;
+    const confidentialOffer = params.confidential
+      ? await qualifyConfidentialNode(
+          baseUrl,
+          confidentialModelId,
+          params.confidential,
+          confidentialImages ? "images" : "chat",
+          body,
+          params.confidentialOfferProbe === baseUrl
+        ).catch((error: unknown) => {
+          // Nothing was spent on this node: the caller may try another one.
+          if (error !== null && typeof error === "object") confidentialQualifyFailures.add(error);
+          throw error;
+        })
+      : undefined;
+
+    if (modelId) {
       if (selectedModel) {
         const requestMessages = Array.isArray(
           (body as { messages?: unknown })?.messages
@@ -1195,7 +1753,10 @@ export class RoutstrClient {
         // (the OpenAI-standard chat field routstrd injects as its default
         // cap) and `max_output_tokens` (Responses API). Undefined prices at
         // the provider's worst-case max_completion_cost.
-        requestMaxTokens = completionCapFromBody(requestBodyForPricing);
+        // A confidential session pins the smallest limit the caller set.
+        requestMaxTokens = params.confidential
+          ? callerMaxTokens(requestBodyForPricing)
+          : completionCapFromBody(requestBodyForPricing);
 
         this._log(params.logger,
           "DEBUG",
@@ -1207,7 +1768,16 @@ export class RoutstrClient {
           }
         );
 
-        requiredSats = this.providerManager.getRequiredSatsForModel(
+        requiredSats = params.confidential
+          ? confidentialRequiredSats(selectedModel, requestMaxTokens, confidentialOffer) ??
+            this.providerManager.getRequiredSatsForModel(
+              selectedModel,
+              [],
+              requestMaxTokens,
+              { model: selectedModel.id, max_tokens: requestMaxTokens },
+              params.autoModelPath?.satsPricing
+            )
+          : this.providerManager.getRequiredSatsForModel(
           selectedModel,
           requestMessages,
           requestMaxTokens,
@@ -1220,6 +1790,16 @@ export class RoutstrClient {
     if ((params.mode === "required" || params.mode === "exclude") && modelId && !selectedModel) {
       throw new EnclavaNotEligibleError(params.mode, "no-eligible-provider");
     }
+    // A confidential image request: the deposit is the signed per-image price.
+    if (confidentialImages) {
+      const imageSats = confidentialImageRequiredSats(
+        confidentialOffer,
+        String(confidentialModelId ?? ""),
+        (body ?? {}) as Record<string, unknown>
+      );
+      if (imageSats !== undefined) requiredSats = imageSats;
+    }
+
     let requestBody = body;
     if (body && typeof body === "object") {
       const bodyObj = body as Record<string, unknown>;
@@ -1387,6 +1967,7 @@ export class RoutstrClient {
       pinnedProvider: params.pinnedProvider,
       logger: params.logger, mode: params.mode,
       requestedModelId: modelId,
+      confidential: params.confidential,
       ...(priorExclusions?.size ? { failures: {
         attemptedProviders: new Set(priorExclusions),
         providerWideExclusions: new Set(priorExclusions),
@@ -1418,6 +1999,12 @@ export class RoutstrClient {
         const requestResponseLogId = (response as any).requestResponseLogId as
           | string
           | undefined;
+        // Raw logging is off for confidential responses unless the request
+        // opted in (see `_makeRequest`).
+        const logSink: RequestResponseLogSink | undefined = (response as any)
+          .requestResponseLogSuppressed
+          ? undefined
+          : this.requestResponseLogSink;
 
         const stopInspection = new AbortController();
         const reader = clientStream.getReader();
@@ -1456,6 +2043,13 @@ export class RoutstrClient {
         (processedResponse as any).selectedMintUrl =
           (response as any).selectedMintUrl;
         (processedResponse as any).requestResponseLogId = requestResponseLogId;
+        (processedResponse as any).requestResponseLogSuppressed = (
+          response as any
+        ).requestResponseLogSuppressed;
+        // finalize() awaits a confidential response's settlement through this.
+        (processedResponse as any).confidentialSettled = (
+          response as any
+        ).confidentialSettled;
 
         usagePromise = inspectSSEWebStream(
           inspectStream,
@@ -1471,7 +2065,7 @@ export class RoutstrClient {
             signal: stopInspection.signal,
             onErrorEnvelope: () => { (processedResponse as any).streamError = true; },
             onRawChunk: (_chunk, sequence, text) => {
-              void this.requestResponseLogSink?.logResponseChunk?.(
+              void logSink?.logResponseChunk?.(
                 requestResponseLogId,
                 sequence,
                 text
@@ -1479,10 +2073,10 @@ export class RoutstrClient {
             },
           }
         ).then(async (result) => {
-          await this.requestResponseLogSink?.logResponseEnd?.(requestResponseLogId);
+          await logSink?.logResponseEnd?.(requestResponseLogId);
           return result;
         }).catch(async (error) => {
-          await this.requestResponseLogSink?.logResponseError?.(requestResponseLogId, error);
+          await logSink?.logResponseError?.(requestResponseLogId, error);
           throw error;
         });
 
@@ -1566,6 +2160,8 @@ export class RoutstrClient {
     networkRetryCount?: number;
     /** Route the request body through Tinfoil SecureClient.fetch (EHBP). */
     tinfoilEnabled?: boolean;
+    /** Run the request as a confidential-upstream session. */
+    confidential?: ConfidentialRequestOptions;
     /** Secret scoping Tinfoil's prompt cache for this request. */
     userCacheSecret?: string;
     /** File path for the persisted default secret (client-level). */
@@ -1606,9 +2202,17 @@ export class RoutstrClient {
     // one, so the fetch AND the body read are both bounded: a provider that
     // accepts the connection and then goes quiet no longer holds the request
     // until the runtime's ~300 s network timeout.
+    //
+    // Not for a confidential attempt: its transport has its own limits for
+    // every phase and takes the caller's signal, and a local timeout would
+    // send the request down the network-failure path, which fails over. Once
+    // the body was released to the provider, a failover would run (and pay
+    // for) the request a second time on another node.
     const deadline = createDeadlineHandle({
       signal,
-      deadlines: params.deadlines,
+      deadlines: params.confidential
+        ? { ttfbMs: 0, idleMs: 0, bodyMs: 0 }
+        : params.deadlines,
       baseUrl,
       // Only a streaming request has a meaningful "first byte" of its own: for
       // `stream: false` the headers do not arrive until generation finishes, so
@@ -1665,8 +2269,15 @@ export class RoutstrClient {
           [token, params.userCacheSecret],
         ));
       }
+      // A confidential request exists so that its prompt and response stay
+      // on this machine and out of every log: the raw request/response sink
+      // is skipped for it unless the caller opted in (`logPlaintext`).
+      const logSink: RequestResponseLogSink | undefined =
+        params.confidential && params.confidential.logPlaintext !== true
+          ? undefined
+          : this.requestResponseLogSink;
       let requestLogId: string | undefined;
-      try { requestLogId = await this.requestResponseLogSink?.logRequest?.({
+      try { requestLogId = await logSink?.logRequest?.({
         requestId: params.lifecycle?.requestId,
         attemptId: attempt?.attemptId,
         ordinal: attempt?.ordinal,
@@ -1686,12 +2297,33 @@ export class RoutstrClient {
 
       let response: Response;
       try {
-        const dispatch = guardedProviderFetch(baseUrl, this.providerFetch(baseUrl, params.mode));
-        response = tinfoilEnabled
+        // A confidential request never goes through `providerFetch` (plain
+        // or Enclava-attested): its transport is the TLS relay, and there is
+        // no plaintext fallback.
+        const dispatch = params.confidential
+          ? undefined
+          : guardedProviderFetch(baseUrl, this.providerFetch(baseUrl, params.mode));
+        response = params.confidential
+          ? await requireConfidentialTransport()({
+              baseUrl,
+              body,
+              bearer: token,
+              options: params.confidential,
+              // Requests of different scopes never share a connection to the provider.
+              reuseScope: params.confidential.reuseScope,
+              // Chat: the node's announced reservation may not exceed what its
+              // own formula gives for this model on this node (none when the
+              // client cannot compute that bound).
+              maxReservationMsat: confidentialCeiling(params.selectedModel),
+              method,
+              path,
+              signal,
+            })
+          : tinfoilEnabled
           ? await fetchTinfoilPreservingPlaintextErrors(
               {
                 baseUrl,
-                providerFetch: dispatch,
+                providerFetch: dispatch!,
                 userCacheSecret: params.userCacheSecret,
                 tinfoilCacheSecretPath: params.tinfoilCacheSecretPath,
               },
@@ -1703,7 +2335,7 @@ export class RoutstrClient {
                 signal: attemptSignal,
               }
             )
-          : await dispatch(url, {
+          : await dispatch!(url, {
               method,
               headers,
               body: requestBodyText,
@@ -1799,12 +2431,27 @@ export class RoutstrClient {
       (response as any).token = token;
       (response as any).selectedMintUrl = params.selectedMintUrl;
       (response as any).requestResponseLogId = requestLogId;
-      await this.requestResponseLogSink?.logResponseStart?.(requestLogId, response);
+      if (!logSink) (response as any).requestResponseLogSuppressed = true;
+      await logSink?.logResponseStart?.(requestLogId, response);
 
       const contentType = response.headers.get("content-type") || "";
 
       if (!response.ok) {
-        void this.requestResponseLogSink?.logResponseBody?.(requestLogId, response.clone());
+        void logSink?.logResponseBody?.(requestLogId, response.clone());
+        // An HTTP error the *upstream* returned through a confidential session
+        // (the transport marks those with the session id; a node-side refusal
+        // carries no sid). The node has settled it: a 4xx/503 at the session
+        // fee, another 5xx at the full reservation. Failing over would run the
+        // same request again on another node and pay for it twice, and the
+        // refund/cooldown logic below was written for node-originated errors.
+        if (params.confidential && response.headers.has("x-routstr-confidential-sid")) {
+          this._log(params.logger, "WARN", "[RoutstrClient] confidential upstream error; returned as is (no failover)", {
+            baseUrl,
+            status: response.status,
+          });
+          (response as any).passthrough = true;
+          return response;
+        }
         const requestId =
           response.headers.get("x-routstr-request-id") || undefined;
         // Capture the wire-level envelope before the body read consumes the response.
@@ -1881,7 +2528,7 @@ export class RoutstrClient {
       }
 
       if (!isEventStreamContentType(contentType)) {
-        void this.requestResponseLogSink?.logResponseBody?.(requestLogId, response.clone());
+        void logSink?.logResponseBody?.(requestLogId, response.clone());
       }
 
       (response as any).releaseHold = releaseHold;
@@ -1899,6 +2546,33 @@ export class RoutstrClient {
         endedAt: Date.now(), outcome: signal?.aborted || error?.name === "AbortError" ? "aborted" : "failed",
         failurePhase: "network", errorType: error?.name,
       });
+      if (params.confidential) {
+        // The body was released: the provider may have run the request. No
+        // retry, top-up or failover may send it again, whatever the error says.
+        if (mayHaveReachedProvider(error)) throw error;
+        // A confidential error's message may carry the node's own text (a
+        // close reason): its type decides, never `isNetworkErrorMessage`.
+        if (confidentialErrorCode(error) !== undefined) {
+          if (!headersReceived && !signal?.aborted && confidentialFailoverError(error)) {
+            const code = confidentialErrorCode(error);
+            this._log(params.logger, "ERROR", "[RoutstrClient] confidential connection failed before release", {
+              baseUrl,
+              code,
+              error: error instanceof Error ? error.message : String(error),
+            });
+            return await this._handleErrorResponse(
+              params,
+              token,
+              -1, // a connection failure: no status
+              undefined,
+              // A fixed text: nothing of the node's reaches the error parser.
+              `confidential connection failed before release (${code})`,
+              params.retryCount ?? 0
+            );
+          }
+          throw error;
+        }
+      }
       // Handle network errors with failover. Classified by message *and* by
       // the system error code the runtime attaches (Bun: `error.code`, undici:
       // `error.cause.code`) so a reworded runtime message cannot silently send
@@ -2079,24 +2753,48 @@ export class RoutstrClient {
   }
 
   /**
-   * Mint-aware failover candidate search. Omits the mint option entirely
-   * when the wallet has no funded mints, so providers are never filtered on
-   * an empty set (and callers/tests observe the plain three-argument call).
+   * The `model` a confidential request's body carries to a node: the id the
+   * body rewrite in `_prepareRoutedRequest` puts there (a pinned model path's
+   * model id, else the node's own id for the requested model), or the
+   * caller's own when nothing rewrites it.
    */
+  private _confidentialBodyModelId(
+    body: unknown,
+    headers: Record<string, string>,
+    selectedModel: Model | undefined
+  ): unknown {
+    const bodyModel = (body as { model?: unknown } | undefined)?.model;
+    if (typeof bodyModel !== "string") return bodyModel;
+    const selector = this._findModelPathHeader(headers);
+    return (selector ? selectorModelId(selector) : null) ?? selectedModel?.id ?? bodyModel;
+  }
+
   private _enclavaRankingOptions(mode: EnclavaMode) {
     if (mode !== "required" && mode !== "exclude") return {};
     return { providerEligible: (baseUrl: string) =>
       eligibleForMode(mode, this.isEnclavaPinned(baseUrl)) };
   }
 
+  /**
+   * Mint-aware failover candidate search. Omits the mint option entirely
+   * when the wallet has no funded mints and no filter applies, so providers
+   * are never filtered on an empty set (and callers/tests observe the plain
+   * three-argument call).
+   *
+   * The filters intersect: the Enclava mode's eligibility (`required`:
+   * pinned nodes only, `exclude`: no pinned node) and, for a confidential
+   * request, a node that advertises confidential sessions for the model. A
+   * confidential request never falls back to a plaintext node.
+   */
   private _findNextBestProvider(
     modelId: string,
     currentBaseUrl: string,
     attempted: ReadonlySet<string>,
     fundedMints: string[],
-    mode: EnclavaMode
+    mode: EnclavaMode,
+    requireConfidential = false
   ): string | null {
-    if (fundedMints.length === 0 && mode !== "required" && mode !== "exclude") {
+    if (fundedMints.length === 0 && mode !== "required" && mode !== "exclude" && !requireConfidential) {
       return this.providerManager.findNextBestProvider(
         modelId,
         currentBaseUrl,
@@ -2108,7 +2806,13 @@ export class RoutstrClient {
       modelId,
       currentBaseUrl,
       attempted,
-      { acceptableMintUrls: fundedMints, ...eligibility }
+      {
+        ...(fundedMints.length > 0 || mode === "required" || mode === "exclude"
+          ? { acceptableMintUrls: fundedMints }
+          : {}),
+        ...eligibility,
+        ...(requireConfidential ? { requireConfidential: true } : {}),
+      }
     );
     return candidate && eligibility.providerEligible?.(candidate) === false ? null : candidate;
   }
@@ -2194,6 +2898,8 @@ export class RoutstrClient {
       lifecycle?: RequestLifecycleContext;
       transportState?: { nodeRequestId?: string; baseUrl?: string; attemptId?: string; errorType?: string; errorCode?: string };
       attemptKind?: "mint_retry";
+      /** Run as a confidential-upstream session (failover keeps it). */
+      confidential?: ConfidentialRequestOptions;
     },
     token: string,
     status: number,
@@ -3060,7 +3766,8 @@ export class RoutstrClient {
             baseUrl,
             failures.attemptedProviders,
             fundedMintUrlsForFailover,
-            params.mode
+            params.mode,
+            Boolean(params.confidential)
           );
           if (nextProvider && failures.attemptedProviders.has(nextProvider)) {
             nextProvider = null;
@@ -3082,7 +3789,8 @@ export class RoutstrClient {
         baseUrl,
         failures.attemptedProviders,
         fundedMintUrlsForFailover,
-        params.mode
+        params.mode,
+        Boolean(params.confidential)
       );
     }
 
@@ -3099,6 +3807,10 @@ export class RoutstrClient {
         | undefined;
       let newModel: Model = selectedModel;
       let newRequiredSats = params.requiredSats;
+      // Confidential candidates skipped for their offer cooldown, and the one
+      // the next qualification probes (the last candidate left).
+      const cooling: ConfidentialCooling = new Map();
+      let probeProvider: string | undefined;
 
       while (nextProvider) {
         this._assertModeAllowsProvider(nextProvider, params.mode);
@@ -3130,7 +3842,7 @@ export class RoutstrClient {
           ? ((body as { messages?: unknown }).messages as any[])
           : [];
 
-        newRequiredSats =
+        const plainRequiredSats = () =>
           this.providerManager.getRequiredSatsForModel(
             newModel,
             messagesForPricing,
@@ -3140,6 +3852,63 @@ export class RoutstrClient {
               : undefined,
             nextModelPathPricing
           );
+        let failoverOffer: ConfidentialDepositOffer | undefined;
+        // An image request's deposit is the signed per-image price on this
+        // node, as for the first node; the chat formula would fall back to
+        // the model's listed maximum, far below what the node reserves.
+        let failoverImageSats: number | undefined;
+        if (params.confidential) {
+          // Never spend on a node that would refuse the session: qualify its
+          // signed offer first, and move on to the next node if it fails.
+          try {
+            const failoverKind = confidentialKind(params.path) === "images" ? "images" : "chat";
+            failoverOffer = await qualifyConfidentialNode(
+              nextProvider,
+              newModel.id,
+              params.confidential,
+              failoverKind,
+              body,
+              probeProvider === nextProvider
+            );
+            if (failoverKind === "images") {
+              failoverImageSats = confidentialImageRequiredSats(
+                failoverOffer,
+                newModel.id,
+                (body ?? {}) as Record<string, unknown>
+              );
+            }
+          } catch (error) {
+            this._log(params.logger,
+              "WARN",
+              `[RoutstrClient] _handleErrorResponse: ${nextProvider} does not qualify for a confidential session; trying another provider`,
+              error instanceof Error ? error.message : String(error)
+            );
+            if (probeProvider !== nextProvider) noteConfidentialCooling(cooling, nextProvider, error);
+            attemptedForSpend.add(nextProvider);
+            nextProvider = this._findNextBestProvider(
+              failoverModelId,
+              baseUrl,
+              attemptedForSpend,
+              fundedMintUrlsForFailover,
+              params.mode,
+              true
+            );
+            if (nextProvider && attemptedForSpend.has(nextProvider)) {
+              nextProvider = null;
+            }
+            // Every candidate left is cooling: the one whose cooldown ends first.
+            if (!nextProvider) {
+              probeProvider = takeConfidentialProbe(cooling);
+              nextProvider = probeProvider ?? null;
+            }
+            continue;
+          }
+        }
+        newRequiredSats = params.confidential
+          ? failoverImageSats ??
+            confidentialRequiredSats(newModel, params.maxTokens, failoverOffer) ??
+            plainRequiredSats()
+          : plainRequiredSats();
 
         if (params.tinfoilEnabled) {
           this._log(params.logger,
@@ -3212,7 +3981,8 @@ export class RoutstrClient {
                   baseUrl,
                   attemptedForSpend,
                   fundedMintUrlsForFailover,
-                  params.mode
+                  params.mode,
+                  Boolean(params.confidential)
                 );
                 if (nextProvider && attemptedForSpend.has(nextProvider)) {
                   nextProvider = null;
@@ -3230,7 +4000,8 @@ export class RoutstrClient {
               baseUrl,
               attemptedForSpend,
               fundedMintUrlsForFailover,
-              params.mode
+              params.mode,
+              Boolean(params.confidential)
             );
             if (nextProvider && attemptedForSpend.has(nextProvider)) {
               nextProvider = null;
@@ -3861,8 +4632,8 @@ export class RoutstrClient {
       snapshot.tokenBalanceUnit
     );
     // Maintain the margin up front: proactively top up whenever the available
-    // balance is below the request price scaled by TOPUP_MARGIN, so the
-    // key stays covered at the margin instead of reacting only after a 402.
+    // balance is below the request price scaled by TOPUP_MARGIN, so the key
+    // stays covered at the margin instead of reacting only after a 402.
     const targetSats = snapshot.requiredSats * TOPUP_MARGIN;
     if (snapshotAvailableSats >= targetSats) return;
 

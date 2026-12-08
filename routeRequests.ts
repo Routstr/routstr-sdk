@@ -7,6 +7,8 @@ import { beginRequestLifecycle, shouldTrackRequestLifecycle, type RequestLifecyc
  * provider based on model pricing, with automatic Cashu token handling.
  */
 
+import { confidentialErrorCode } from "./client/confidential/errors";
+import type { ConfidentialRequestOptions } from "./client/confidential/transport";
 import type { Model, Message, SdkLogger } from "./core/types";
 import type { DiscoveryAdapter } from "./discovery/interfaces";
 import type {
@@ -84,6 +86,11 @@ export interface RouteRequestOptions {
   userCacheSecret?: string;
   /** Optional: force a specific provider base URL */
   forcedProvider?: string;
+  /**
+   * Optional: run the request as a confidential-upstream session (node-only).
+   * Only nodes that advertise `confidential_upstream` for the model are used.
+   */
+  confidential?: ConfidentialRequestOptions;
   /** Wallet adapter for Cashu operations */
   walletAdapter: WalletAdapter;
   /** Storage adapter for caching */
@@ -192,6 +199,7 @@ async function resolveRouteRequestContext(
   } = await resolveRequestContext({
       modelId,
       forcedProvider,
+      requireConfidential: Boolean(options.confidential),
       inputHeaders: headers,
       autoModelPath: options.autoModelPath,
       walletAdapter,
@@ -300,6 +308,7 @@ export async function routeRequests(
       mintUrl,
       modelId,
       userCacheSecret: options.userCacheSecret,
+      confidential: options.confidential,
       // The forced provider is a pin: it must reach _handleErrorResponse so a
       // failed request is not silently re-sent to a different node.
       pinnedProvider,
@@ -323,7 +332,9 @@ export async function routeRequests(
     await lifecycle?.finish({ outcome: options.signal?.aborted || (error instanceof Error && error.name === "AbortError") ? "aborted" : "failed", errorType: error instanceof Error ? error.name : "Error" });
     if (error instanceof Error && lifecycle) Object.assign(error, { requestId: lifecycle.requestId });
     // Consumers should use the branded predicates: bundles contain separate class copies.
-    if (isInsufficientBalanceError(error)) {
+    // A confidential error is read by shape: the transport that threw it may
+    // come from another entrypoint's bundle.
+    if (isInsufficientBalanceError(error) || confidentialErrorCode(error) !== undefined) {
       throw error;
     }
 

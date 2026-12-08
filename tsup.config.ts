@@ -21,6 +21,22 @@ export default defineConfig({
   sourcemap: true,
   clean: true,
   onSuccess: packEnclavaVerifier,
-  external: ["#enclava-verifier", "better-sqlite3", "bun:sqlite", "applesauce-sqlite"],
+  external: [
+    "#enclava-verifier",
+    "better-sqlite3",
+    "bun:sqlite",
+    "applesauce-sqlite",
+    // Confidential-upstream TLS fork runtime deps: resolved from the consumer's
+    // node_modules at runtime, never bundled.
+    "@noble/ciphers",
+    "@noble/curves",
+    "@noble/hashes",
+    "@peculiar/asn1-cms",
+    "@peculiar/asn1-ecc",
+    "@peculiar/asn1-rsa",
+    "@peculiar/asn1-schema",
+    "@peculiar/x509",
+    "micro-rsa-dsa-dh",
+  ],
   treeshake: true,
 });

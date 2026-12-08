@@ -1713,7 +1713,7 @@ export class ProviderManager {
     modelId: string,
     currentBaseUrl: string,
     attemptedProviders: ReadonlySet<string> = new Set(),
-    options: { acceptableMintUrls?: string[]; providerEligible?: (baseUrl: string) => boolean } = {}
+    options: { acceptableMintUrls?: string[]; requireConfidential?: boolean; providerEligible?: (baseUrl: string) => boolean } = {}
   ): string | null {
     try {
       // Empty when the wallet knows no funded mint; providerAcceptsAnyMint
@@ -1727,7 +1727,10 @@ export class ProviderManager {
         basket: WARM_COST_BASKET,
         providerEligible: options.providerEligible,
       }).find(
-        ({ baseUrl }) =>
+        ({ baseUrl, model }) =>
+          // A confidential request needs a node that offers confidential
+          // sessions for this model.
+          (!options.requireConfidential || Boolean(model.confidential_upstream)) &&
           baseUrl !== currentBaseUrl &&
           !attemptedProviders.has(baseUrl) &&
           this.providerAcceptsAnyMint(baseUrl, acceptableMints)
