@@ -54,31 +54,9 @@ export interface WalletAdapter {
   }>;
 
   /**
-   * Ask the mint which proofs of this encoded token it reports as SPENT.
-   *
-   * Recovery uses this to decide whether a top-up whose reclaim failed can
-   * never be reclaimed again. It is the only acceptable source for that
-   * decision: a swap error string is not evidence, and neither is a balance
-   * delta on the provider key.
-   *
-   * The hook takes the **token**, not decoded proofs, because a valid token may
-   * carry a short v2 keyset id that cannot be resolved without the mint's own
-   * keyset list — which is wallet state, not SDK state. Decode with the
-   * wallet's keysets (`wallet.decodeToken()` in cashu-ts), then check states.
-   *
-   * Contract:
-   * - return a secret only when the mint explicitly answered SPENT for it.
-   *   UNSPENT, PENDING, and missing answers must all be omitted.
-   * - throw when the answer is incomplete or untrustworthy (mint unreachable,
-   *   timeout, malformed response, unknown keyset) so the caller can log it.
-   *   Returning nothing is also safe — it never clears a row — but it hides a
-   *   mint that cannot answer.
-   * - never infer a state from local wallet bookkeeping or a swap error string.
-   *
-   * The SDK checks the answer against every proof secret it reads from the
-   * token offline, so a partial answer cannot clear a row.
-   *
-   * Optional: without it, recovery keeps the guard instead of clearing it.
+   * Decode the token with the wallet's keysets and check each proof with the mint (NUT-07).
+   * Return only the secrets the mint reports as SPENT. Throw if the check fails
+   * or the response is incomplete; an empty set means no proofs were reported spent.
    */
   checkTokenProofsSpent?(
     mintUrl: string,
