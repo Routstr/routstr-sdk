@@ -61,6 +61,24 @@
 - A `settled_cleanup_pending` row still needs only the local cleanup and makes
   no network calls.
 
+### A caller that gives up before the first token cools that model on the provider
+
+- When the caller's own signal aborts with no response headers, and the wait
+  already exceeded `CLIENT_ABORT_STALL_MS` (15 s), the client records a
+  model-scoped failure for that provider (reason
+  `Client aborted before first token`). The abort is a measurement of
+  first-token latency, not only a cancellation: without it the retry that
+  follows re-selects the same silent node and waits again, which is how one
+  slow provider looks like a broken node.
+- Deliberately narrow. Model-scoped only (10 s, doubling like any other
+  model-scoped strike), never a provider-wide or transport strike. Excluded:
+  a wait shorter than the threshold (ordinary cancellation), our own inference
+  deadline (already handled as a transport fault), pre-write refusals, and any
+  abort after headers have arrived.
+- `RoutstrClientConfig.clientAbortStallMs` (and the internal per-request
+  override) adjusts the threshold for hosts that know their callers' patience.
+
+
 ## 0.6.1
 
 ### Enclava releases are resolved from the image digest and SNP measurement

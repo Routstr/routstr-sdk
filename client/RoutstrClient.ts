@@ -102,7 +102,7 @@ import {
   type UsageTrackingData,
 } from "./usage";
 import { inspectSSEWebStream, isEventStreamContentType } from "./sse";
-import { createDeadlineHandle, withProgress, type InferenceDeadlines } from "./deadlines";
+import { CLIENT_ABORT_STALL_MS, createDeadlineHandle, withProgress, type InferenceDeadlines } from "./deadlines";
 import {
   isTinfoilModel,
   getTinfoilUpstreamModelId,
@@ -581,6 +581,13 @@ export interface RoutstrClientConfig {
    * (e.g. inside a routstrd data directory).
    */
   tinfoilCacheSecretPath?: string;
+  /**
+   * Minimum wait before a caller abort with no response headers is treated as
+   * evidence about the provider instead of plain cancellation. Defaults to
+   * `CLIENT_ABORT_STALL_MS` (15 s). Raise it where users cancel often; lower it
+   * only when the host knows its callers give up quickly.
+   */
+  clientAbortStallMs?: number;
 }
 
 // The private field cannot be copied (even by spreading a genuine handle).
@@ -615,6 +622,7 @@ export class RoutstrClient {
   private requestResponseLogSink?: RequestResponseLogSink;
   private userCacheSecret?: string;
   private tinfoilCacheSecretPath?: string;
+  private clientAbortStallMs?: number;
 
   /** In-flight topup promises keyed by `${baseUrl}:${apiKey}`. Concurrent
    *  callers — proactive spin-offs and 402 handlers alike — share a single
@@ -662,6 +670,7 @@ export class RoutstrClient {
     this.requestResponseLogSink = options.requestResponseLogSink;
     this.userCacheSecret = options.userCacheSecret;
     this.tinfoilCacheSecretPath = options.tinfoilCacheSecretPath;
+    this.clientAbortStallMs = options.clientAbortStallMs;
     // Use provided ProviderManager or create a new one
     this.providerManager =
       options.providerManager ??
@@ -1618,6 +1627,12 @@ export class RoutstrClient {
     signal?: AbortSignal;
     /** Local per-attempt budgets; see RouteRequestParams.deadlines. */
     deadlines?: InferenceDeadlines;
+    /**
+     * Minimum wait before a caller abort counts as a stall signal for this
+     * provider. Defaults to CLIENT_ABORT_STALL_MS; only tests and deployments
+     * that already know their callers' patience need to override it.
+     */
+    clientAbortStallMs?: number;
     /** SDK-pinned model path for this request, if any. */
     autoModelPath?: ModelPathPin;
     /** Caller forced a provider: never fail over to another node. */
@@ -1691,6 +1706,12 @@ export class RoutstrClient {
     if (params.transportState) params.transportState.attemptId = attempt?.attemptId;
     params = { ...params, attemptKind: undefined, reservationWait: params.reservationWait ?? {} };
     let headersReceived = false;
+    // When the fetch for this attempt starts. A caller that aborts with no
+    // headers has measured this wait for us (see the catch below), so it has to
+    // outlive the try block: the catch is a sibling scope, not a child. Stamped
+    // at attempt start too, so an abort in the gap before the fetch is measured
+    // instead of looking like an epoch-long wait.
+    let responseStartedAt = Date.now();
     const releaseHold = trackInFlight(providerKey(baseUrl, token), signal);
     try {
       const url = providerRequestUrl(baseUrl, path);
@@ -1729,6 +1750,9 @@ export class RoutstrClient {
       // request-response sink has its own header redaction; do not log raw headers.
 
       let response: Response;
+      // Headers arriving is what a caller actually measures, so the clock for
+      // "did this provider make the caller wait too long" starts here.
+      responseStartedAt = Date.now();
       try {
         const dispatch = guardedProviderFetch(baseUrl, this.providerFetch(baseUrl, params.mode));
         response = tinfoilEnabled
@@ -1955,6 +1979,40 @@ export class RoutstrClient {
       // the failover path even though the composed signal is now aborted.
       const localTimeout = deadline.timedOut();
       const networkFailure = isNetworkErrorMessage(transportMessage) || isNetworkErrorCode(transportCode);
+      // A caller that gives up with no response headers has measured this
+      // provider's first-token latency for us: the node sat silent longer than
+      // the caller would wait, and the retry that follows would otherwise pick
+      // the same node and wait again. Record a model-scoped cooldown so it does
+      // not. Excluded here: our own deadline (handled below as a transport
+      // fault), a pre-write refusal (it says nothing about speed), anything
+      // after headers (bytes already flowed), and waits short enough that
+      // ordinary cancellation is the likelier explanation.
+      const abortStallMs =
+        params.clientAbortStallMs ?? this.clientAbortStallMs ?? CLIENT_ABORT_STALL_MS;
+      // Routing looks providers up by the caller's canonical model id, not the
+      // current node's native spelling, so the cooldown uses the same identity.
+      const abortScopeModelId = params.requestedModelId ?? params.selectedModel?.id;
+      const abortWaitMs = Date.now() - responseStartedAt;
+      if (
+        !headersReceived &&
+        signal?.aborted === true &&
+        !localTimeout &&
+        !isProviderPrewriteError(error) &&
+        abortScopeModelId !== undefined &&
+        abortWaitMs >= abortStallMs
+      ) {
+        this.providerManager.markFailed(
+          baseUrl,
+          "Client aborted before first token",
+          abortScopeModelId
+        );
+        this._log(params.logger, "WARN", "[RoutstrClient] Client aborted before the first token; cooling this model on the provider", {
+          baseUrl,
+          modelId: abortScopeModelId,
+          waitedMs: abortWaitMs,
+          thresholdMs: abortStallMs,
+        });
+      }
       if (!headersReceived && !signal?.aborted && isProviderPrewriteError(error)) {
         deadline.dispose();
         return await this._handleErrorResponse(params, token, -1, undefined, undefined,
