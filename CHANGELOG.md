@@ -23,10 +23,12 @@
 - When every candidate is blocked, the caller gets the unresolved error rather
   than a generic `FailoverError`, with the node correlation id preserved as
   `nodeRequestId` (`requestId` belongs to the lifecycle).
-- The deposit pointer survives the whole request. A later `guard` hit or a 503
-  on the retry provider no longer replaces it: the most informative unresolved
-  error is kept in the request's shared history (dispatched with a correlation
-  id outranks dispatched without one, which outranks a guard refusal).
+- The deposit pointer survives the whole request, including its terminal paths.
+  A later `guard` hit or a 503 on the retry provider no longer replaces it: the
+  most informative unresolved error is kept in the request's shared history
+  (dispatched with a correlation id outranks dispatched without one, which
+  outranks a guard refusal). That ranking decides what a TEE stop throws and it
+  outranks a later candidate's pre-write refusal at exhaustion.
 - The TEE rule applies to the *failing candidate*, not only to the provider
   selected first. If an attested failover target is the one blocked, the request
   fails closed instead of moving to a later unpinned candidate in `auto` mode.

@@ -13,6 +13,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { RoutstrClient } from "../../client/RoutstrClient";
 import { ProviderTopUpUnresolvedError } from "../../wallet/BalanceManager";
+import { ProviderPrewriteError } from "../../client/ProviderFetch";
 import { createMemoryRequestLifecycleDriver } from "../../storage/requestLifecycle";
 import type { DiscoveryAdapter } from "../../discovery/interfaces";
 import type { Model } from "../../core/types";
@@ -421,6 +422,153 @@ describe("unresolved top-up failover", () => {
     });
     // The retry provider really was tried: this is not A failing twice.
     expect(fetchedUrls(fetchMock).some((url) => url.startsWith(NEXT_URL))).toBe(true);
+  });
+
+  it("keeps the dispatched pointer when the TEE stop lands on a later candidate", async () => {
+    // Reactive TEE exit: A deposits into doubt, B is attested and blocked.
+    // Failing closed is right; reporting B's guard instead of A's deposit is not.
+    const { client } = createClient((current) =>
+      current === BASE_URL ? NEXT_URL : null
+    );
+    vi.spyOn(client as any, "treatAsTee").mockImplementation(
+      (baseUrl: string) => baseUrl === NEXT_URL
+    );
+    vi.spyOn(client.getBalanceManager(), "getTokenBalance").mockResolvedValue({
+      amount: 1000,
+      reserved: 0,
+      unit: "msat",
+      apiKey: "",
+      isInvalidApiKey: false,
+      balanceUnknown: false,
+    });
+    vi.spyOn(client as any, "_assertFundingReady").mockResolvedValue(undefined);
+    const dispatched = new ProviderTopUpUnresolvedError(
+      BASE_URL,
+      "req-A",
+      undefined,
+      "dispatched"
+    );
+    const guardOnly = new ProviderTopUpUnresolvedError(
+      NEXT_URL,
+      undefined,
+      undefined,
+      "guard"
+    );
+    vi.spyOn(client as any, "_topUpOnce")
+      .mockRejectedValueOnce(dispatched)
+      .mockRejectedValueOnce(guardOnly);
+    vi.spyOn(client as any, "_spendToken").mockImplementation(
+      async ({ baseUrl }: { baseUrl: string }) =>
+        spendResultFor(baseUrl === BASE_URL ? MINT_A : MINT_B)
+    );
+    installFetch(() => insufficient402());
+    vi.spyOn(client as any, "_handlePostResponseBalanceUpdate").mockResolvedValue(0);
+
+    const failure = await client
+      .routeRequest(routeParams as any)
+      .then(() => undefined, (e: any) => e);
+
+    expect(failure).toMatchObject({
+      name: "ProviderTopUpUnresolvedError",
+      baseUrl: BASE_URL,
+      stage: "dispatched",
+      nodeRequestId: "req-A",
+    });
+  });
+
+  it("keeps the dispatched pointer when the TEE stop lands in the failover spend", async () => {
+    // Same precedence where the failover loop itself refuses to fund the next
+    // attested candidate: the loop already recorded A's deposit.
+    const { client } = createClient((current) =>
+      current === BASE_URL ? NEXT_URL : null
+    );
+    vi.spyOn(client as any, "treatAsTee").mockImplementation(
+      (baseUrl: string) => baseUrl === NEXT_URL
+    );
+    vi.spyOn(client.getBalanceManager(), "getTokenBalance").mockResolvedValue({
+      amount: 1000,
+      reserved: 0,
+      unit: "msat",
+      apiKey: "",
+      isInvalidApiKey: false,
+      balanceUnknown: false,
+    });
+    vi.spyOn(client as any, "_assertFundingReady").mockResolvedValue(undefined);
+    const dispatched = new ProviderTopUpUnresolvedError(
+      BASE_URL,
+      "req-A",
+      undefined,
+      "dispatched"
+    );
+    const guardOnly = new ProviderTopUpUnresolvedError(
+      NEXT_URL,
+      undefined,
+      undefined,
+      "guard"
+    );
+    vi.spyOn(client as any, "_topUpOnce").mockRejectedValueOnce(dispatched);
+    vi.spyOn(client as any, "_spendToken").mockImplementation(
+      async ({ baseUrl }: { baseUrl: string }) => {
+        if (baseUrl === NEXT_URL) throw guardOnly;
+        return spendResultFor(MINT_A);
+      }
+    );
+    installFetch(() => insufficient402());
+    vi.spyOn(client as any, "_handlePostResponseBalanceUpdate").mockResolvedValue(0);
+
+    const failure = await client
+      .routeRequest(routeParams as any)
+      .then(() => undefined, (e: any) => e);
+
+    expect(failure).toMatchObject({
+      name: "ProviderTopUpUnresolvedError",
+      baseUrl: BASE_URL,
+      stage: "dispatched",
+      nodeRequestId: "req-A",
+    });
+  });
+
+  it("keeps the dispatched pointer over a later candidate's pre-write refusal", async () => {
+    // A wrote nothing to doubt? No: A's deposit is in doubt. B failed before
+    // writing at all. Exhaustion must still report the money, not the refusal.
+    const { client } = createClient((current) =>
+      current === BASE_URL ? NEXT_URL : null
+    );
+    vi.spyOn(client.getBalanceManager(), "getTokenBalance").mockResolvedValue({
+      amount: 1000,
+      reserved: 0,
+      unit: "msat",
+      apiKey: "",
+      isInvalidApiKey: false,
+      balanceUnknown: false,
+    });
+    vi.spyOn(client as any, "_assertFundingReady").mockResolvedValue(undefined);
+    const dispatched = new ProviderTopUpUnresolvedError(
+      BASE_URL,
+      "req-A",
+      undefined,
+      "dispatched"
+    );
+    vi.spyOn(client as any, "_topUpOnce").mockRejectedValueOnce(dispatched);
+    vi.spyOn(client as any, "_spendToken").mockImplementation(
+      async ({ baseUrl }: { baseUrl: string }) => {
+        if (baseUrl === NEXT_URL) throw new ProviderPrewriteError("attestation failed before write");
+        return spendResultFor(MINT_A);
+      }
+    );
+    installFetch(() => insufficient402());
+    vi.spyOn(client as any, "_handlePostResponseBalanceUpdate").mockResolvedValue(0);
+
+    const failure = await client
+      .routeRequest(routeParams as any)
+      .then(() => undefined, (e: any) => e);
+
+    expect(failure).toMatchObject({
+      name: "ProviderTopUpUnresolvedError",
+      baseUrl: BASE_URL,
+      stage: "dispatched",
+      nodeRequestId: "req-A",
+    });
   });
 
   it("throws the unresolved error mid-request only when no provider is left", async () => {

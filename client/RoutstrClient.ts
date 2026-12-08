@@ -2631,7 +2631,12 @@ export class RoutstrClient {
             // policy promises where the request may go, and a silent move
             // would break it.
             const unresolved = unresolvedTopUp!;
-            if (this.treatAsTee(baseUrl, params.mode)) throw unresolved;
+            if (this.treatAsTee(baseUrl, params.mode)) {
+              // Fail closed exactly as before, but never with a weaker claim
+              // than the request already holds: shared history may carry a
+              // dispatched deposit from a provider tried earlier.
+              throw keepUnresolvedTopUp(failures.topUpUnresolved, unresolved) ?? unresolved;
+            }
             this.providerManager.markFailed(baseUrl, unresolved.name);
             failures.providerWideExclusions.add(baseUrl);
             failures.topUpUnresolved = keepUnresolvedTopUp(failures.topUpUnresolved, unresolved);
@@ -3029,6 +3034,9 @@ export class RoutstrClient {
     }
 
     if (!selectedModel) {
+      // Same precedence as exhaustion: a deposit in doubt is the one failure a
+      // caller cannot work around.
+      if (failures.topUpUnresolved) throw failures.topUpUnresolved;
       if (prewriteError) throw prewriteError;
       if (handledRedemptionError) {
         throw this._createRedemptionError({
@@ -3273,7 +3281,10 @@ export class RoutstrClient {
             // request on a node the attestation never covered.
             if (params.pinnedProvider || (pinnedModelPath && !params.autoModelPath) ||
                 (isProviderTopUpUnresolvedError(error) && this.treatAsTee(nextProvider, params.mode))) {
-              throw error;
+              // This is an exhaustion for the request even though the chain had
+              // candidates left, so the same precedence applies: a deposit
+              // pointer already recorded outranks this candidate's failure.
+              throw failures.topUpUnresolved ?? error;
             }
             this._log(params.logger,
               "WARN",
@@ -3444,11 +3455,12 @@ export class RoutstrClient {
     // FailoverError so callers can branch on the specific failure.
     // A provider-mint shortfall that survived every provider is genuine
     // exhaustion from this request's perspective: surface the honest 402.
-    if (prewriteError) throw prewriteError;
-
-    // Money in doubt outranks every other deferred failure: it is the only one
-    // an operator must act on, and the only one carrying a deposit pointer.
+    // Money in doubt outranks every other deferred failure, including a
+    // pre-write refusal from a later candidate: it is the only one an operator
+    // must act on, and the only one carrying a deposit pointer.
     if (failures.topUpUnresolved) throw failures.topUpUnresolved;
+
+    if (prewriteError) throw prewriteError;
 
     if (providerMintBalance) throw providerMintBalance;
 
