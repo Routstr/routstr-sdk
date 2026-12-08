@@ -20,3 +20,14 @@ export function excludeRejectedMint(scope: MintExclusions, mint: string, error: 
   blocked.push(mint);
   return true;
 }
+
+/**
+ * Record a timed-out mint once as a Cashu-only exclusion. An unanswered deposit
+ * is evidence about the mint, not a hard rejection: the same mint may still pay
+ * a Lightning melt, so only the Cashu rail is blocked for this attempt.
+ */
+export function excludeTimedOutMint(scope: MintExclusions, mint: string): boolean {
+  if (scope.excludeMints.includes(mint) || scope.cashuExcludeMints.includes(mint)) return false;
+  scope.cashuExcludeMints.push(mint);
+  return true;
+}
