@@ -1,5 +1,6 @@
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex, utf8ToBytes } from "@noble/hashes/utils.js";
+import { getTokenMetadata } from "@cashu/cashu-ts";
 import { FundingCallers, throwIfFundingAborted } from "./fundingCancellation";
 /**
  * BalanceManager - Handles refunding and topping up tokens from providers
@@ -138,22 +139,67 @@ export interface CreateProviderTokenOptions {
   mode?: EnclavaMode;
 }
 
+/**
+ * Where the uncertainty came from.
+ *
+ * - `guard`: the refusal happened before this attempt minted anything, so the
+ *   value in doubt predates it. Skipping the provider costs nothing.
+ * - `dispatched`: this attempt minted a token and may have sent it. The value
+ *   in doubt belongs to this attempt, and the deposit may already be credited.
+ *
+ * Routing may treat both as provider-specific; only the operator signal and
+ * the wording differ.
+ */
+export type ProviderTopUpUnresolvedStage = "guard" | "dispatched";
+
 /** An earlier top-up may already have been credited; retries/failover must not fund again. */
 export class ProviderTopUpUnresolvedError extends Error {
   constructor(
     readonly baseUrl: string,
     readonly requestId?: string,
     readonly parsedError?: ParsedCoreError,
+    readonly stage: ProviderTopUpUnresolvedStage = "dispatched",
   ) {
     super("Provider top-up outcome unresolved; refusing another deposit until recovery");
     this.name = "ProviderTopUpUnresolvedError";
     markError(this, "ProviderTopUpUnresolvedError");
+  }
+
+  /** True when the refusal predates this attempt: no token was minted for it. */
+  get isPreDispatch(): boolean {
+    return this.stage === "guard";
   }
 }
 
 /** Entrypoint-safe identity check: the class is duplicated by tsup `splitting: false`. */
 export function isProviderTopUpUnresolvedError(e: unknown): e is ProviderTopUpUnresolvedError {
   return matchesError(e, "ProviderTopUpUnresolvedError");
+}
+
+/** Mint-confirmed state of the proofs in a stored top-up token. */
+export type TopUpProofState =
+  | "all_spent"
+  | "none_spent"
+  | "mixed"
+  /** No answer we may act on: no adapter hook, bad token, mint error, PENDING. */
+  | "unknown";
+
+/** How a pending top-up row stopped being pending. */
+export type TopUpRecoveryCleared =
+  /** The mint let us take the token back: the value is ours again. */
+  | "reclaimed"
+  /** Every proof is spent, so the deposit happened (credit not verified). */
+  | "proof_state_spent"
+  /** Deposit already settled; only the local row was left to delete. */
+  | "cleanup_only";
+
+export interface TopUpRecoveryResult {
+  success: boolean;
+  message?: string;
+  /** Set when the row was durably removed and the provider is unblocked. */
+  cleared?: TopUpRecoveryCleared;
+  /** Present when a proof-state check ran and did not clear the row. */
+  proofState?: TopUpProofState;
 }
 
 /** Bound both headers and body; prefer the transport's known pre-write error over a fallback timeout. */
@@ -1062,19 +1108,82 @@ export class BalanceManager {
     });
   }
 
-  /** Recover a top-up, or finish its ledger cleanup, without racing dispatch. */
-  recoverPendingTopUp(baseUrl: string, token: string): Promise<{ success: boolean; message?: string }> {
+  /**
+   * Recover a top-up, or finish its ledger cleanup, without racing dispatch.
+   *
+   * Recovery ends the guard when the row's fate is known:
+   * - `settled_cleanup_pending` only needs the local row deleted; the deposit is
+   *   already known to have settled, so this makes no network calls.
+   * - A successful reclaim returns the value to the wallet.
+   * - A failed reclaim is not proof of anything, but the mint can still tell us
+   *   whether every proof in the token is SPENT. All-spent means the value left
+   *   the wallet permanently and can never be reclaimed, so keeping the guard
+   *   protects nothing; clear it and let accounting catch up later. All-spent is
+   *   **not** the same as credited: never mark the key funded or verified here.
+   * - Anything short of all-spent (none, mixed, PENDING, an unreachable mint, an
+   *   undecodable token, or an adapter without the proof-state hook) leaves the
+   *   guard in place and is retried by the next sweep.
+   */
+  recoverPendingTopUp(baseUrl: string, token: string): Promise<TopUpRecoveryResult> {
     return this._settleTopUp(baseUrl, async () => {
       const state = this.getTopUpRecoveryState(baseUrl, token);
       if (!state) return { success: false, message: "Top-up recovery is no longer pending" };
       if (state === "settled_cleanup_pending") {
         await this._clearSettledTopUp(baseUrl, token);
-        return { success: true };
+        return { success: true, cleared: "cleanup_only" };
       }
       const received = await this.cashuSpender.receiveToken(token, false);
-      if (received.success) await this._clearSettledTopUp(baseUrl, token);
-      return received;
+      if (received.success) {
+        await this._clearSettledTopUp(baseUrl, token);
+        return { success: true, cleared: "reclaimed" };
+      }
+      const proofState = await this._checkTokenProofState(token);
+      if (proofState === "all_spent") {
+        await this._clearSettledTopUp(baseUrl, token);
+        return { success: true, cleared: "proof_state_spent", proofState };
+      }
+      return { success: false, message: received.message, proofState };
     });
+  }
+
+  /**
+   * Mint-reported state of every proof in a stored top-up token.
+   *
+   * Trust boundary: only an explicit SPENT for *every* proof may clear a
+   * recovery row, and only the mint's own NUT-07 answer counts. A swap failure
+   * string is never evidence, and a missing secret is not evidence of anything.
+   *
+   * Expected proofs come from the token envelope itself (`getTokenMetadata`
+   * needs no keysets), never from the adapter's answer, so a short or partial
+   * answer cannot clear a row. Decoding the token to query it stays with the
+   * adapter: a valid token may carry a short v2 keyset id that only the wallet's
+   * keyset list can resolve, and treating that as "unknown" would leave a spent
+   * deposit guarded forever.
+   */
+  private async _checkTokenProofState(token: string): Promise<TopUpProofState> {
+    const check = this.walletAdapter.checkTokenProofsSpent;
+    if (typeof check !== "function") return "unknown";
+    let expected: Set<string>;
+    let mintUrl: string;
+    try {
+      const metadata = getTokenMetadata(token);
+      mintUrl = metadata.mint;
+      expected = new Set(metadata.incompleteProofs.map((proof) => proof.secret));
+    } catch (error) {
+      this.logger.warn("recoverPendingTopUp: cannot read the stored token for a proof-state check", error);
+      return "unknown";
+    }
+    if (!mintUrl || expected.size === 0) return "unknown";
+    let spent: ReadonlySet<string>;
+    try {
+      spent = await check.call(this.walletAdapter, mintUrl, token);
+    } catch (error) {
+      this.logger.warn("recoverPendingTopUp: mint proof-state check failed", error);
+      return "unknown";
+    }
+    const confirmed = [...expected].filter((secret) => spent.has(secret)).length;
+    if (confirmed === expected.size) return "all_spent";
+    return confirmed === 0 ? "none_spent" : "mixed";
   }
 
   /** Abort funding while the ledger still owns a possibly submitted or unflushed top-up. */
@@ -1084,7 +1193,7 @@ export class BalanceManager {
     const blocksFunding = (state?: TopUpRecoveryState) => state === "pending" || state === "settled_cleanup_pending";
     if ([...(local?.values() ?? [])].some(blocksFunding) ||
         ledger.some(entry => blocksFunding(this.getTopUpRecoveryState(baseUrl, entry.token)))) {
-      throw new ProviderTopUpUnresolvedError(baseUrl);
+      throw new ProviderTopUpUnresolvedError(baseUrl, undefined, undefined, "guard");
     }
   }
 

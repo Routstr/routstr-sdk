@@ -1,5 +1,66 @@
 # Changelog
 
+## Unreleased
+
+### An unresolved top-up blocks a provider, not the request
+
+- `ProviderTopUpUnresolvedError` is now a provider-specific failure. The client
+  marks the node failed for routing, skips it for the rest of the request, and
+  re-sends to a node it can fund. Previously the error aborted the request even
+  though only one `baseUrl` had money in doubt, and the node was never demoted,
+  so the retry that followed picked it again and walked into the same wall.
+- Money is not double-spent by that move. If the first deposit landed it is
+  credit on the first node, still refundable and still spendable; failing the
+  caller never recovers it. The guard keeps refusing a *second deposit to that
+  node* until recovery clears the row.
+- The error's `stage` says which case this is: `guard` (refused before minting
+  for this attempt: nothing new left the wallet) or `dispatched` (a token may
+  have reached the provider). Routing treats both as provider-specific; the
+  operator signal does not. `isPreDispatch` exposes the same distinction.
+- Explicit caller pins stay on their origin. Otherwise failover follows the
+  caller's mode: `required` only tries eligible TEE nodes; `auto` can also
+  use an ordinary provider, even if the blocked node was attested.
+- When every candidate is blocked, the caller gets the unresolved error rather
+  than a generic `FailoverError`, with the node correlation id preserved as
+  `nodeRequestId` (`requestId` belongs to the lifecycle).
+- The deposit pointer survives the whole request, including its terminal paths.
+  A later `guard` hit or a 503 on the retry provider no longer replaces it: the
+  most informative unresolved error is kept in the request's shared history
+  (dispatched with a correlation id outranks dispatched without one, which
+  outranks a guard refusal). The unresolved error takes precedence over a later
+  candidate's pre-write refusal at exhaustion.
+- Lifecycle: `topup_unresolved` (with `stage`) for the reactive path, and
+  `preflight_funding_failed` with reason `provider_topup_unresolved` for the
+  preflight path.
+
+### `recoverPendingTopUp` can clear a row the mint proves is spent
+
+- Reclaiming the token is still the only proof that nothing was deposited. When
+  the reclaim fails, recovery now asks the mint for the state of **every** proof
+  in the token. All spent means the value left the wallet permanently and can
+  never be reclaimed, so keeping the guard protects nothing: the row is cleared
+  and the provider is unblocked.
+- All-spent is not credited. Recovery does not mark the key funded, verify a
+  balance, or remove the API key; only the local recovery row changes.
+- Anything short of all-spent keeps the guard: none, mixed, `PENDING`, an
+  unreachable mint, an undecodable token, or an adapter without the hook. A swap
+  error string is never evidence.
+- New optional `WalletAdapter.checkTokenProofsSpent(mintUrl, token)` is the only
+  accepted source for that answer. It takes the **token**, not decoded proofs,
+  because a valid token may carry a short v2 keyset id that only the wallet's
+  own keyset list can resolve; decoding it in the SDK would report `unknown` and
+  leave a spent deposit guarded forever. The hook must return only secrets the
+  mint explicitly reported SPENT and must throw when the answer is incomplete.
+  Expected proofs come from the token envelope offline, so a partial answer
+  cannot clear a row. Adapters that omit the hook keep today's behaviour: the
+  row stays guarded and the next sweep retries.
+- `recoverPendingTopUp` reports what happened: `cleared`
+  (`reclaimed` | `proof_state_spent` | `cleanup_only`) and, when a check ran and
+  did not clear the row, `proofState`
+  (`all_spent` | `none_spent` | `mixed` | `unknown`).
+- A `settled_cleanup_pending` row still needs only the local cleanup and makes
+  no network calls.
+
 ## 0.6.1
 
 ### Enclava releases are resolved from the image digest and SNP measurement

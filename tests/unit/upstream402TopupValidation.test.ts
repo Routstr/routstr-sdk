@@ -188,19 +188,45 @@ describe("RoutstrClient 402 top-up validation", () => {
     expect(retry).toHaveBeenCalledOnce();
   });
 
-  it("does not retry inference or fail over when a top-up outcome is unresolved", async () => {
-    const { client, providerManager } = createClient("https://next.example.com/");
+  it("fails over instead of surfacing a top-up whose outcome is unresolved", async () => {
+    const NEXT = "https://next.example.com/";
+    const { client, providerManager } = createClient(NEXT);
+    providerManager.recordSuccess = vi.fn();
+    const manager = client.getBalanceManager();
+    vi.spyOn(manager, "getTokenBalance").mockResolvedValue({
+      amount: 20_000, reserved: 0, unit: "msat", apiKey: API_KEY, readSeq: 1,
+    });
+    const error = new ProviderTopUpUnresolvedError(BASE_URL, undefined, undefined, "guard");
+    const deposit = vi.spyOn(manager as any, "_topUpImpl").mockRejectedValue(error);
+    const spend = vi.spyOn(client as any, "_spendToken").mockResolvedValue({
+      token: API_KEY, tokenBalance: 20, tokenBalanceUnit: "sat", selectedMintUrl: MINT_URL,
+    });
+    const retry = vi
+      .spyOn(client as any, "_makeRequest")
+      .mockResolvedValue(new Response("ok", { status: 200 }));
+    vi.spyOn(client as any, "_handlePostResponseBalanceUpdate").mockResolvedValue(0);
+
+    const response = await handle402(client, localInsufficientBalanceBody);
+
+    // The deposit may be in flight, so this node is done for the request — but
+    // its ledger row does not condemn the caller's request.
+    expect(response.status).toBe(200);
+    expect(deposit).toHaveBeenCalledOnce();
+    expect(providerManager.markFailed).toHaveBeenCalledWith(BASE_URL, error.name);
+    expect(spend).toHaveBeenCalledWith(expect.objectContaining({ baseUrl: NEXT }));
+    expect(retry).toHaveBeenCalledWith(expect.objectContaining({ baseUrl: NEXT }));
+  });
+
+  it("surfaces an unresolved top-up when no other provider is fundable", async () => {
+    const { client } = createClient(null);
     const manager = client.getBalanceManager();
     vi.spyOn(manager, "getTokenBalance").mockResolvedValue({
       amount: 20_000, reserved: 0, unit: "msat", apiKey: API_KEY, readSeq: 1,
     });
     const error = new ProviderTopUpUnresolvedError(BASE_URL);
-    const deposit = vi.spyOn(manager as any, "_topUpImpl").mockRejectedValue(error);
-    const retry = vi.spyOn(client as any, "_makeRequest");
+    vi.spyOn(manager as any, "_topUpImpl").mockRejectedValue(error);
+
     await expect(handle402(client, localInsufficientBalanceBody)).rejects.toBe(error);
-    expect(deposit).toHaveBeenCalledOnce();
-    expect(retry).not.toHaveBeenCalled();
-    expect(providerManager.findNextBestProvider).not.toHaveBeenCalled();
   });
 
   const structuredDetails = {

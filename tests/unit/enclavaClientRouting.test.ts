@@ -337,18 +337,21 @@ describe("Enclava client routing on the API-key flow", () => {
     expect(client.getEnclavaMode()).toBe(mode);
   });
 
-  it("stops before inference and failover when a proactive transfer is unresolved", async () => {
-    const h = harness({ balance: 1 });
+  it("attests and uses B in required mode when A is blocked before inference", async () => {
+    const h = harness();
+    h.keys.get(A)!.balance = 1;
     vi.spyOn(h.client.getProviderManager(), "getRequiredSatsForModel").mockReturnValue(10);
     const failure = new ProviderTopUpUnresolvedError(A);
     const ensure = vi.spyOn(h.client.getBalanceManager(), "ensureBalance").mockRejectedValue(failure);
-    await expect(h.request()).rejects.toBe(failure);
+    const response = await h.request();
+    await response.finalize?.();
+    expect(response.status).toBe(200);
     expect(ensure).toHaveBeenCalledOnce();
-    expect(h.names()).toEqual([]);
-    expect(h.readyOrigins()).not.toContain(new URL(B).origin);
+    expect(h.names()).toEqual([`${B}v1/responses`, `${B}v1/wallet/info`]);
+    expect(h.readyOrigins()).toContain(new URL(B).origin);
   });
 
-  it("stops after a 402 when its reactive transfer is unresolved", async () => {
+  it("retries B in required mode after an unresolved reactive top-up on A", async () => {
     const h = harness();
     vi.spyOn(h.client.getProviderManager(), "getRequiredSatsForModel").mockReturnValue(10);
     h.wire.mockResolvedValueOnce(Response.json({ error: {
@@ -357,10 +360,12 @@ describe("Enclava client routing on the API-key flow", () => {
     h.wire.mockResolvedValueOnce(Response.json({ balance: 0, api_key: KEY }));
     const failure = new ProviderTopUpUnresolvedError(A);
     const ensure = vi.spyOn(h.client.getBalanceManager(), "ensureBalance").mockRejectedValue(failure);
-    await expect(h.request()).rejects.toBe(failure);
+    const response = await h.request();
+    await response.finalize?.();
+    expect(response.status).toBe(200);
     expect(ensure).toHaveBeenCalledOnce();
-    expect(h.names()).toEqual([`${A}v1/responses`, `${A}v1/wallet/info`]);
-    expect(h.readyOrigins()).not.toContain(new URL(B).origin);
+    expect(h.names()).toEqual([`${A}v1/responses`, `${A}v1/wallet/info`, `${B}v1/responses`, `${B}v1/wallet/info`]);
+    expect(h.readyOrigins()).toContain(new URL(B).origin);
   });
 
   it("keeps the configured client and the TEE policy in the auto-discovery streaming helper", async () => {
@@ -410,8 +415,54 @@ describe("Enclava client routing on the API-key flow", () => {
     await response.finalize?.();
   });
 
-  it("keeps an unresolved topup authoritative over a fresh bootstrap", async () => {
+  it("can use an ordinary provider in auto mode after an attested failover candidate is blocked", async () => {
+    const ambient = vi.fn(async () => Response.json(PASS));
+    vi.stubGlobal("fetch", ambient);
     const h = harness({ noKeys: true });
+    h.client.setEnclavaMode("auto");
+    const failure = new ProviderTopUpUnresolvedError(B, "req-B", undefined, "dispatched");
+    vi.spyOn(h.client.getBalanceManager(), "assertNoUnresolvedTopUp").mockImplementation(
+      (baseUrl: string) => {
+        if (baseUrl === B) throw failure;
+      }
+    );
+    // A -> B -> OPEN, driven by what was already attempted: the loop asks for
+    // the next best candidate, it does not pass in the candidate that failed.
+    vi.spyOn(h.client.getProviderManager(), "findNextBestProvider").mockImplementation(
+      ((_modelId: string, _current: string, attempted: ReadonlySet<string>) =>
+        !attempted.has(B) ? B : !attempted.has(OPEN) ? OPEN : null) as never
+    );
+    h.wire.mockImplementation(async (input) => {
+      const url = new URL(input instanceof Request ? input.url : input);
+      if (url.pathname === "/v1/wallet/info") return Response.json({ balance: 0, api_key: KEY });
+      // Let A fund itself; only its inference request fails, which is what
+      // starts the failover chain.
+      if (url.pathname === "/v1/wallet/topup") return Response.json({ ok: true });
+      // A's only failure is a spent bootstrap credential: enough to start the
+      // failover chain, with no refund/recovery detour of its own.
+      if (url.origin === new URL(A).origin && url.pathname === "/v1/responses") {
+        return Response.json(
+          { detail: { error: { message: "token already spent", type: "token_already_spent" } } },
+          { status: 409 }
+        );
+      }
+      const response = Response.json(PASS);
+      setAttestationMetadata(response, PROOF);
+      return response;
+    });
+
+    const response = await h.request();
+    await response.finalize?.();
+    expect(response.status).toBe(200);
+    expect(h.readyOrigins()).toContain(new URL(B).origin);
+    expect(h.keys.has(B)).toBe(false);
+    expect(h.keys.has(OPEN)).toBe(true);
+    expect(ambient).toHaveBeenCalledWith(`${OPEN}v1/responses`, expect.anything());
+    expect(h.readyOrigins()).not.toContain(new URL(OPEN).origin);
+  });
+
+  it("does not bootstrap an ordinary provider when required has no eligible fallback", async () => {
+    const h = harness({ noKeys: true, pins: [A] });
     const failure = new ProviderTopUpUnresolvedError(A);
     const check = vi.spyOn(h.client.getBalanceManager(), "assertNoUnresolvedTopUp").mockImplementation(() => { throw failure; });
     await expect(h.request()).rejects.toBe(failure);

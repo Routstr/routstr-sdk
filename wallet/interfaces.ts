@@ -52,6 +52,16 @@ export interface WalletAdapter {
     unit: "sat" | "msat";
     message?: string;
   }>;
+
+  /**
+   * Decode the token with the wallet's keysets and check each proof with the mint (NUT-07).
+   * Return only the secrets the mint reports as SPENT. Throw if the check fails
+   * or the response is incomplete; an empty set means no proofs were reported spent.
+   */
+  checkTokenProofsSpent?(
+    mintUrl: string,
+    token: string,
+  ): Promise<ReadonlySet<string>>;
 }
 
 /**
