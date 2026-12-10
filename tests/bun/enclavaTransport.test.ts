@@ -42,7 +42,6 @@ import { ENCLAVA_TEST_TLS_CERT as cert, ENCLAVA_TEST_TLS_KEY as key } from "../f
 
 const nodeKey = new Uint8Array(32).fill(1);
 const teamKey = new Uint8Array(32).fill(2);
-const reviewerKey = new Uint8Array(32).fill(3);
 const coordinate = `38421:${getPublicKey(nodeKey)}:test`;
 const imageRepository = "ghcr.io/routstr/core";
 const digest = `sha256:${"a".repeat(64)}`;
@@ -154,11 +153,11 @@ describe("Enclava attested transport on Bun", () => {
     const nodePubkey = getPublicKey(nodeKey);
     const review = finalizeEvent({ kind: 38425, created_at: 1, content: "", tags: [
       ["d", nodePubkey], ["node", nodePubkey], ["t", "lgtm"],
-    ] }, reviewerKey);
+    ] }, teamKey);
     for (const event of [release, announcement, review]) eventStore.add(event);
-    const modelManager = new ModelManager(discoveryAdapter, { eventStore, routstrPubkey: getPublicKey(reviewerKey), logger: noopLogger });
+    const modelManager = new ModelManager(discoveryAdapter, { eventStore, routstrPubkey: getPublicKey(teamKey), logger: noopLogger });
     const transport = createTransport({
-      pins: [{ coordinate, origin, releasePubkey: getPublicKey(teamKey), ca: cert, appraiser }],
+      pins: [{ origin, ca: cert, appraiser }],
       modelManager, discoveryAdapter,
     });
     await transport.assertReady(origin, "required");
