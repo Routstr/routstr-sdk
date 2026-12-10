@@ -50,6 +50,8 @@ export interface SdkStorageState {
   lastModelPathWhitelistUpdate: number | null;
   routstr21Models: string[];
   lastRoutstr21ModelsUpdate: number | null;
+  /** Replaceable 38421 addresses (`<author>:<d>`) still followed, per origin. */
+  enclavaTrackedAddresses: Record<string, string[]>;
   cachedReceiveTokens: import("../wallet/interfaces").CachedReceiveToken[];
   clientIds: Array<{
     clientId: string;

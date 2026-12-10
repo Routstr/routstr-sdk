@@ -18,7 +18,7 @@ import {
 } from "../core/modelPathWhitelist";
 import type { DiscoveryAdapter, ModelPathWhitelistEvents, ProviderInfo } from "./interfaces";
 import { withProviderDeadline } from "./providerDeadline";
-import { assertCanonicalOrigin, enclavaAddressOf, enclavaCoordinateOf, enclavaListingClaims, ENCLAVA_RELEASE_KIND, verifyEnclavaListing } from "../client/EnclavaRelease";
+import { assertCanonicalOrigin, enclavaCoordinateOf, enclavaListingClaims, enclavaStorageAddressOf, ENCLAVA_RELEASE_KIND, verifyEnclavaListing } from "../client/EnclavaRelease";
 import {
   classifyProviderFailure,
   diffProviderOutage,
@@ -78,6 +78,16 @@ export const DEFAULT_ENABLED_REVIEW_LABELS = [
   "lgtm",
   "lgtm2",
 ] as const;
+
+/**
+ * How an Enclava listing earns admission to the candidate set.
+ *
+ * - `attested`: a valid signed claim is enough; the live appraisal decides.
+ * - `reviewed`: a positive review label (or an explicit manual enable) is also
+ *   required. This is the default, so nothing outside `required` mode starts
+ *   treating an unreviewed claim as usable.
+ */
+export type EnclavaAdmissionPolicy = "attested" | "reviewed";
 
 /** Kind 38425 review labels that mark a provider node as unsafe to route to. */
 const NEGATIVE_REVIEW_LABELS = new Set([
@@ -198,6 +208,45 @@ const MAPPINGS_QUERY_KEY = "identity-precedence:38426:model-id-mappings";
 // Deletes are chunked so one pruning pass never builds an unbounded SQL
 // statement; the store read itself is never limited.
 const PRUNE_CHUNK_SIZE = 500;
+
+/**
+ * Per prime, how many exact `authors` + `#d` listing queries may run at once,
+ * and how many addresses one prime will chase at all.
+ *
+ * Only addresses that have actually been admitted are remembered, so this is a
+ * bound on honest work rather than on relay output: a client that has followed
+ * a hundred nodes still fetches a hundred withdrawals in bounded batches, and a
+ * prime that runs out of budget reports the rest as unrefreshed instead of
+ * treating stale evidence as verified.
+ */
+const ENCLAVA_ADDRESS_QUERY_CONCURRENCY = 4;
+const ENCLAVA_ADDRESS_QUERY_LIMIT = 32;
+
+/**
+ * What a query actually established about an address's current version.
+ *
+ * "No event came back" is only evidence when the answer was *verified*, and
+ * this type keeps the two things that are not evidence apart from it:
+ *
+ * - a completed-but-empty stream can mean the relays failed to connect, which
+ *   `collectNostrEvents` documents, so it cannot prove a listing was withdrawn;
+ * - a rejected or timed-out query did not finish at all.
+ *
+ * Only `cache-valid` and `live-evidence` may be treated as current.
+ */
+export type EnclavaQueryEvidence =
+  /** A TTL-fresh cache entry: verified recently, so no I/O is required. */
+  | "cache-valid"
+  /** A live fetch completed and returned at least one matching event. */
+  | "live-evidence"
+  /** A live fetch completed but stored nothing new: not proof of absence. */
+  | "live-empty"
+  /** The fetch timed out, errored, or its promise rejected. */
+  | "failed";
+
+/** Whether this evidence may be treated as the address's current version. */
+const isCurrentEvidence = (evidence: EnclavaQueryEvidence): boolean =>
+  evidence === "cache-valid" || evidence === "live-evidence";
 
 /**
  * Configuration for ModelManager
@@ -348,8 +397,48 @@ export class ModelManager {
   private readonly memoryEventStore = new EventStore({ verifyEvent });
   private readonly queryLastUpdate = new Map<string, number>();
   private readonly enclavaOrigins = new Set<string>();
-  /** `[origin, address]` for every listing admitted for a tracked origin. */
-  private readonly enclavaAdmitted = new Set<[string, string]>();
+  /**
+   * Listing addresses (`<author>:<d>`) admitted for each tracked origin.
+   * Keyed by value and deduplicated: a read used to append a fresh tuple even
+   * for an address it had already seen, so every request and every pruning
+   * pass cost more than the last.
+   */
+  private readonly enclavaAdmitted = new Map<string, Set<string>>();
+  /** Every admitted address, for the cheap "is this listing ours?" test. */
+  private readonly enclavaAdmittedAddresses = new Set<string>();
+  /**
+   * Tracked addresses whose durability is confirmed. Kept separate from the
+   * last-requested snapshot below: a write can be in flight while the map has
+   * already moved on, and "we asked" is not "it landed".
+   */
+  private enclavaTrackedConfirmed: string | undefined;
+  /**
+   * Serialized, coalescing write-through list. The head may be in flight; at
+   * most one further job waits behind it, because a request that arrives while
+   * a write is pending replaces that waiting job instead of appending. This is
+   * what keeps an older snapshot from landing after a newer one: writes reach
+   * the adapter in the order they were requested, and redundant intermediates
+   * are dropped before they start rather than raced against each other.
+   */
+  private enclavaTrackedQueue: Array<{
+    tracked: Record<string, string[]>;
+    snapshot: string;
+    started: boolean;
+    promise: Promise<boolean>;
+    settle: (durable: boolean) => void;
+  }> = [];
+  /** Serializes drains, so two callers cannot interleave their writes. */
+  private enclavaTrackedDrain: Promise<void> = Promise.resolve();
+  private enclavaTrackedRestored = false;
+  /**
+   * Claim addresses this client was unable to confirm at the relays. A skipped
+   * or timed-out address keeps its stored version, but nothing here may treat
+   * that version as current: dispatch must not route to it until a later prime
+   * actually reads it.
+   */
+  private readonly enclavaUnrefreshed = new Map<string, Set<string>>();
+  /** Rotating start offset per origin, so the per-prime budget is fair. */
+  private readonly enclavaBudgetCursor = new Map<string, number>();
   private readonly releaseScans = new Map<string, Promise<void>>();
   private readonly releaseScanTimes = new Map<string, number>();
   private eventStoreDb: PersistentEventDatabase | null = null;
@@ -422,6 +511,16 @@ export class ModelManager {
       }
     }
     this.applyModelPathWhitelistEvents(this.getModelIdMappings(), []);
+    // Restore before snapshotting: what the adapter just handed back is the
+    // durable state, so a restarted manager that changes nothing must not
+    // report its (identical) map as unconfirmed and wedge pruning forever.
+    this.restoreEnclavaTrackedAddresses();
+    if (typeof adapter.setEnclavaTrackedAddresses === "function") {
+      // The adapter just handed this back, so it is already durable: record it
+      // as confirmed with no write. A restarted manager that changes nothing
+      // must not report its own map as unconfirmed and wedge pruning forever.
+      this.enclavaTrackedConfirmed = JSON.stringify(this.collectEnclavaTracked());
+    }
   }
 
   /**
@@ -527,22 +626,215 @@ export class ModelManager {
     // An admitted address is followed across updates, including a version that
     // withdraws its tags: otherwise pruning would resurrect the older listing
     // and we would keep trusting an address its operator has retired.
-    if ([...this.enclavaAdmitted].some(([, address]) => address === enclavaAddressOf(event))) return true;
+    if (this.enclavaAdmittedAddresses.has(enclavaStorageAddressOf(event))) return true;
     return [...this.enclavaOrigins].some(origin => this.isEnclavaListingFor(event, origin));
   }
 
   /**
    * Remember the addresses of stored listings that claim a tracked origin, so
    * later versions of those addresses stay visible. Reads the local store only.
+   *
+   * A row that only *withdraws* (no `u`, no claim) is not evidence of a claim,
+   * but it does prove an address was ours to follow. Keeping it past a restart
+   * is what stops a lagging relay from resurrecting the version it superseded.
    */
   private trackEnclavaAddresses(rows: readonly NostrEvent[]): void {
     if (this.enclavaOrigins.size === 0) return;
     for (const event of rows) {
       if (event.kind !== 38421) continue;
+      const address = enclavaStorageAddressOf(event);
       for (const origin of this.enclavaOrigins) {
-        if (this.isEnclavaListingFor(event, origin)) this.enclavaAdmitted.add([origin, enclavaAddressOf(event)]);
+        // Retention is per origin, never by global membership. The row-level
+        // `enclavaAdmittedAddresses` set only decides whether an event is kept
+        // at all; using it here would attach an address to every tracked origin
+        // just because some *other* origin follows it, so one origin's listing
+        // would be fetched (and its withdrawal honoured) for unrelated origins.
+        // An already-followed address stays followed across its own withdrawal.
+        const followed = this.enclavaAdmitted.get(origin)?.has(address) ?? false;
+        if (followed || this.isEnclavaListingFor(event, origin)) {
+          this.trackEnclavaAddress(origin, address);
+        }
       }
     }
+  }
+
+  /**
+   * Remember that an address claims a tracked origin, so later versions of it —
+   * including one that withdraws — stay visible instead of being pruned.
+   * Deliberately does *not* bind an author: a claim is not an admission, and
+   * this runs over every stored claiming row.
+   */
+  private trackEnclavaAddress(origin: string, address: string): void {
+    const addresses = this.enclavaAdmitted.get(origin) ?? new Set<string>();
+    if (addresses.has(address)) return;
+    addresses.add(address);
+    this.enclavaAdmitted.set(origin, addresses);
+    this.enclavaAdmittedAddresses.add(address);
+    void this.persistEnclavaTrackedAddresses();
+  }
+
+  /**
+   * Write the followed-address map through to the adapter when it supports it.
+   *
+   * This is what makes a withdrawal survive a restart: pruning has to know an
+   * untagged row belongs to a listing it was following, and after a restart the
+   * in-memory set is empty. What is persisted is *tracking*, never admission —
+   * every read re-derives admissibility from signed events, so a restored entry
+   * can only make the client look for a newer version, not trust one.
+   *
+   * Resolves `true` only when the current map is known to have landed. Callers
+   * that are about to delete evidence only this map can attribute must consult
+   * the result: an adapter that discards its write (or fails it) reports
+   * `false`, and losing the map would make a withdrawal unattributable after a
+   * restart.
+   */
+  private persistEnclavaTrackedAddresses(): Promise<boolean> {
+    const tracked = this.collectEnclavaTracked();
+    const snapshot = JSON.stringify(tracked);
+    const inFlight = this.enclavaTrackedQueue[0];
+    const queued = this.enclavaTrackedQueue[1];
+
+    // Already durable: nothing to write, and the answer is known.
+    if (snapshot === this.enclavaTrackedConfirmed && !queued) return Promise.resolve(true);
+    // This exact snapshot is already the one being written, or the one waiting.
+    // Sharing the promise keeps a burst of callers to a single write.
+    for (const job of this.enclavaTrackedQueue) {
+      if (job.snapshot === snapshot) return job.promise;
+    }
+    const setter = this.adapter.setEnclavaTrackedAddresses;
+    if (typeof setter !== "function") {
+      // No durable home for this map at all. Report unconfirmed rather than
+      // pretending, so pruning keeps what only this map could attribute.
+      return Promise.resolve(false);
+    }
+
+    let settle!: (durable: boolean) => void;
+    const promise = new Promise<boolean>(resolve => { settle = resolve; });
+    const job = { tracked, snapshot, started: false, promise, settle };
+
+    if (inFlight?.started) {
+      // Something is landing right now. Keep at most one successor: it replaces
+      // any not-yet-started job, whose snapshot this one already subsumes. That
+      // is what makes coalescing safe — the dropped write was older than this
+      // one and will never reach the adapter at all, so it cannot land late.
+      if (queued && !queued.started) {
+        queued.settle(false);
+        this.enclavaTrackedQueue[1] = job;
+      } else {
+        this.enclavaTrackedQueue.push(job);
+      }
+    } else {
+      this.enclavaTrackedQueue.push(job);
+    }
+    void this.drainEnclavaTrackedWrites();
+    return promise;
+  }
+
+  /**
+   * Land queued writes strictly in request order, one at a time.
+   *
+   * Ordering is the point. Two snapshots A then A+B must reach storage in that
+   * order: if both were fired at once, a slow write of A could land after A+B
+   * and roll durable state back to something the client has already outgrown —
+   * and pruning, having confirmed A+B, would then be relying on a map that no
+   * longer exists on disk. Serializing makes the last write the newest one by
+   * construction.
+   */
+  private async drainEnclavaTrackedWrites(): Promise<void> {
+    if (this.enclavaTrackedQueue[0]?.started) return;
+    const previous = this.enclavaTrackedDrain;
+    let release!: () => void;
+    this.enclavaTrackedDrain = new Promise<void>(resolve => { release = resolve; });
+    await previous;
+    try {
+      for (;;) {
+        const job = this.enclavaTrackedQueue[0];
+        if (!job) break;
+        job.started = true;
+        try {
+          await this.adapter.setEnclavaTrackedAddresses!(job.tracked);
+          this.enclavaTrackedConfirmed = job.snapshot;
+          job.settle(true);
+        } catch (error) {
+          // Do not record this snapshot as durable, and drop any waiting job
+          // that was relying on it being current: the next caller re-attempts
+          // from whatever the map says then.
+          this.enclavaTrackedConfirmed = undefined;
+          this.logger.warn("persistEnclavaTrackedAddresses failed:", error);
+          job.settle(false);
+          for (const waiting of this.enclavaTrackedQueue.slice(1)) waiting.settle(false);
+          this.enclavaTrackedQueue = [];
+          break;
+        }
+        this.enclavaTrackedQueue.shift();
+      }
+    } finally {
+      release();
+    }
+  }
+
+  /** True when some origin follows an address, i.e. pruning depends on the map. */
+  private hasTrackedEnclavaAddresses(): boolean {
+    for (const addresses of this.enclavaAdmitted.values()) if (addresses.size > 0) return true;
+    return false;
+  }
+
+  /**
+   * Resolve once no tracking write is in flight or waiting.
+   *
+   * Writes are queued rather than fired inline, so a caller that needs to
+   * observe the durable state (or a test asserting on it) has to wait for the
+   * queue to drain. Returns whether the current map ended up confirmed.
+   */
+  async flushEnclavaTrackedAddresses(): Promise<boolean> {
+    // Draining can enqueue nothing new, but a write in flight may still have a
+    // successor waiting behind it; loop until the queue is empty and no drain
+    // is running.
+    while (this.enclavaTrackedQueue.length > 0) {
+      await this.drainEnclavaTrackedWrites();
+      await Promise.all(this.enclavaTrackedQueue.map(job => job.promise));
+    }
+    return this.enclavaTrackedConfirmed === JSON.stringify(this.collectEnclavaTracked());
+  }
+
+  /** Followed addresses in a stable shape, for persistence and comparison. */
+  private collectEnclavaTracked(): Record<string, string[]> {
+    const tracked: Record<string, string[]> = {};
+    for (const [origin, addresses] of [...this.enclavaAdmitted].sort(([a], [b]) => a.localeCompare(b))) {
+      tracked[origin] = [...addresses].sort();
+    }
+    return tracked;
+  }
+
+  /**
+   * Restore followed addresses saved by a previous process. Idempotent and
+   * read-only; a malformed entry is ignored rather than trusted.
+   */
+  private restoreEnclavaTrackedAddresses(): void {
+    if (this.enclavaTrackedRestored) return;
+    this.enclavaTrackedRestored = true;
+    const saved = this.adapter.getEnclavaTrackedAddresses?.();
+    if (!saved || typeof saved !== "object") return;
+    for (const [origin, addresses] of Object.entries(saved)) {
+      if (!Array.isArray(addresses)) continue;
+      const tracked = this.enclavaAdmitted.get(origin) ?? new Set<string>();
+      for (const address of addresses) {
+        if (typeof address !== "string" || !address.includes(":")) continue;
+        tracked.add(address);
+        this.enclavaAdmittedAddresses.add(address);
+      }
+      if (tracked.size > 0) this.enclavaAdmitted.set(origin, tracked);
+    }
+  }
+
+  /**
+   * Record that an address is currently admitted for this origin, so priming
+   * keeps following its later versions. Idempotent, and deliberately carries no
+   * authority: admission is re-decided on every read, so a claim can be dropped
+   * again the moment its review or its newest version stops supporting it.
+   */
+  private admitEnclavaAddress(origin: string, address: string): void {
+    this.trackEnclavaAddress(origin, address);
   }
 
   /**
@@ -699,7 +991,18 @@ export class ModelManager {
     onEvent?: (event: NostrEvent) => void,
     accept?: (event: NostrEvent) => boolean,
     extraAuthors: readonly string[] = [],
-    queryKey?: string
+    queryKey?: string,
+    /**
+     * Told what this call actually established. A TTL hit reports
+     * `cache-valid` without any network work; a live fetch reports
+     * `live-evidence` only when it returned matching events, `live-empty` when
+     * it completed with none, and `failed` when it errored or timed out.
+     *
+     * `live-empty` is deliberately not proof of absence: the relay stream can
+     * complete because every connection failed, so a caller that must not treat
+     * stale evidence as current has to reject it.
+     */
+    onEvidence?: (evidence: EnclavaQueryEvidence) => void,
   ): Promise<NostrEvent[]> {
     const eventStore = (await this.ensureEventStore()) ?? this.memoryEventStore;
     const storeFilter: Filter = extraAuthors.length > 0
@@ -720,7 +1023,7 @@ export class ModelManager {
       : this.readStoredEvents(eventStore, storeFilter, accept);
 
     if (forceRefresh || cached.length === 0 || !cacheValid) {
-      await this.collectNostrEvents(
+      const { settled } = await this.collectNostrEvents(
         filter, this.getNostrRelays(), NOSTR_QUERY_TIMEOUT_MS,
         (event) => {
           // Relay noise that this query cannot use is not evidence, so it is
@@ -741,6 +1044,7 @@ export class ModelManager {
           ...Object.fromEntries(this.queryLastUpdate),
         });
       }
+      onEvidence?.(!settled ? "failed" : received.size > 0 ? "live-evidence" : "live-empty");
 
       // Refresh timing does not expire saved announcements or reviews; the
       // re-read picks up both newly stored and previously saved events.
@@ -754,6 +1058,11 @@ export class ModelManager {
     // Cache hit: `cached` was verified moments ago and nothing has touched
     // the store since, so reuse it instead of re-reading the timeline. No
     // fetch ran, so `received` is empty and every event fires exactly once.
+    //
+    // A TTL-fresh cache entry is current evidence in its own right: requiring a
+    // live fetch here would make a second non-forced prime report "failed" for
+    // a perfectly healthy listing.
+    onEvidence?.("cache-valid");
     for (const event of cached) {
       onEvent?.(event);
     }
@@ -780,7 +1089,22 @@ export class ModelManager {
     try {
       for (const kind of DISCOVERY_KINDS) {
         const rows = eventStore.getTimeline({ kinds: [kind] });
-        if (kind === 38421) this.trackEnclavaAddresses(rows);
+        if (kind === 38421) {
+          this.trackEnclavaAddresses(rows);
+          // Deleting here is only safe while the followed-address map is known
+          // to be durable: an untagged withdrawal is attributed to an origin
+          // by that map alone, and after a restart the in-memory copy is gone.
+          // If it cannot be confirmed, keep this kind untouched — a stale row
+          // costs a re-read, a lost withdrawal costs the guarantee. A client
+          // that follows nothing loses nothing, so it still prunes normally.
+          if (this.hasTrackedEnclavaAddresses() &&
+              !(await this.persistEnclavaTrackedAddresses())) {
+            this.logger.warn(
+              "pruneSupersededDiscoveryEvents: followed Enclava addresses are not durable; keeping kind 38421 rows",
+            );
+            continue;
+          }
+        }
         const accept = kind === 38421
           ? (event: NostrEvent) => this.isProviderListingEvidence(event)
           : undefined;
@@ -1002,29 +1326,36 @@ export class ModelManager {
    * Collect events for a one-shot query. Resolves once every relay has sent
    * EOSE (connection failures count as EOSE) or after timeoutMs, whichever
    * comes first. Events are deduplicated by id across relays.
+   *
+   * @returns `settled: true` when the subscription completed on its own (so an
+   * empty answer really is empty), and `false` when the timeout fired first —
+   * in which case absence of an event proves nothing. Callers that must not
+   * treat stale evidence as current need that distinction.
    */
   private async collectNostrEvents(
     filter: Filter,
     relays: string[],
     timeoutMs: number,
     onEvent: (event: NostrEvent) => void
-  ): Promise<void> {
+  ): Promise<{ settled: boolean }> {
     if (!this.relayPool) this.relayPool = new RelayPool();
     const pool = this.relayPool;
     const seen = new Set<string>();
 
-    await new Promise<void>((resolve) => {
+    return new Promise<{ settled: boolean }>((resolve) => {
       let done = false;
+      let settled = false;
       let timer: ReturnType<typeof setTimeout> | undefined;
       let subscription: { unsubscribe(): void } | undefined;
       // The stream can complete synchronously (all relays cached/failed), so
       // finish must tolerate timer and subscription not being assigned yet.
-      const finish = () => {
+      const finish = (completed: boolean) => () => {
         if (done) return;
         done = true;
+        settled = completed;
         if (timer !== undefined) clearTimeout(timer);
         subscription?.unsubscribe();
-        resolve();
+        resolve({ settled });
       };
 
       subscription = pool.request(relays, filter).subscribe({
@@ -1034,11 +1365,11 @@ export class ModelManager {
           if (!this.isNostrEventTrustworthy(event)) return;
           onEvent(event);
         },
-        error: finish,
-        complete: finish,
+        error: finish(false),
+        complete: finish(true),
       });
 
-      if (!done) timer = setTimeout(finish, timeoutMs);
+      if (!done) timer = setTimeout(finish(false), timeoutMs);
     });
   }
 
@@ -1397,12 +1728,14 @@ export class ModelManager {
   trackEnclavaOrigin(origin: string): void {
     assertCanonicalOrigin(origin);
     this.enclavaOrigins.add(origin);
+    // A restored entry exists only so a withdrawal can still be fetched for an
+    // origin this client follows; it is not a claim that the listing admitted.
+    this.restoreEnclavaTrackedAddresses();
   }
 
-  /** Relay filter for every 38421 that could claim this origin. */
-  private enclavaListingFilter(origin: string, knownAuthors: readonly string[] = []) {
-    const filter: Filter = { kinds: [38421], "#u": [origin, `${origin}/`] };
-    return knownAuthors.length === 0 ? filter : { ...filter, authors: [...knownAuthors] };
+  /** Relay filter for every 38421 that could claim this origin by advertising it. */
+  private enclavaListingFilter(origin: string): Filter {
+    return { kinds: [38421], "#u": [origin, `${origin}/`] };
   }
 
   /** A 38421 is this origin's listing when its newest version advertises the origin and claims the enclave scheme for it. */
@@ -1481,123 +1814,528 @@ export class ModelManager {
    * releases so request-time resolution is store-only.
    *
    * Nothing here is pinned in advance. Any node may publish a 38421 claiming
-   * `["attestation","enclava-tee",origin]`; the listing is self-signed and its
-   * own `d` tag is what binds it, so this fetches by origin and lets
-   * `readEnclavaIdentity` choose the newest admitted version. A listing no
-   * longer names a release either: the client selects one from the digest the
-   * enclave attests, so priming pulls the signer's recent releases instead.
+   * `["attestation","enclava-tee",origin]`, and the listing is self-signed: its
+   * own `d` tag is what binds it. Two queries run, because they answer
+   * different questions:
+   *
+   * - by `#u`, to discover claims for this origin that the client has not seen;
+   * - by `authors` + `#d` for every address already admitted, because a
+   *   replaceable listing that withdraws drops its `u` tags. A `#u` query can
+   *   never return such a version, so a withdrawal would otherwise only ever
+   *   arrive through a general refresh — and `required` would keep trusting a
+   *   retired listing for up to a full refresh cycle.
+   *
+   * `admissionPolicy` decides which reads may offer an unreviewed claim, and is
+   * passed through to the final read so a cold `required` attempt sees the same
+   * candidates a warm one would. It never changes what is fetched or tracked.
    */
   async primeEnclavaIdentity(
     origin: string, releasePubkey: string, forceRefresh = false,
+    admissionPolicy: EnclavaAdmissionPolicy = "reviewed",
   ): Promise<void> {
-    // Ask by the tags this origin advertises and by the addresses already
-    // admitted for it. A replaceable listing may withdraw its tags entirely,
-    // and only its address can still find that newer version.
-    const knownAddresses = this.enclavaKnownAddresses(origin);
-    const filter = this.enclavaListingFilter(origin, this.enclavaKnownAuthors(origin));
-    const [announcements] = await Promise.all([
-      this.getNostrEvents(filter, forceRefresh, undefined, event =>
-        event.kind === 38421 &&
-        // A withdrawal keeps its `d`, so the address still identifies it, and
-        // `readEnclavaIdentity` re-reads the collapsed state: the newest
-        // version of the address decides, not the arrival order of this fetch.
-        (knownAddresses.includes(enclavaAddressOf(event)) ||
-          this.isWithdrawnListing(event) ||
-          this.isEnclavaListingFor(event, origin))
+    // Open the persistent store before the first scan. A cold instance has no
+    // `eventStore` yet, so scanning `?? memoryEventStore` here would read an
+    // empty memory store and conclude that nothing is known — exactly the
+    // restart case this seeding exists for.
+    const store = (await this.ensureEventStore()) ?? this.memoryEventStore;
+    // Seed from the *store*, not just this instance's memory. A restarted
+    // client keeps the persisted listing but loses the in-memory address set,
+    // and an untagged withdrawal can only be found by its address. Without
+    // this union a forced prime sent no exact query at all and the retired
+    // listing stayed admitted for a whole refresh cycle.
+    const known = new Set(this.enclavaKnownAddresses(origin));
+    for (const row of store.getTimeline({ kinds: [38421] })) {
+      if (row.kind === 38421 && this.isEnclavaListingFor(row, origin)) {
+        const address = enclavaStorageAddressOf(row);
+        known.add(address);
+        this.trackEnclavaAddress(origin, address);
+      }
+    }
+
+    // Discover new claims first, then chase every address exactly once. The
+    // two must be sequenced, not concurrent: a claim that only this pass's `#u`
+    // query reveals would otherwise be used without its exact lookup, so its
+    // own newer withdrawal (which carries no `u` tag) could not be seen in the
+    // same pass. Reads stay store-only after the fetch, so the second phase sees
+    // what the first one stored.
+    const [claims] = await Promise.all([
+      this.getNostrEvents(
+        this.enclavaListingFilter(origin), forceRefresh, undefined,
+        event => event.kind === 38421 && this.isEnclavaListingFor(event, origin),
       ),
       this.fetchReviewLabels(forceRefresh),
       this.primeEnclavaReleases(releasePubkey, forceRefresh),
     ]);
-    if (announcements.length === 0) throw new Error("Signed Enclava provider announcement not found");
-    this.readEnclavaIdentity(origin, releasePubkey);
-  }
+    for (const claim of claims) {
+      const address = enclavaStorageAddressOf(claim);
+      if (known.has(address)) continue;
+      known.add(address);
+      this.trackEnclavaAddress(origin, address);
+    }
 
-  /** Addresses already admitted for an origin. */
-  private enclavaKnownAddresses(origin: string): string[] {
-    return [...this.enclavaAdmitted].filter(([known]) => known === origin).map(([, address]) => address);
-  }
+    const refreshed = await this.primeEnclavaAddressVersions(origin, [...known], forceRefresh);
 
-  /** Authors behind those addresses, for the relay query. */
-  private enclavaKnownAuthors(origin: string): string[] {
-    return [...new Set(this.enclavaKnownAddresses(origin).map(address => address.split(":")[0]!))];
-  }
-
-  /** A replaceable listing whose newest version advertises nothing was withdrawn. */
-  private isWithdrawnListing(event: NostrEvent): boolean {
-    return !event.tags.some(tag => tag[0] === "u");
+    if (claims.length === 0 && refreshed.confirmed.size === 0 && refreshed.unconfirmed.size === 0) {
+      throw new Error("Signed Enclava provider announcement not found");
+    }
+    // An address this pass could not read keeps its stored version but is not
+    // current. It must not be offered for routing, or a timed-out relay would
+    // look the same as a verified withdrawal and a stale listing would keep
+    // serving paid traffic.
+    if (refreshed.unconfirmed.size > 0) {
+      this.logger.debug(
+        `Enclava: ${refreshed.unconfirmed.size} tracked address(es) for ${origin} not confirmed this pass`,
+      );
+    }
+    this.readEnclavaIdentity(origin, releasePubkey, admissionPolicy);
   }
 
   /**
-   * Read signed discovery evidence only. Never initializes storage or contacts
-   * relays. The coordinate is derived from the listing itself, so an operator
-   * never has to restate it: author + `d` are inside the signed event.
+   * Fetch the newest version of each already-admitted address, including one
+   * that no longer advertises its origin. Exact `authors` + `#d` addressing is
+   * what makes an untagged withdrawal reachable at all; one query per address,
+   * because a combined filter is a cross product that would pull unrelated
+   * identifiers from another author.
    */
-  readEnclavaIdentity(
-    origin: string, releasePubkey: string,
-  ): { announcement: NostrEvent; releases: NostrEvent[] } {
-    const store = this.eventStore ?? this.memoryEventStore;
-    const url = this.normalizeUrl(origin);
-    const isDisabled = [
-      ...this.adapter.getDisabledProviders(),
-      ...(this.adapter.getManuallyDisabledProviders?.() ?? []),
-    ].some(base => {
+  private async primeEnclavaAddressVersions(
+    origin: string, addresses: readonly string[], forceRefresh: boolean,
+  ): Promise<{ confirmed: Set<string>; unconfirmed: Set<string> }> {
+    const parseable = addresses.map(address => {
+      const separator = address.indexOf(":");
+      if (separator <= 0) return undefined;
+      const author = address.slice(0, separator);
+      const identifier = address.slice(separator + 1);
+      if (!author || !identifier) return undefined;
+      return { address, author, identifier };
+    }).filter((entry): entry is { address: string; author: string; identifier: string } => entry !== undefined)
+      .sort((a, b) => a.address.localeCompare(b.address));
+
+    const confirmed = new Set<string>();
+    const unconfirmed = new Set<string>();
+
+    // Bounded *and* fair. Slicing from the front meant the same first 32
+    // addresses were polled on every pass while the rest were never read at
+    // all, so their stored versions stayed permanently unverified. The cursor
+    // advances by the number actually queried, so a large set is covered over
+    // successive primes.
+    const start = parseable.length <= ENCLAVA_ADDRESS_QUERY_LIMIT
+      ? 0
+      : (this.enclavaBudgetCursor.get(origin) ?? 0) % parseable.length;
+    const budgeted = [...parseable.slice(start), ...parseable.slice(0, start)]
+      .slice(0, ENCLAVA_ADDRESS_QUERY_LIMIT);
+    this.enclavaBudgetCursor.set(origin, (start + budgeted.length) % Math.max(parseable.length, 1));
+
+    // Everything not reached this pass is unconfirmed, not refreshed: its
+    // stored version survives, but must not be treated as current.
+    const reached = new Set(budgeted.map(entry => entry.address));
+    for (const entry of parseable) {
+      if (!reached.has(entry.address)) unconfirmed.add(entry.address);
+    }
+
+    for (let i = 0; i < budgeted.length; i += ENCLAVA_ADDRESS_QUERY_CONCURRENCY) {
+      const batch = budgeted.slice(i, i + ENCLAVA_ADDRESS_QUERY_CONCURRENCY);
+      const results = await Promise.allSettled(batch.map(async ({ address, author, identifier }) => {
+        // Boxed so the callback's write is visible to the compiler: a captured
+        // `let` assigned only inside a closure is narrowed to its initial value.
+        const reported: { evidence: EnclavaQueryEvidence } = { evidence: "failed" };
+        const events = await this.getNostrEvents(
+          { kinds: [38421], authors: [author], "#d": [identifier] }, forceRefresh, undefined,
+          // Group by the store's address, not the strict listing shape: a newer
+          // version with a malformed `d` still supersedes the older one. It is
+          // then refused when the winning version is validated, which is what
+          // makes a broken update take effect instead of vanishing.
+          event => event.kind === 38421 && enclavaStorageAddressOf(event) === address,
+          [],
+          undefined,
+          evidence => { reported.evidence = evidence; },
+        );
+        return { address, events, evidence: reported.evidence };
+      }));
+      for (const [index, result] of results.entries()) {
+        // Only `cache-valid` and `live-evidence` are current. `live-empty` is not
+        // proof of absence — the relay stream can complete because every
+        // connection failed — and `failed` did not finish at all. Either way the
+        // stored version stays unconfirmed and must not be offered for routing.
+        if (result.status === "fulfilled" && isCurrentEvidence(result.value.evidence)) {
+          confirmed.add(result.value.address);
+          unconfirmed.delete(result.value.address);
+        } else if (result.status === "fulfilled") {
+          unconfirmed.add(result.value.address);
+          if (result.value.evidence === "live-empty") {
+            this.logger.debug(
+              `Enclava: address query for ${result.value.address} returned no evidence; keeping its stored version unconfirmed`,
+            );
+          }
+        } else {
+          // A rejected query never produced a value, so the address comes from
+          // the batch entry at the same index.
+          const rejected = batch[index];
+          if (rejected) unconfirmed.add(rejected.address);
+          this.logger.debug("Enclava address refresh failed:", result.reason);
+        }
+      }
+    }
+
+    this.enclavaUnrefreshed.set(origin, unconfirmed);
+    return { confirmed, unconfirmed };
+  }
+
+  /** Addresses this client currently follows for an origin. */
+  private enclavaKnownAddresses(origin: string): string[] {
+    return [...(this.enclavaAdmitted.get(origin) ?? [])];
+  }
+
+  /**
+   * The one review verdict `required` mode may override: "this URL has no
+   * positive label".
+   *
+   * Called only for an origin that already publishes an enclave claim, this
+   * answers whether the *effective* disable is nothing but that missing label.
+   * It returns false for every other reason a URL can be unusable, because
+   * those are not review verdicts and attestation must not overrule them:
+   *
+   * - a manual disable is the operator's own instruction;
+   * - a negative label on **any** node advertising the URL is a finding about
+   *   the deployment, and one node's `lgtm` cannot cancel it;
+   * - `excludeProviderUrls` is discovery policy, unrelated to reviews entirely.
+   *
+   * Synchronous and store-only, so the routing callbacks that need it on a hot
+   * path do not become async.
+   */
+  enclavaReviewDisableIsOverridable(baseUrl: string): boolean {
+    // Accepts a base URL as well as an origin: routing callbacks hand over
+    // whichever their caller had, and comparing a URL to a bare origin is how
+    // a manual disable would silently stop blocking.
+    let origin: string;
+    try { origin = new URL(this.normalizeUrl(baseUrl)).origin; }
+    catch { return false; }
+    const url = this.normalizeUrl(baseUrl);
+    if (this.excludeProviderUrls.some(base => this.normalizeUrl(base) === url)) return false;
+    const sameOrigin = (base: string) => {
       try { return new URL(this.normalizeUrl(base)).origin === origin; }
       catch { return false; }
-    });
-    if (isDisabled || !this.reachable(url) || this.excludeProviderUrls.some(base => this.normalizeUrl(base) === url)) {
-      throw new Error("Enclava provider is disabled or unavailable");
+    };
+    if ((this.adapter.getManuallyDisabledProviders?.() ?? []).some(sameOrigin)) return false;
+    // A negative label is a refusal in its own right, whatever the review sync
+    // did with the URL this cycle. Read the same union admission uses: the
+    // review index can lag a finding that arrived after the last sync, so an
+    // index-only read here would re-admit a URL admission would refuse.
+    const labels = latestReviewLabelsByNode(this.readStoredEvents(
+      this.eventStore ?? this.memoryEventStore, { kinds: [38425], authors: [this.routstrPubkey] },
+    ));
+    return !this.enclavaOriginHasNegativeReview(origin, labels);
+  }
+
+  /**
+   * Origins that currently have a stored listing claiming the enclave scheme.
+   *
+   * This is the routing answer to "may this origin be appraised at all?" and it
+   * is deliberately about *claims*, not approval: policy, review state and the
+   * live proof are decided later. Reads the local store only.
+   *
+   * One pass over the listings. An earlier version asked
+   * `enclavaHasClaimFromNewest` per origin, which re-read the whole timeline for
+   * each one — 49 ms at 300 listings on a path that runs once per provider per
+   * dispatch. This is memoized *nowhere*: the store can be mutated directly by
+   * the caller (tests and hosts add events without going through this class), so
+   * any revision counter here would go stale and a stale answer decides whether
+   * a request is dispatched attested. Collapsing per address in one pass is
+   * cheap enough to recompute.
+   */
+  enclavaClaimedOrigins(): ReadonlySet<string> {
+    const store = this.eventStore ?? this.memoryEventStore;
+    // Newest version per signed address, using the store's own address
+    // semantics (author + first `d`) so a withdrawal supersedes its listing.
+    const newestByAddress = new Map<string, NostrEvent>();
+    const rows = store.getTimeline({ kinds: [38421] });
+    for (const row of rows) {
+      if (row.kind !== 38421) continue;
+      const address = enclavaStorageAddressOf(row);
+      const seen = newestByAddress.get(address);
+      if (!seen || row.created_at > seen.created_at ||
+          (row.created_at === seen.created_at && row.id < seen.id)) {
+        newestByAddress.set(address, row);
+      }
     }
-    // Collapse each address to its newest version *before* requiring the
-    // claim. Filtering first would surface an older version of an address that
-    // has since withdrawn its tags, so an operator could retire a listing and
-    // still be admitted for it. This reads the local store only.
+    const claimed = new Set<string>();
+    for (const newest of newestByAddress.values()) {
+      if (!newest.tags.some(tag => tag[0] === "attestation" && tag[1] === "enclava-tee" &&
+        typeof tag[2] === "string" && tag[2])) continue;
+      for (const tag of newest.tags) {
+        if (tag[0] !== "attestation" || tag[1] !== "enclava-tee" || typeof tag[2] !== "string") continue;
+        if (!tag[2]) continue;
+        // A claiming version must still advertise that origin; the same pass
+        // enforces it instead of re-reading the timeline per origin.
+        if (this.isEnclavaListingFor(newest, tag[2])) claimed.add(tag[2]);
+      }
+    }
+    return claimed;
+  }
+
+  /**
+   * Whether this client holds any release signed by the admitted signer.
+   *
+   * Readiness needs this: a listing alone does not authorize a request, because
+   * the release is resolved per request from the digest the enclave attests.
+   * Reads the local store only.
+   */
+  hasEnclavaReleases(releasePubkey: string): boolean {
+    const store = this.eventStore ?? this.memoryEventStore;
+    return this.readStoredEvents(store, { kinds: [ENCLAVA_RELEASE_KIND], authors: [releasePubkey] },
+      event => event.kind === ENCLAVA_RELEASE_KIND && event.pubkey === releasePubkey).length > 0;
+  }
+
+  /**
+   * The stored versions that could speak for this origin, newest version per
+   * signed address, with withdrawals kept so they can be refused rather than
+   * filtered away. Reads the local store only.
+   */
+  private enclavaAddressVersions(
+    store: EventStore, origin: string,
+  ): Array<{ address: string; newest: NostrEvent; claims: boolean }> {
     // Collapse each candidate address to its newest version *before* requiring
     // the claim. Filtering on the claim first would resurrect an older version
     // of an address that has since withdrawn, letting a retired listing stay
-    // admitted. Candidates are the authors already admitted for this origin
+    // admitted. Candidates are the addresses already admitted for this origin
     // plus any address whose stored history claims it.
+    //
+    // Membership and collapsing use the store's address (`getReplaceableIdentifier`:
+    // author plus the first `d`), because that is what makes a newer version
+    // supersede an older one. A malformed newer version therefore wins its
+    // address here and is refused later by the strict listing check, instead of
+    // being filtered out while the older valid version keeps serving.
     const known = new Set(this.enclavaKnownAddresses(origin));
-    // Addresses whose history claims this origin, including a newer version
-    // that withdrew the tags: the withdrawal must be visible so we can refuse.
     for (const row of store.getTimeline({ kinds: [38421] })) {
-      if (this.isEnclavaListingFor(row, origin)) known.add(enclavaAddressOf(row));
+      if (this.isEnclavaListingFor(row, origin)) known.add(enclavaStorageAddressOf(row));
     }
-    const [announcement] = this.readStoredEvents(
+    if (known.size === 0) return [];
+    return this.readStoredEvents(
       store,
       { kinds: [38421] },
-      event => known.has(enclavaAddressOf(event)),
-    );
-    if (!announcement) throw new Error("Signed Enclava provider announcement not found; prime Enclava discovery");
-    if (!this.isEnclavaListingFor(announcement, origin)) {
-      throw new Error(`Signed Enclava provider announcement was withdrawn for ${origin}`);
+      event => known.has(enclavaStorageAddressOf(event)),
+    ).map(newest => ({
+      address: enclavaStorageAddressOf(newest),
+      newest,
+      claims: this.isEnclavaListingFor(newest, origin),
+    }));
+  }
+
+  /**
+   * Whether this listing is currently admissible for this origin under the
+   * configured policy, ignoring its signature (callers verify that separately).
+   *
+   * A risk label always blocks — and blocks the *origin*, not just the listing
+   * that carries it. A `38421` binds an author to an address, never to a URL,
+   * so two keys may advertise one origin; a negative review of either is a
+   * finding about the deployment at that URL. It outranks an operator's manual
+   * enable, which is a statement about the URL's review state, not a rebuttal
+   * of a specific risk report.
+   *
+   * Beyond that, the policy decides:
+   *
+   * - `attested` (mode `required`): a valid claim is enough. The live proof is
+   *   the admission decision, so an unreviewed node is a candidate rather than
+   *   a refusal — this is the whole point of "prove it" routing.
+   * - `reviewed` (mode `auto` and every non-enclave caller): a positive label
+   *   or an explicit manual enable is required, exactly as before. Absence of
+   *   review must not silently start appraising nodes nobody vetted.
+   */
+  private isEnclavaCandidateAdmitted(
+    origin: string, announcement: NostrEvent, labels: Map<string, string>, manuallyEnabled: boolean,
+    policy: EnclavaAdmissionPolicy,
+  ): boolean {
+    if (this.enclavaOriginHasNegativeReview(origin, labels)) return false;
+    // An explicit manual enable is the operator's own trust decision for this
+    // URL, so it can stand in for a missing or disabled review label.
+    if (manuallyEnabled) return true;
+    if (policy === "attested") return true;
+    return this.getEnabledReviewLabels().includes(labels.get(announcement.pubkey) ?? "");
+  }
+
+  /**
+   * Whether any node claiming this origin carries a negative review.
+   *
+   * Any signer counts. Admission by listing author alone would let a second,
+   * honest-looking claim at the same URL outvote an `avoid` on a sibling claim,
+   * which is the wrong way round: the risk finding is about the deployment at
+   * this URL, and no per-listing read can scope it away.
+   */
+  private enclavaOriginHasNegativeReview(origin: string, labels: Map<string, string>): boolean {
+    for (const author of this.enclavaClaimingAuthors(origin)) {
+      if (NEGATIVE_REVIEW_LABELS.has(labels.get(author) ?? "")) return true;
     }
-    // Check the current listing, not an older version that happens to have a
-    // valid tuple. A new announcement can invalidate a previously usable one.
-    verifyEnclavaListing(announcement, enclavaCoordinateOf(announcement), origin);
-    // Admit this address for the lifetime of the client: a later version of the
-    // same replaceable event may withdraw its tags, and that withdrawal must
-    // stay visible instead of being pruned as unrelated noise.
-    this.enclavaAdmitted.add([origin, enclavaAddressOf(announcement)]);
+    return false;
+  }
+
+  /**
+   * Every author whose *current* listing claims this origin, plus the review
+   * index's nodes for it.
+   *
+   * "Current" is the point: each candidate address is collapsed to its newest
+   * version first, and only an address that still claims the origin counts. An
+   * author whose listing was replaced by a withdrawal is not a claimant any
+   * more, so a historical `avoid` on it cannot block the URL forever. Tracking
+   * a listing for pruning is not a claim, and is deliberately not consulted
+   * here.
+   *
+   * Both remaining sources are needed. The index is built by the review sync
+   * and can lag a review that arrived afterwards, so it alone would ignore a
+   * fresh `avoid`. The stored claims alone would miss a node the index knows
+   * about whose listing is no longer the newest version. Admission reads this
+   * union, so a risk finding on any current claimant blocks the URL.
+   * Store-only.
+   */
+  private enclavaClaimingAuthors(origin: string): ReadonlySet<string> {
+    const store = this.eventStore ?? this.memoryEventStore;
+    const versions = this.enclavaAddressVersions(store, origin);
+    const authors = new Set<string>();
+    for (const version of versions) {
+      if (version.claims) authors.add(version.newest.pubkey);
+    }
+    // The review index is URL -> authors and is rebuilt from live announcements,
+    // so it can still list an author whose newest version withdrew. Only an
+    // author whose current version claims this origin is a claimant: an index
+    // entry alone would keep a historical `avoid` blocking forever.
+    const current = new Set(versions.map(version => version.newest.pubkey));
+    for (const node of this.providerNodePubkeysByUrl.get(this.normalizeUrl(origin)) ?? []) {
+      if (current.has(node)) authors.add(node);
+    }
+    return authors;
+  }
+
+  /**
+   * Every listing that is currently admissible for this origin, newest first,
+   * with the live-proof decision left to the caller.
+   *
+   * This is the multi-candidate read. It returns *policy-filtered current
+   * claims*, not merely valid signatures, because two independent keys may sign
+   * a claim naming one URL and a signature cannot say which of them serves the
+   * enclave. Each entry:
+   *
+   * - passed signature and structurally verifies as this origin's listing;
+   * - is the newest version of its own signed address, so a replaced claim is
+   *   never offered;
+   * - is admitted by {@link isEnclavaCandidateAdmitted} — a `38421` whose newest
+   *   version dropped its tags is not offered at all;
+   * - carries the release signer's stored releases, so request time resolves a
+   *   release by the digest the enclave attests instead of fetching.
+   *
+   * Nothing here picks a winner and nothing here writes provider bytes: the
+   * transport appraises candidates in order and the first that proves itself is
+   * used. Reads the local store only, so it is safe on a hot path.
+   */
+  readEnclavaCandidates(
+    origin: string, releasePubkey: string, policy: EnclavaAdmissionPolicy = "reviewed",
+  ): Array<{ announcement: NostrEvent; coordinate: string; releases: NostrEvent[] }> {
+    const store = this.eventStore ?? this.memoryEventStore;
+    this.assertEnclavaAddressable(origin, policy);
+    const versions = this.enclavaAddressVersions(store, origin);
+    if (versions.length === 0) {
+      throw new Error("Signed Enclava provider announcement not found; prime Enclava discovery");
+    }
     const labels = latestReviewLabelsByNode(this.readStoredEvents(store, {
       kinds: [38425], authors: [this.routstrPubkey],
     }));
-    const label = labels.get(announcement.pubkey);
-    // An explicit manual enable is the operator's own trust decision for this
-    // URL, so it can stand in for a missing or disabled review label. A later
-    // negative review still blocks: it is a warning, not an absence of one.
     const manuallyEnabled = (this.adapter.getManuallyEnabledProviders?.() ?? []).some(base => {
       try { return new URL(this.normalizeUrl(base)).origin === origin; }
       catch { return false; }
     });
-    if (NEGATIVE_REVIEW_LABELS.has(label ?? "") ||
-        (!manuallyEnabled && (!label || !this.getEnabledReviewLabels().includes(label)))) {
-      throw new Error("Enclava provider is missing an enabled review or has a negative review");
-    }
-    // Releases are stored per pinned signer and resolved by the attested digest
-    // at request time; a miss there fails closed instead of fetching.
+    // Releases are stored per admitted signer; resolution happens per request.
     const releases = this.readStoredEvents(store, { kinds: [ENCLAVA_RELEASE_KIND], authors: [releasePubkey] },
       event => event.kind === ENCLAVA_RELEASE_KIND && event.pubkey === releasePubkey);
+
+    // A claim that does not structurally verify is not evidence about this
+    // origin, so it is skipped rather than failing the read: one malformed
+    // event from an unrelated key must not deny the node that does verify.
+    let invalid: unknown;
+    const admitted: Array<{ announcement: NostrEvent; coordinate: string; releases: NostrEvent[] }> = [];
+    // An address whose newest version could not be confirmed at the relays is
+    // not current evidence. Its stored version survives, but offering it for
+    // routing would make a timed-out relay indistinguishable from a listing
+    // that is genuinely still valid.
+    const unconfirmed = this.enclavaUnrefreshed.get(origin);
+    let unconfirmedOnly = false;
+    for (const { address, newest, claims } of versions) {
+      if (!claims) continue;
+      if (unconfirmed?.has(address)) { unconfirmedOnly = true; continue; }
+      let coordinate: string;
+      try {
+        coordinate = enclavaCoordinateOf(newest);
+        verifyEnclavaListing(newest, coordinate, origin);
+      } catch (cause) {
+        invalid ??= cause;
+        continue;
+      }
+      if (!this.isEnclavaCandidateAdmitted(origin, newest, labels, manuallyEnabled, policy)) continue;
+      admitted.push({ announcement: newest, coordinate, releases });
+    }
+    if (admitted.length === 0) {
+      if (invalid instanceof Error) throw invalid;
+      // A listing this pass could not confirm is a different answer from "this
+      // origin was withdrawn" or "nothing is reviewed": it means try again,
+      // not that the node is gone.
+      if (unconfirmedOnly) {
+        throw new Error(`Enclava provider listing could not be re-confirmed at the relays for ${origin}`);
+      }
+      // Distinguish "this address retired itself" from "nothing is reviewed".
+      // Both refuse, but only one of them is about the operator's policy, and a
+      // caller chasing the wrong one wastes a review cycle.
+      if (versions.every(version => !version.claims)) {
+        throw new Error(`Signed Enclava provider announcement was withdrawn for ${origin}`);
+      }
+      throw new Error("Enclava provider is missing an enabled review or has a negative review");
+    }
+    // Content order only: newest claim first, id as a stable tiebreak. No author
+    // and no arrival order participates, so an unrelated key's claim can neither
+    // lead nor displace; the appraisal decides which candidate is real.
+    // Follow *every* offered address, not just the first. Each one is a claim
+    // the transport may appraise, so each one must stay reachable by address
+    // when it is later withdrawn; tracking only the winner would leave the
+    // others' withdrawals invisible until a general refresh.
+    for (const candidate of admitted) {
+      this.admitEnclavaAddress(origin, enclavaStorageAddressOf(candidate.announcement));
+    }
+    return admitted.sort((a, b) =>
+      b.announcement.created_at - a.announcement.created_at ||
+      a.announcement.id.localeCompare(b.announcement.id));
+  }
+
+  /**
+   * The single highest-ranked candidate. Callers able to try more than one
+   * should prefer {@link readEnclavaCandidates}: two honest claims for one URL
+   * are distinguishable only by live proof.
+   */
+  readEnclavaIdentity(
+    origin: string, releasePubkey: string, policy: EnclavaAdmissionPolicy = "reviewed",
+  ): { announcement: NostrEvent; releases: NostrEvent[] } {
+    const [{ announcement, releases }] = this.readEnclavaCandidates(origin, releasePubkey, policy);
+    // `readEnclavaCandidates` already follows every offered address; admission
+    // is re-decided on every read, so nothing here carries authority.
     return { announcement, releases };
+  }
+
+  /**
+   * Shared guard: the origin must be one this client may route to at all.
+   *
+   * A manual disable is the operator's own instruction and always blocks. The
+   * review-sync disable list is different: it marks providers that are not
+   * review-enabled, and under `attested` policy an unreviewed node is a
+   * candidate rather than a refusal. Filtering on that list here would reject
+   * exactly the node `required` is supposed to accept, so the policy decides.
+   */
+  private assertEnclavaAddressable(origin: string, policy: EnclavaAdmissionPolicy = "reviewed"): void {
+    const url = this.normalizeUrl(origin);
+    const sameOrigin = (base: string) => {
+      try { return new URL(this.normalizeUrl(base)).origin === origin; }
+      catch { return false; }
+    };
+    const manuallyDisabled = (this.adapter.getManuallyDisabledProviders?.() ?? []).some(sameOrigin);
+    const reviewDisabled = policy === "reviewed" &&
+      this.adapter.getDisabledProviders().some(sameOrigin);
+    if (manuallyDisabled || reviewDisabled || !this.reachable(url) ||
+        this.excludeProviderUrls.some(base => this.normalizeUrl(base) === url)) {
+      throw new Error("Enclava provider is disabled or unavailable");
+    }
   }
 
   /**

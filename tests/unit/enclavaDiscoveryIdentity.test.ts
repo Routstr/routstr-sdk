@@ -64,6 +64,12 @@ async function setup(inStore: NostrEvent[] = [], register = true, nostrRelays = 
   const storage = createStorageAdapterFromStore(store);
   const eventStore = new EventStore();
   for (const event of inStore) eventStore.add(event);
+  // The relay knows the *listings* the store knows: they were fetched from it
+  // in the first place. Without this the mock answers an exact re-read with
+  // nothing, which the manager must treat as unconfirmed rather than current.
+  // Reviews and releases are excluded so each test keeps control of when its
+  // own release evidence appears.
+  relay.events.push(...inStore.filter(event => event.kind === 38421));
   const config = { eventStore, nostrRelays, routstrPubkey: getPublicKey(reviewer), logger: noopLogger };
   const manager = new ModelManager(discovery, config);
   const sendToken = vi.fn(async () => { throw new Error("No wallet send expected"); });
@@ -129,10 +135,15 @@ describe("Enclava discovery/client identity", () => {
     const signedRelease = release();
     relay.events.push(announce(), review(author), signedRelease);
     expect((await client.primeEnclavaProviders()).get(origin)).toEqual({ status: "fulfilled", value: undefined });
-    expect(relay.queries.map(q => q.kinds?.[0])).toEqual([38421, 38425, 8428]);
+    // One `#u` claim query, the review labels, the signer's releases, and one
+    // exact refresh per already-tracked address (an untagged withdrawal can
+    // only be found that way).
+    expect(relay.queries.map(q => q.kinds?.[0]).slice(0, 3)).toEqual([38421, 38425, 8428]);
+    expect(relay.queries.filter(q => q.kinds?.[0] === 8428)).toHaveLength(1);
     // Priming fetches the pinned signer's recent releases, not one referenced id.
-    expect(relay.queries.at(-1)).toMatchObject({ authors: [signer], limit: 50 });
-    expect(relay.queries.at(-1)).not.toHaveProperty("ids");
+    const releaseQuery = relay.queries.find(q => q.kinds?.[0] === 8428)!;
+    expect(releaseQuery).toMatchObject({ authors: [signer], limit: 50 });
+    expect(releaseQuery).not.toHaveProperty("ids");
     relay.queries.length = 0;
     relay.events.length = 0;
     const stored = manager.readEnclavaIdentity(origin, signer);
@@ -293,15 +304,127 @@ describe("Enclava discovery/client identity", () => {
       .toThrow(TypeError);
   });
 
-  it("routes every discovered origin that attests when nothing is pinned", async () => {
-    // No pins is not "nothing": the operator signs its own claim and the
-    // team-signed release decides whether the live proof is acceptable.
-    const { manager, discovery, transport } = await setup([], false);
+  it("covers every discovered origin that publishes a claim, never a plain one", async () => {
+    // No pins is not "nothing" and it is not "everything": the operator signs
+    // its own claim and the team-signed release decides whether the live proof
+    // is acceptable. A node that publishes no claim is not an enclave at all,
+    // which is what keeps `auto` routing plain providers normally.
+    const { manager, discovery } = await setup([announce(), review(author)], false);
     const unpinned = createEnclavaTransport({ pins: [], modelManager: manager, discoveryAdapter: discovery });
     discovery.setBaseUrlsList([`${origin}/`, "https://other.example/"]);
-    expect(unpinned.pinnedOrigins()).toEqual([origin, "https://other.example"]);
+    expect(unpinned.pinnedOrigins()).toEqual([origin]);
     expect(unpinned.isPinned(origin)).toBe(true);
-    // Coverage still requires an admitted listing; there is none yet.
-    await expect(unpinned.assertReady(origin, "required")).rejects.toThrow(/identity is not ready/i);
+    expect(unpinned.isPinned("https://other.example")).toBe(false);
+    // Coverage is not admission: this origin's own listing is still appraised.
+    await unpinned.assertReady(origin, "required");
+    // A plain origin is never appraised: `auto` routes it, so a node that
+    // publishes no claim cannot become a TEE refusal.
+    await expect(unpinned.assertReady("https://other.example", "auto")).resolves.toBeUndefined();
+    // `required` still refuses it, and refuses it without appraising.
+    await expect(unpinned.assertReady("https://other.example", "required"))
+      .rejects.toThrow(/No TEE provider discovered/);
+  });
+});
+
+describe("coverage, readiness and dispatch agree", () => {
+  it("auto routes a plain provider ambiently instead of appraising it", async () => {
+    // The failure this pins: `auto` selected a plain node, permitted readiness,
+    // then dispatched it over the attested fetch, which failed for want of a
+    // listing. A mode that is supposed to route plain nodes must route them.
+    const { manager, discovery } = await setup([announce(), review(author)], false);
+    const unpinned = createEnclavaTransport({ pins: [], modelManager: manager, discoveryAdapter: discovery });
+    discovery.setBaseUrlsList([`${origin}/`, "https://plain.invalid/"]);
+    expect(unpinned.requiresAttestation?.(origin, "auto")).toBe(true);
+    expect(unpinned.requiresAttestation?.("https://plain.invalid", "auto")).toBe(false);
+    await expect(unpinned.assertReady("https://plain.invalid", "auto")).resolves.toBeUndefined();
+    // Ambient dispatch is the global fetch, wrapped by the origin guard.
+    const ambient = vi.fn(async () => new Response("ok"));
+    vi.stubGlobal("fetch", ambient);
+    const response = await unpinned.fetch("https://plain.invalid", "auto")("https://plain.invalid/v1/chat/completions", {});
+    expect(response.status).toBe(200);
+    expect(ambient).toHaveBeenCalledTimes(1);
+  });
+
+  it("required never dispatches a claimant ambiently, even outside a narrowing pin list", async () => {
+    // Wallet calls dispatch through the transport without the routing guard,
+    // so a claiming origin this transport does not cover must be refused by the
+    // dispatch itself rather than quietly sent over plain HTTPS.
+    const outside = "https://outside.invalid";
+    const outsideClaim = finalizeEvent({ kind: 38421, created_at: now, content: "", tags: [
+      ["d", "outside"], ["u", outside], nodeTag(outside), ["attestation", "enclava-tee", outside],
+    ] }, author);
+    const { manager, discovery } = await setup([announce(), review(author), outsideClaim], false);
+    const pinned = createEnclavaTransport({ pins: [pin], modelManager: manager, discoveryAdapter: discovery });
+    // The claim is what makes it an enclave, even though the pin list is the
+    // coverage answer used for eligibility.
+    manager.trackEnclavaOrigin(outside);
+    // A pin narrows eligibility to the listed origins.
+    expect(pinned.isPinned(outside)).toBe(false);
+    expect(pinned.requiresAttestation?.(outside, "required")).toBe(false);
+    const ambient = vi.fn(async () => new Response("ok"));
+    vi.stubGlobal("fetch", ambient);
+    await expect(pinned.fetch(outside, "required")(`${outside}/v1/chat/completions`, {}))
+      .rejects.toThrow(/No attested transport covers/);
+    expect(ambient).not.toHaveBeenCalled();
+  });
+
+  it("sees a claim written straight into the event store, without going through this client", async () => {
+    // Hosts and tests add events with `eventStore.add`, not through a prime.
+    // Any memo keyed on this class's own writes would go stale here and the
+    // answer decides whether a request is dispatched attested, so coverage must
+    // be derived from the store as it is now.
+    const { manager, eventStore, discovery } = await setup([], false);
+    const unpinned = createEnclavaTransport({ pins: [], modelManager: manager, discoveryAdapter: discovery });
+    discovery.setBaseUrlsList([`${origin}/`]);
+    expect(unpinned.isPinned(origin)).toBe(false);
+    expect(unpinned.requiresAttestation?.(origin, "required")).toBe(false);
+
+    eventStore.add(announce());
+    expect(unpinned.isPinned(origin)).toBe(true);
+    expect(unpinned.requiresAttestation?.(origin, "required")).toBe(true);
+
+    // And the reverse: a straight-in withdrawal must stop coverage again.
+    eventStore.add(finalizeEvent({ kind: 38421, created_at: now + 5, tags: [["d", "test-node"]], content: "" }, author));
+    await manager.pruneSupersededDiscoveryEvents();
+    expect(unpinned.isPinned(origin)).toBe(false);
+  });
+
+  it("still routes a plain provider ambiently in required mode", async () => {
+    // Mode governs which nodes serve inference, not whether a balance can be
+    // recovered from a node that does not attest at all.
+    const { manager, discovery } = await setup([announce(), review(author)], false);
+    const unpinned = createEnclavaTransport({ pins: [], modelManager: manager, discoveryAdapter: discovery });
+    discovery.setBaseUrlsList([`${origin}/`, "https://plain.invalid/"]);
+    const ambient = vi.fn(async () => new Response("ok"));
+    vi.stubGlobal("fetch", ambient);
+    const response = await unpinned.fetch("https://plain.invalid", "required")("https://plain.invalid/v1/wallet/info", {});
+    expect(response.status).toBe(200);
+    expect(ambient).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps registration working when the directory also lists an http provider", async () => {
+    // `originFor` accepts http, but appraisal is TLS-bound. An unrelated onion
+    // or loopback entry used to abort transport construction.
+    const { manager, discovery } = await setup([announce(), review(author)], false);
+    discovery.setBaseUrlsList([`${origin}/`, "http://localhost:8080/", "http://abc.onion/"]);
+    const unpinned = createEnclavaTransport({ pins: [], modelManager: manager, discoveryAdapter: discovery });
+    expect(unpinned.pinnedOrigins()).toEqual([origin]);
+    await expect(unpinned.assertReady(origin, "required")).resolves.toBeUndefined();
+  });
+
+  it("primes release evidence on the first attempt when bootstrap loaded no release", async () => {
+    // A listing can arrive through ordinary discovery with no kind-8428 at all.
+    // Readiness used to pass on the listing alone, and the transport then
+    // refused the proof for want of a stored release, with priming never run
+    // because priming only swept entries that already existed.
+    const { manager, discovery } = await setup([announce(), review(author)], false);
+    const unpinned = createEnclavaTransport({ pins: [], modelManager: manager, discoveryAdapter: discovery });
+    discovery.setBaseUrlsList([`${origin}/`]);
+    const signedRelease = release();
+    relay.events.push(signedRelease);
+    await expect(unpinned.assertReady(origin, "required")).resolves.toBeUndefined();
+    expect(relay.queries.map(query => query.kinds?.[0])).toContain(8428);
+    expect(manager.readEnclavaIdentity(origin, signer, "attested").releases.map(event => event.id))
+      .toContain(signedRelease.id);
   });
 });

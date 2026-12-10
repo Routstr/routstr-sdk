@@ -16,7 +16,7 @@ export class EnclavaProviderPrewriteError extends ProviderPrewriteError {
   }
 }
 
-export type EnclavaNotEligibleReason = "no-eligible-provider" | "not-pinned" | "pinned-excluded";
+export type EnclavaNotEligibleReason = "no-eligible-provider" | "not-pinned";
 
 export class EnclavaNotEligibleError extends Error {
   constructor(readonly mode: EnclavaMode, readonly reason: EnclavaNotEligibleReason, readonly baseUrl?: string) {

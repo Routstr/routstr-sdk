@@ -10,6 +10,7 @@ import { createMemoryRequestLifecycleDriver } from "../../storage/requestLifecyc
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { RoutstrClient } from "../../client/RoutstrClient";
 import { ProviderMintBalanceError } from "../../core/errors";
+import { ambientProviderFetch } from "../../client/ProviderFetch";
 import type { DiscoveryAdapter } from "../../discovery/interfaces";
 import type { Model } from "../../core/types";
 import type { StorageAdapter, WalletAdapter } from "../../wallet/interfaces";
@@ -87,7 +88,13 @@ const createDiscovery = (): DiscoveryAdapter =>
 function createClient(
   findNext: (current: string) => string | null,
   storage = createStorage(),
-  wallet = createWallet()
+  wallet = createWallet(),
+  /**
+   * Enclava mode for this client. Defaults to `off`, which is what every
+   * pre-existing case in this file was written against: adding a transport
+   * here must not silently change their routing or admission behaviour.
+   */
+  enclavaMode: "off" | "required" = "off",
 ) {
   const providerManager = {
     markFailed: vi.fn(),
@@ -108,7 +115,26 @@ function createClient(
     createDiscovery(),
     "ERROR",
     "apikeys",
-    { providerManager }
+    {
+      providerManager,
+      // Only the spend-retry cases opt into `required`; the rest keep the
+      // default `off` they were written for. `required` needs a transport, and
+      // admission only consults re-admission in that mode.
+      ...(enclavaMode === "required"
+        ? {
+            enclava: {
+              mode: "required" as const,
+              transport: {
+                pinnedOrigins: () => [],
+                isPinned: () => true,
+                fetch: (baseUrl: string) => ambientProviderFetch(baseUrl),
+                assertReady: async () => {},
+                prime: async () => new Map(),
+              },
+            },
+          }
+        : {}),
+    }
   );
   return { client, providerManager };
 }
@@ -392,5 +418,104 @@ describe("routing around a dead bootstrap key with a pending refund", () => {
     expect(fetch.mock.calls[0]?.[1]?.headers).toMatchObject({Authorization: "Bearer sk-replacement"});
     expect(remove).not.toHaveBeenCalled();
     expect(send).not.toHaveBeenCalled();
+  });
+});
+
+/**
+ * The spend-retry loop inside `_handleErrorResponse` makes its own provider
+ * selections — the third hop of a request, after initial selection and the
+ * preflight retry. Those selections must forward the request's scoped
+ * re-admission; without it a review-disabled node is reachable on the first two
+ * hops and silently unreachable here, which surfaces as "no eligible provider"
+ * rather than as a funding failure.
+ *
+ * The loop is driven directly: a 402 asking for more than the key holds makes
+ * it exclude this provider and rank the next one, which is exactly the call
+ * site under test. No provider is contacted.
+ */
+describe("spend-retry selections forward the scoped re-admission", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  const third = "https://third.example/";
+  const shortfallBody = JSON.stringify({
+    error: { type: "insufficient_quota", code: "insufficient_balance", message: "Insufficient balance." },
+  });
+
+  async function driveSpendRetry(autoModelPath: boolean) {
+    const { client, providerManager } = createClient(() => null, undefined, undefined, "required");
+    const reAdmitProvider = (baseUrl: string) => baseUrl === third;
+    const seen: any[] = [];
+    providerManager.getModelPathProviderRanking = vi.fn(async (_m: string, options: any) => {
+      seen.push(options);
+      return [];
+    });
+    const next = "https://second.example/";
+    // First call is the initial selection (returns B so the loop commits);
+    // every later call is the third-hop selection under test (records options).
+    let selection = 0;
+    providerManager.findNextBestProvider = vi.fn((_m: string, _c: string, _a: unknown, options: any) => {
+      selection += 1;
+      // 1: initial selection → B, so the loop has a candidate to commit to.
+      if (selection === 1) return next;
+      // 2+: the third-hop selection under test.
+      seen.push(options);
+      return null;
+    });
+    // Funding B succeeds so the loop commits to it, then its spend fails with a
+    // typed provider-mint shortfall. That is the replacement-funding failure
+    // that makes the loop ask for a *third* candidate — the call site under
+    // test. Initial selection is made to pick B through the ranking mocks.
+    // `_handleErrorResponse` is driven directly, so the only spend here is the
+    // one the retry loop makes for the candidate it just selected. Failing it
+    // with a typed provider-mint shortfall is the replacement-funding failure
+    // that forces the third selection under test.
+    vi.spyOn(client as any, "_spendToken").mockImplementation(async (args: any) => {
+      throw new ProviderMintBalanceError(500, 10, args?.baseUrl ?? third, ["https://mint-a.example.com"]);
+    });
+    vi.spyOn(client as any, "_makeRequest").mockResolvedValue(new Response("ok", { status: 200 }));
+    vi.spyOn(client as any, "_handlePostResponseBalanceUpdate").mockResolvedValue(0);
+    vi.spyOn(client.getBalanceManager(), "getTokenBalance").mockResolvedValue({
+      amount: 1, reserved: 0, unit: "sat", apiKey: "sk-working", readSeq: 1,
+    } as any);
+    vi.spyOn(client.getBalanceManager() as any, "_topUpImpl").mockResolvedValue({ success: false, message: "no" });
+
+    await (client as any)._handleErrorResponse(
+      {
+        ...routeParams,
+        mode: "required",
+        reAdmitProvider,
+        token: "sk-working",
+        requiredSats: 500,
+        selectedModel: model,
+        headers: {},
+        baseHeaders: {},
+        tinfoilEnabled: false,
+        ...(autoModelPath ? { autoModelPath: { selector: "s" } } : {}),
+      },
+      "sk-working",
+      402,
+      "req-402",
+      shortfallBody,
+      0,
+    ).catch(() => undefined);
+    return { seen };
+  }
+
+  it("forwards it on the non-model-path selection", async () => {
+    const { seen } = await driveSpendRetry(false);
+    expect(seen.length).toBeGreaterThan(0);
+    for (const options of seen) {
+      expect(options?.reAdmitProvider?.(third)).toBe(true);
+      expect(options?.reAdmitProvider?.("https://elsewhere.example/")).toBe(false);
+    }
+  });
+
+  it("forwards it on the model-path degradation selection", async () => {
+    const { seen } = await driveSpendRetry(true);
+    expect(seen.length).toBeGreaterThan(0);
+    for (const options of seen) {
+      expect(options?.reAdmitProvider?.(third)).toBe(true);
+      expect(options?.reAdmitProvider?.("https://elsewhere.example/")).toBe(false);
+    }
   });
 });

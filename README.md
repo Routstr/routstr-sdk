@@ -90,8 +90,10 @@ const client = new RoutstrClient(
 ## Enclava routing modes (Node.js and Bun)
 
 Enclava is configured on `RoutstrClient`, not on individual requests. The host
-chooses the mode and supplies the trusted provider pins: origin, listing
-coordinate, release signer and image repository. The Routstr team signs the image
+chooses the mode. A node's identity is the `38421` listing it signs, so there is
+nothing per-origin to configure: the release signer is the SDK's own Routstr
+pubkey, the signed `8428` names its own image repository, and the listing's
+coordinate is derived from the event itself. The Routstr team signs the image
 and its platform profile once in a **v2 kind `8428`**; every node operator can
 reference that event. Each node operator signs the org ID, app ID and keyring
 fingerprint it claims for its own origin. The SDK supplies the global security
@@ -107,30 +109,34 @@ copy of any team-authored policy file, by design rather than by regression.
 
 | Mode | Eligible origins | Enclava attestation |
 | --- | --- | --- |
-| `off` | All otherwise eligible origins | None, even if an origin is pinned |
-| `auto` | All otherwise eligible origins, with no ranking preference for pins | Required when the selected origin is pinned |
-| `required` | Pinned origins only, including for forced routing and failover | Required |
-| `exclude` | Unpinned origins only, including for forced routing and failover | None; only host-configured pins count, not provider claims |
+| `off` | All otherwise eligible origins | None |
+| `auto` | All otherwise eligible origins | Required when the selected origin publishes an enclave claim; a node without one routes normally |
+| `required` | Origins that publish an enclave claim, including for forced routing and failover | Required, and the live proof is the admission decision |
 
 Omitting `enclava` defaults to `off`. A transport without an explicit mode
-selects `auto`; an empty options object warns and defaults to `off`. Without
-pins, `auto` has nothing to attest and `exclude` has nothing to exclude; the
-client warns once for each such mode. `required` needs a transport at
-construction and when switching modes; an empty pin set cannot route in
-`required`. `off` retains configured trust for a later switch but does not
-use the transport for provider requests.
+selects `auto`; an empty options object warns and defaults to `off`. `required`
+needs a transport at construction and when switching modes. `off` retains the
+transport for a later switch but does not use it for provider requests.
+
+`required` means "prove it", not "someone reviewed it": a signed claim is enough
+to become a candidate, and the appraisal decides. No review label, manual enable
+or pin is needed. A negative review label, an explicit manual disable, a
+withdrawn listing or a failed proof still refuse the node. `auto` keeps the
+review gate, so nothing starts appraising nodes nobody vetted.
+**`exclude` has been removed**: node identity no longer comes from a host pin
+list, so "unpinned nodes only" no longer names a set. Passing it is an error.
 
 Use `client.getEnclavaMode()` to read the mode and `client.setEnclavaMode(mode)`
 to switch it without network I/O. An operation keeps the mode it starts with
 through dispatch, failover, and any top-ups it has already queued. A switch
-only affects new operations. `client.isEnclavaPinned(baseUrl)` reports a pin
-regardless of mode, not whether the provider is currently eligible or whether
+only affects later operations. `client.isEnclavaPinned(baseUrl)` reports whether
+this origin publishes an enclave claim (or is pinned explicitly), not whether
 its appraisal passed.
 
 Mode governs routing, not whether money can be recovered. For example, a
-`required` client can still refund existing balances at unpinned origins over
-an unattested connection. Pinned wallet operations are attested in `auto` and
-`required`; `off` and `exclude` do not attest. An eligible provider may still
+`required` client can still refund existing balances at origins that publish no
+claim, over an unattested connection. Operations at a claiming origin are
+attested in `auto` and `required`; `off` does not attest. An eligible provider may still
 need a bootstrap deposit or top-up; use an isolated wallet for tests.
 
 ### Load trust and configure a shared client
@@ -142,46 +148,34 @@ Import the transport and trust APIs from `@routstr/sdk/node` or
 (verified on Bun 1.4) provide it; the transport is not available in browsers,
 Deno, or workers. Browsers cannot inspect the TLS peer key.
 
-1. Pin the canonical HTTPS origin (no path or trailing slash), the full
-   `38421:<hex node pubkey>:<d>` coordinate, the kind `8428` release signer's
-   hex pubkey and the GHCR image repository. The listing does not name a
-   release; the client resolves one from the attested image digest and SNP measurement. Remove `policyPath` and
-   `policySha256`: no local policy file is needed or accepted. Configure the trusted review
-   signer on the shared manager if not using the default. An enabled review
-   must match the pinned node's pubkey; another node's review at that URL is
-   not enough. An explicit manual enable (`setManuallyEnabledProviders`) is the
-   operator's own trust decision and can stand in for a missing or disabled
-   review label; a later negative review still blocks.
-2. `{ pins }` uses the bundled v0.1.22 verifier.
-   To use an independently approved custom verifier instead, supply `verifier: { jsPath, jsSha256, wasmPath, wasmSha256 }`.
-   `validateEnclavaTrustSpec` validates configuration without I/O;
-   `loadEnclavaTrust` checks those files and returns transport pins. Paths
-   starting with `~/` resolve from the home directory; other relative paths
-   resolve from `process.cwd()`.
-3. Bootstrap providers and fetch models normally. Trust pins are **not** a
-   provider registry. Use the **same** `ModelManager` and discovery adapter for
-   the transport and the routing helpers. Prime the signed identities before
-   routing and inspect each result. Prime again on discovery refresh; pass
-   `true` to force a refresh. Request-time identity checks use loaded discovery
-   state, not relays. Priming signed listings and reviews is **not** TLS appraisal.
-   Forcing a provider does not create a failover pool.
+1. Configure the discovery relays and the trusted review signer on the shared
+   manager if not using the defaults. Nothing else: the `38421` the node signs is
+   its identity, the listing supplies its own coordinate, and the signed `8428`
+   release names its own image and digest. `coordinate`, per-pin
+   `releasePubkey`, `imageRepository`, `policyPath` and `policySha256` are
+   refused by name rather than ignored.
+2. The bundled verifier is the only one: a node's trust root is the SDK build,
+   not a host-supplied file. Passing a pin list is optional and narrows transport
+   budgets only (`origin`, `ttlMs`, `timeoutMs`, `proofTimeoutMs`, `failureTtlMs`,
+   `ca`); omitting it covers every origin that publishes a claim. Use the
+   transport-level `ca` for a loopback or private enclave that has no public
+   chain.
+3. Bootstrap providers and fetch models normally. Pins are **not** a provider
+   registry. Use the **same** `ModelManager` and discovery adapter for the
+   transport and the routing helpers. Prime signed identities before routing if
+   you want the first request not to wait, and inspect each result. Request-time
+   identity checks use loaded discovery state, not relays. Priming signed
+   listings and reviews is **not** TLS appraisal. Forcing a provider does not
+   create a failover pool.
 
 ```ts
-import {
-  ModelManager,
-  RoutstrClient,
-  createEnclavaTransport,
-  loadEnclavaTrust,
-  validateEnclavaTrustSpec,
-} from "@routstr/sdk/node";
+import { ModelManager, RoutstrClient, createEnclavaTransport } from "@routstr/sdk/node";
 
-// approvedTrustSpec, discoveryAdapter, walletAdapter, and storageAdapter
-// are supplied by the host.
-const pins = await loadEnclavaTrust(validateEnclavaTrustSpec(approvedTrustSpec));
+// discoveryAdapter, walletAdapter, and storageAdapter are supplied by the host.
 const modelManager = new ModelManager(discoveryAdapter);
 const providers = await modelManager.bootstrapProviders(false);
 await modelManager.fetchModels(providers);
-const transport = createEnclavaTransport({ pins, modelManager, discoveryAdapter });
+const transport = createEnclavaTransport({ modelManager, discoveryAdapter });
 const client = new RoutstrClient(walletAdapter, storageAdapter, discoveryAdapter, "min", "apikeys", {
   enclava: { mode: "required", transport },
 });
@@ -194,6 +188,11 @@ for (const [origin, result] of await client.primeEnclavaProviders()) {
 The [typed Node example](examples/enclava-node.ts) also shows how to prepare
 this client. Importing it does not contact a provider or spend funds.
 
+**Migrating to 0.6.3:** `exclude` is gone, `pins` is optional, and a pin no
+longer carries `coordinate`, `releasePubkey`, `imageRepository`, `policyPath` or
+`policySha256`. Those fields are refused by name. `EnclavaNotEligibleReason` no
+longer includes `pinned-excluded`.
+
 **Migrating to 0.6.0:** There is no shim for `NodeRoutstrClient` or
 `teeRequired`. Replace the subclass with a `RoutstrClient` using an injected
 transport, and choose `required` on the client instead of adding a flag to
@@ -204,8 +203,8 @@ an origin selection or eligibility problem, not a failed TLS appraisal.
 
 ### What attestation protects
 
-In `auto` and `required`, a pinned origin requires a `PASS` bound to the TLS
-peer's SPKI before writing inference (including streaming) or `/v1/wallet/info`,
+In `auto` and `required`, an origin that publishes an enclave claim requires a
+`PASS` bound to the TLS peer's SPKI before writing inference (including streaming) or `/v1/wallet/info`,
 `/v1/wallet/topup`, or `/v1/wallet/refund` requests. The sensitive request is
 sent on that same socket. Sensitive provider calls do not follow redirects,
 including when the initial provider is unpinned: a redirect must never
@@ -346,7 +345,7 @@ a release: the client resolves one from the image digest and SNP measurement in 
 The legacy four-element tag (with a release id) is refused. Exactly one node
 tuple per selected origin; no extra tuple elements. Use the canonical HTTPS origin, lowercase hyphenated org/app UUIDs, and the 64-character lowercase hex SHA-256 fingerprint of the canonical org keyring (not the Nostr signing pubkey). The operator obtains those values from its own Enclava deployment. A tuple for another origin cannot be borrowed. The SDK never fills absent values from the proof. No `deploy_id` is required.
 
-**Migration.** CI prepares the v2 event using approved platform facts and the build's actual provenance. The Routstr team signs **once per image/profile, not once per node**. Each operator publishes its own `enclava-node-v1` tuple, not a release ID, digest or publisher key; no listing change is needed for a new team signature. Priming pages the pinned signer's kind-`8428` events so request-time resolution is store-only. Older four-field v1 releases and listings without the tuple fail closed. Replacing the deployment under the same app/keyring and release needs no signature change. If the org/app/keyring changes, the operator updates its listing without requesting a new team signature.
+**Migration.** CI prepares the v2 event using approved platform facts and the build's actual provenance. The Routstr team signs **once per image/profile, not once per node**. Each operator publishes its own `enclava-node-v1` tuple, not a release ID, digest or publisher key; no listing change is needed for a new team signature. Priming pages the release signer's kind-`8428` events so request-time resolution is store-only. Older four-field v1 releases and listings without the tuple fail closed. Replacing the deployment under the same app/keyring and release needs no signature change. If the org/app/keyring changes, the operator updates its listing without requesting a new team signature.
 
 **Release discovery bounds.** Each prime scans each relay independently in pages
 of 50. Page boundaries include the oldest second already read; when that second
@@ -374,8 +373,10 @@ and peer key within `ttlMs` (see "What attestation protects"); proof-only caller
 passing their own bundle always appraise it.
 
 **Readiness.** `checkEnclavaPinListing` (formerly `checkEnclavaPinIdentity`)
-checks only that a review-admitted signed listing with a valid
-`enclava-node-v1` claim is stored for the origin and coordinate. It cannot
+checks only that a policy-admitted signed listing with a valid
+`enclava-node-v1` claim is stored for the origin (its coordinate is derived from
+the event). Pass `"attested"` as the third argument to apply the `required`
+policy, where a valid claim is enough and the live proof decides. It cannot
 verify a release, because the digest is only known at request time, and it
 performs no I/O, no expiry check and no appraisal. Release expiry is enforced
 when the release is resolved for a request and again immediately before the paid

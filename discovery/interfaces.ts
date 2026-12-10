@@ -24,6 +24,22 @@ export interface DiscoveryAdapter {
   setNostrQueryLastUpdate?(timestamps: Record<string, number>): void;
 
   /**
+   * Replaceable 38421 addresses (`<author>:<d>`) this client still follows for
+   * an origin, so a withdrawal that drops its `u` tag stays fetchable after a
+   * restart. Persisted state is evidence of *tracking*, never of admission:
+   * every read re-decides admissibility from signed events.
+   */
+  getEnclavaTrackedAddresses?(): Record<string, string[]>;
+  /**
+   * Persist the followed-address map. Returning the write (instead of firing
+   * and forgetting it) is what lets a caller confirm durability before it
+   * deletes evidence that only this record can attribute after a restart.
+   */
+  setEnclavaTrackedAddresses?(
+    addresses: Record<string, string[]>,
+  ): Promise<void> | void;
+
+  /**
    * Get cached models from all providers
    * @returns Record mapping baseUrl -> array of models
    */

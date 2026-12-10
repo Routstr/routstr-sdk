@@ -31,6 +31,20 @@ export function enclavaAddressOf(event: NostrEvent): string {
 }
 
 /**
+ * The replaceable address a store groups a 38421 under: author plus the
+ * *first* `d` tag, matching NIP-01 and `getReplaceableIdentifier`.
+ *
+ * Storage identity and listing validity are different questions. A newer
+ * version with a malformed shape still supersedes the older one — that is what
+ * makes a bad update take effect instead of being silently ignored — so groups,
+ * pruning and exact fetches key on this, while the strict single-`d` rule lives
+ * in {@link enclavaCoordinateOf} and is applied to the winning version.
+ */
+export function enclavaStorageAddressOf(event: NostrEvent): string {
+  return `${event.pubkey}:${event.tags.find(tag => tag[0] === "d")?.[1] ?? ""}`;
+}
+
+/**
  * Whether a listing's newest version still claims this origin. A replaceable
  * listing may withdraw by dropping the tags entirely; that version supersedes
  * the earlier one and is not an admission.

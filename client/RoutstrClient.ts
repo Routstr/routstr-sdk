@@ -534,6 +534,12 @@ export interface RouteRequestParams {
    * never fail over to a different node.
    */
   pinnedProvider?: boolean;
+  /**
+   * @internal This request's scoped review re-admission, snapshotted from its
+   * operation. Set by `routeRequest`; never set by a caller. Present only under
+   * `required`, where a missing positive review is not a refusal.
+   */
+  reAdmitProvider?: (baseUrl: string) => boolean;
 }
 
 export interface RequestResponseLogRequestInput {
@@ -560,6 +566,13 @@ export interface RequestResponseLogSink {
 
 export interface RoutstrClientConfig {
   enclava?: EnclavaOptions;
+  /**
+   * Whether this URL may be re-admitted under `required` because its only
+   * disable is a missing positive review. Supplied by the discovery owner
+   * (`ModelManager.enclavaReviewDisableIsOverridable`); without it nothing is
+   * re-admitted, so a client that cannot ask fails closed.
+   */
+  enclavaReviewOverridable?: (baseUrl: string) => boolean;
   requestLifecycleDriver?: RequestLifecycleDriver;
   usageTrackingDriver?: UsageTrackingDriver;
   sdkStore?: SdkStore;
@@ -588,7 +601,22 @@ export interface RoutstrClientConfig {
 const operationIssuer = Symbol("Enclava operation issuer");
 class RoutingOperation {
   readonly #owner: RoutstrClient;
-  constructor(issuer: typeof operationIssuer, owner: RoutstrClient, readonly mode: EnclavaMode) {
+  constructor(
+    issuer: typeof operationIssuer,
+    owner: RoutstrClient,
+    readonly mode: EnclavaMode,
+    /**
+     * Scoped re-admission carried by *this operation*, never by the client.
+     *
+     * A client is shared: the daemon routes concurrent requests, and the same
+     * client survives a mode switch. Turning a review bypass on at the client
+     * would therefore leak it into the next request and into the failover of a
+     * request that started under different policy. It travels with the
+     * operation instead, so initial selection, pre-write failover and dispatch
+     * all answer from one snapshot.
+     */
+    readonly reAdmitProvider?: (baseUrl: string) => boolean,
+  ) {
     if (issuer !== operationIssuer) throw new TypeError("Invalid operation issuer");
     this.#owner = owner;
     Object.freeze(this);
@@ -596,6 +624,25 @@ class RoutingOperation {
   static modeFor(operation: RoutingOperation, owner: RoutstrClient): EnclavaMode {
     if (operation.#owner !== owner) throw new TypeError("Operation belongs to another client");
     return operation.mode;
+  }
+  static reAdmissionFor(
+    operation: RoutingOperation | undefined, owner: RoutstrClient,
+  ): ((baseUrl: string) => boolean) | undefined {
+    if (operation === undefined) return undefined;
+    if (operation.#owner !== owner) throw new TypeError("Operation belongs to another client");
+    return operation.reAdmitProvider;
+  }
+  /**
+   * Same operation, same snapshotted mode, with a scoped re-admission attached.
+   *
+   * Used when the policy is only known after the manager exists: the mode must
+   * stay the one taken at entry, so this must not go through
+   * `beginEnclavaOperation` (which reads the client's *current* mode).
+   */
+  static withReAdmission(
+    operation: RoutingOperation, reAdmission: (baseUrl: string) => boolean,
+  ): RoutingOperation {
+    return new RoutingOperation(operationIssuer, operation.#owner, operation.mode, reAdmission);
   }
 }
 export type EnclavaOperation = RoutingOperation;
@@ -616,6 +663,8 @@ export class RoutstrClient {
   private requestResponseLogSink?: RequestResponseLogSink;
   private userCacheSecret?: string;
   private tinfoilCacheSecretPath?: string;
+  /** Discovery-owned check for "is this URL's disable only a missing review". */
+  private reviewPolicy?: (baseUrl: string) => boolean;
 
   /** In-flight topup promises keyed by `${baseUrl}:${apiKey}`. Concurrent
    *  callers — proactive spin-offs and 402 handlers alike — share a single
@@ -663,6 +712,7 @@ export class RoutstrClient {
     this.requestResponseLogSink = options.requestResponseLogSink;
     this.userCacheSecret = options.userCacheSecret;
     this.tinfoilCacheSecretPath = options.tinfoilCacheSecretPath;
+    this.reviewPolicy = options.enclavaReviewOverridable;
     // Use provided ProviderManager or create a new one
     this.providerManager =
       options.providerManager ??
@@ -670,25 +720,64 @@ export class RoutstrClient {
   }
 
   /** @internal Host-only snapshot; never derive from request data. */
-  beginEnclavaOperation(): EnclavaOperation { return new RoutingOperation(operationIssuer, this, this.getEnclavaMode()); }
+  /**
+   * Snapshot this client's routing policy for one request.
+   *
+   * `reAdmitProvider` is the scoped, `required`-only review bypass the caller
+   * already decided on; storing it on the operation keeps it out of shared
+   * client state. Omitted means "no bypass", which is the safe default.
+   */
+  beginEnclavaOperation(reAdmitProvider?: (baseUrl: string) => boolean): EnclavaOperation {
+    return new RoutingOperation(operationIssuer, this, this.getEnclavaMode(), reAdmitProvider);
+  }
+
+  /** @internal Attach a scoped re-admission to an existing snapshot. */
+  attachEnclavaReAdmission(
+    operation: EnclavaOperation, reAdmission: (baseUrl: string) => boolean,
+  ): EnclavaOperation {
+    return RoutingOperation.withReAdmission(operation, reAdmission) as EnclavaOperation;
+  }
 
   getEnclavaMode(): EnclavaMode { return this.enclavaMode; }
 
   setEnclavaMode(mode: EnclavaMode): void {
-    if (!["off", "auto", "required", "exclude"].includes(mode)) throw new TypeError("Invalid Enclava mode");
+    if (!["off", "auto", "required"].includes(mode)) throw new TypeError("Invalid Enclava mode");
     if (mode === "required" && !this.transport) throw new TypeError("Required Enclava mode needs a transport");
-    if ((mode === "auto" || mode === "exclude") && !this.transport?.pinnedOrigins().length && !this.warnedModes.has(mode)) {
+    if (mode === "auto" && !this.transport && !this.warnedModes.has(mode)) {
       this.warnedModes.add(mode);
-      this.logger.warn(mode === "auto" ? "no pins configured; attestation inactive" : "no pins configured; nothing to exclude");
+      this.logger.warn("no Enclava transport; attestation inactive");
     }
     this.enclavaMode = mode;
   }
 
+  /**
+   * Whether this origin may be appraised. Not "is it configured": a node's
+   * identity is the claim it signs, so an unpinned client answers from
+   * discovery rather than from a pin list.
+   */
   isEnclavaPinned(baseUrl: string): boolean {
     if (!this.transport) return false;
     let origin: string;
     try { origin = new URL(baseUrl).origin; } catch { return false; }
     return this.transport.isPinned(origin);
+  }
+
+  /**
+   * Whether this origin's traffic goes over the attested dispatch in this mode.
+   * This is the decision `providerFetch` makes, so grading an attempt's outcome
+   * (was a paid request possibly written?) must ask the same question about the
+   * same origin. Rediscovering coverage after a failure can answer differently
+   * from what the attempt was dispatched under — a listing withdrawn mid-flight
+   * would turn a submitted failure into a retry.
+   */
+  private dispatchedAttested(baseUrl: string, mode: EnclavaMode): boolean {
+    if (mode === "off" || !this.transport) return false;
+    let origin: string;
+    try { origin = new URL(baseUrl).origin; } catch { return false; }
+    const requires = this.transport.requiresAttestation;
+    // A transport that cannot answer covers exactly its pinned origins; without
+    // the method there is no narrower claim to make.
+    return requires ? requires.call(this.transport, origin, mode) : this.transport.isPinned(origin);
   }
 
   async primeEnclavaProviders(force = false): Promise<Map<string, PromiseSettledResult<void>>> {
@@ -699,13 +788,59 @@ export class RoutstrClient {
     return mode === "off" || !this.transport ? ambientProviderFetch(baseUrl) : this.transport.fetch(new URL(baseUrl).origin, mode);
   }
 
+  /**
+   * Choose the dispatch for one provider operation and say what it is, from a
+   * single reading of the policy.
+   *
+   * The two answers must come from one decision. Asking "may I dispatch this
+   * attested?" and then separately "was that attested?" lets a claim change in
+   * between, and the second answer is what decides whether an ambiguous failure
+   * may be retried.
+   *
+   * Inference is the operation that may not degrade. Under `required`, an
+   * inference request is refused rather than sent over plain HTTPS even when the
+   * origin's claim has just disappeared (the node we selected as an enclave is
+   * not one any more; the honest answer is failure, not a paid ambient write).
+   * Wallet and refund traffic is deliberately different: recovering an existing
+   * balance does not require the node to attest, and that exception is passed in
+   * explicitly so it is never inherited by inference.
+   */
+  private selectProviderDispatch(
+    baseUrl: string, mode: EnclavaMode, operation: { inference: boolean },
+  ): { fetch: ProviderFetch; attested: boolean } {
+    const transport = this.transport;
+    if (mode === "off" || !transport) {
+      return { fetch: ambientProviderFetch(baseUrl), attested: false };
+    }
+    let origin: string;
+    try { origin = new URL(baseUrl).origin; } catch {
+      return { fetch: ambientProviderFetch(baseUrl), attested: false };
+    }
+    const requires = transport.requiresAttestation;
+    const attested = requires ? requires.call(transport, origin, mode) : transport.isPinned(origin);
+    if (attested) return { fetch: transport.fetch(origin, mode), attested: true };
+    if (operation.inference && mode === "required") {
+      // No attested dispatch for a request `required` says must be attested.
+      // Refuse before any byte is written, so the failure stays retryable
+      // elsewhere without having paid this provider.
+      return {
+        attested: true,
+        fetch: async () => {
+          throw new ProviderPrewriteError(
+            `No attested transport covers ${baseUrl} under required mode`,
+          );
+        },
+      };
+    }
+    return { fetch: ambientProviderFetch(baseUrl), attested: false };
+  }
+
   private treatAsTee(baseUrl: string, mode: EnclavaMode): boolean {
-    return (mode === "auto" || mode === "required") && this.isEnclavaPinned(baseUrl);
+    return this.dispatchedAttested(baseUrl, mode);
   }
 
   private _assertModeAllowsProvider(baseUrl: string, mode: EnclavaMode): void {
     if (mode === "required" && !this.isEnclavaPinned(baseUrl)) throw new EnclavaNotEligibleError(mode, "not-pinned", baseUrl);
-    if (mode === "exclude" && this.isEnclavaPinned(baseUrl)) throw new EnclavaNotEligibleError(mode, "pinned-excluded", baseUrl);
   }
 
   protected async _assertFundingReady(baseUrl: string, mode: EnclavaMode, signal?: AbortSignal): Promise<void> {
@@ -807,7 +942,12 @@ export class RoutstrClient {
     if (lifecycle) params.signal?.addEventListener("abort", abort, { once: true });
     if (params.signal?.aborted) abort();
     const transportState: { nodeRequestId?: string; baseUrl?: string; attemptId?: string; errorType?: string; errorCode?: string } = {};
-    const local = { ...params, mode, lifecycle, signal: lifecycle ? controller.signal : params.signal, transportState };
+    // The scoped re-admission belongs to this request. Reading it off the
+    // operation (not the client) is what lets a supplied client, and the
+    // pre-write failover inside it, answer with the policy the caller chose.
+    const reAdmitProvider = RoutingOperation.reAdmissionFor(operation, this);
+    const local = { ...params, mode, lifecycle, signal: lifecycle ? controller.signal : params.signal, transportState,
+      ...(reAdmitProvider ? { reAdmitProvider } : {}) };
     try {
       let response = await this._routeRequest(local) as RoutstrResponse;
       if (!lifecycle) { params.signal?.removeEventListener("abort", abort); return response; }
@@ -1115,7 +1255,7 @@ export class RoutstrClient {
               excludeBaseUrls: attempted,
               excludeModelPaths: triedModelPaths,
               acceptableMintUrls: fundedMints,
-              ...this._enclavaRankingOptions(current.mode),
+              ...this._enclavaRankingOptions(current.mode, current.reAdmitProvider),
             }
           );
           const nextSelector = next?.selector;
@@ -1132,7 +1272,8 @@ export class RoutstrClient {
               current.baseUrl,
               attempted,
               fundedMints,
-              current.mode
+              current.mode,
+              current.reAdmitProvider
             );
             if (!fallback || attempted.has(fallback)) throw unresolvedTopUp ?? error;
             this._log(params.logger,
@@ -1164,7 +1305,8 @@ export class RoutstrClient {
           current.baseUrl,
           attempted,
           fundedMints,
-          current.mode
+          current.mode,
+          current.reAdmitProvider
         );
         if (!nextProvider || attempted.has(nextProvider)) throw unresolvedTopUp ?? error;
         this._log(params.logger,
@@ -1263,7 +1405,7 @@ export class RoutstrClient {
       }
     }
 
-    if ((params.mode === "required" || params.mode === "exclude") && modelId && !selectedModel) {
+    if (params.mode === "required" && modelId && !selectedModel) {
       throw new EnclavaNotEligibleError(params.mode, "no-eligible-provider");
     }
     let requestBody = body;
@@ -1431,6 +1573,9 @@ export class RoutstrClient {
       // it can get lost.
       autoModelPath: params.autoModelPath,
       pinnedProvider: params.pinnedProvider,
+      // Carried into every attempt and every retry so pre-write failover asks
+      // the same admission question initial selection did.
+      reAdmitProvider: params.reAdmitProvider,
       logger: params.logger, mode: params.mode,
       requestedModelId: modelId,
       ...(priorExclusions?.size || priorUnresolvedTopUp ? { failures: {
@@ -1626,6 +1771,11 @@ export class RoutstrClient {
     /** Caller forced a provider: never fail over to another node. */
     pinnedProvider?: boolean;
     mode: EnclavaMode;
+    /**
+     * This request's scoped review re-admission, snapshotted from the
+     * operation. Present only under `required`; absent means no bypass.
+     */
+    reAdmitProvider?: (baseUrl: string) => boolean;
     logger?: SdkLogger;
     /**
      * The model id the caller originally requested. Cooldown keys, failover
@@ -1694,6 +1844,11 @@ export class RoutstrClient {
     if (params.transportState) params.transportState.attemptId = attempt?.attemptId;
     params = { ...params, attemptKind: undefined, reservationWait: params.reservationWait ?? {} };
     let headersReceived = false;
+    // Chosen synchronously just before the network call, so the error handler
+    // grades the dispatch that actually ran. Undefined means the attempt failed
+    // before any dispatch was selected: nothing was written, so ordinary
+    // retry/failover is correct.
+    let dispatchDecision: { fetch: ProviderFetch; attested: boolean } | undefined;
     const releaseHold = trackInFlight(providerKey(baseUrl, token), signal);
     try {
       const url = providerRequestUrl(baseUrl, path);
@@ -1731,9 +1886,25 @@ export class RoutstrClient {
       // Request headers contain bearer payment credentials. The
       // request-response sink has its own header redaction; do not log raw headers.
 
+      // Select the dispatch and its classification *together*, synchronously,
+      // after the last await and immediately before the network call. Two
+      // reasons:
+      //
+      // - Selecting earlier lets a listing be withdrawn (or a claim appear) in
+      //   between, so the fetch actually used and the class later used to grade
+      //   its failure would disagree.
+      // - The classification must describe the fetch that really ran. Deriving
+      //   it separately is how a submitted attested failure could be read as
+      //   "nothing was sent" and retried elsewhere.
+      //
+      // `required` additionally refuses an ambient inference dispatch outright,
+      // including for a would-be enclave whose claim vanished after readiness:
+      // re-checking "does it claim?" at this point would answer false and send
+      // paid bytes over plain HTTPS.
+      dispatchDecision = this.selectProviderDispatch(baseUrl, params.mode, { inference: true });
       let response: Response;
       try {
-        const dispatch = guardedProviderFetch(baseUrl, this.providerFetch(baseUrl, params.mode));
+        const dispatch = guardedProviderFetch(baseUrl, dispatchDecision.fetch);
         response = tinfoilEnabled
           ? await fetchTinfoilPreservingPlaintextErrors(
               {
@@ -1966,7 +2137,9 @@ export class RoutstrClient {
       // Even a request using GET can be financially stateful when it carries
       // a bootstrap token. No ambiguous TEE failure can authorize replay or
       // bootstrap-token recovery (only the typed no-write error above can fail over).
-      if (this.treatAsTee(baseUrl, params.mode)) {
+      // Graded by the dispatch this attempt actually used, not by current
+      // discovery: a withdrawal during the request must not unlock a retry.
+      if (dispatchDecision?.attested) {
         // Keep future routing healthy without reusing this paid attempt.
         // Once headers have arrived, a transport rejection can belong to a
         // nested failover attempt, which records its own failure.
@@ -2130,10 +2303,25 @@ export class RoutstrClient {
    * when the wallet has no funded mints, so providers are never filtered on
    * an empty set (and callers/tests observe the plain three-argument call).
    */
-  private _enclavaRankingOptions(mode: EnclavaMode) {
-    if (mode !== "required" && mode !== "exclude") return {};
-    return { providerEligible: (baseUrl: string) =>
-      eligibleForMode(mode, this.isEnclavaPinned(baseUrl)) };
+  /**
+   * Admission options for provider ranking in this mode.
+   *
+   * `providerEligible` only ever removes candidates. Under `required` the
+   * additional `reAdmitProvider` restores a node whose *only* problem is a
+   * missing positive review, which is what makes "prove it" work for an
+   * unreviewed but attestable node. Everything else — a negative review, a
+   * manual disable, a discovery exclusion — stays excluded.
+   */
+  private _enclavaRankingOptions(mode: EnclavaMode, reAdmit?: (baseUrl: string) => boolean) {
+    if (mode !== "required") return {};
+    return {
+      providerEligible: (baseUrl: string) =>
+        eligibleForMode(mode, this.isEnclavaPinned(baseUrl)),
+      // Both sources answer the same question; the operation's snapshot wins so
+      // failover cannot see a different policy than selection did.
+      reAdmitProvider: (baseUrl: string) =>
+        this.isEnclavaPinned(baseUrl) && (reAdmit ?? this.reviewPolicy)?.(baseUrl) === true,
+    };
   }
 
   private _findNextBestProvider(
@@ -2141,16 +2329,17 @@ export class RoutstrClient {
     currentBaseUrl: string,
     attempted: ReadonlySet<string>,
     fundedMints: string[],
-    mode: EnclavaMode
+    mode: EnclavaMode,
+    reAdmit?: (baseUrl: string) => boolean,
   ): string | null {
-    if (fundedMints.length === 0 && mode !== "required" && mode !== "exclude") {
+    if (fundedMints.length === 0 && mode !== "required") {
       return this.providerManager.findNextBestProvider(
         modelId,
         currentBaseUrl,
         attempted
       );
     }
-    const eligibility = this._enclavaRankingOptions(mode);
+    const eligibility = this._enclavaRankingOptions(mode, reAdmit);
     const candidate = this.providerManager.findNextBestProvider(
       modelId,
       currentBaseUrl,
@@ -2232,6 +2421,8 @@ export class RoutstrClient {
       /** Caller forced a provider: never fail over to another node. */
       pinnedProvider?: boolean;
       mode: EnclavaMode;
+      /** This request's scoped review re-admission (see RouteRequestParams). */
+      reAdmitProvider?: (baseUrl: string) => boolean;
       logger?: SdkLogger;
       /** The originally requested model id (see _makeRequest). */
       requestedModelId?: string;
@@ -3121,7 +3312,7 @@ export class RoutstrClient {
               ...((providerWideFailure || providerMintBalance)
                 ? { excludeBaseUrl: baseUrl } : {}),
               acceptableMintUrls: fundedMintUrlsForFailover,
-              ...this._enclavaRankingOptions(params.mode),
+              ...this._enclavaRankingOptions(params.mode, params.reAdmitProvider),
             }
           );
         const next = ranking[0];
@@ -3147,7 +3338,8 @@ export class RoutstrClient {
             baseUrl,
             failures.attemptedProviders,
             fundedMintUrlsForFailover,
-            params.mode
+            params.mode,
+            params.reAdmitProvider
           );
           if (nextProvider && failures.attemptedProviders.has(nextProvider)) {
             nextProvider = null;
@@ -3170,7 +3362,8 @@ export class RoutstrClient {
         baseUrl,
         failures.attemptedProviders,
         fundedMintUrlsForFailover,
-        params.mode
+        params.mode,
+        params.reAdmitProvider
       );
     }
 
@@ -3294,7 +3487,7 @@ export class RoutstrClient {
                   excludeBaseUrls: attemptedForSpend,
                   excludeModelPaths: tried,
                   acceptableMintUrls: fundedMintUrlsForFailover,
-                  ...this._enclavaRankingOptions(params.mode),
+                  ...this._enclavaRankingOptions(params.mode, params.reAdmitProvider),
                 }
               );
               nextProvider = next?.baseUrl ?? null;
@@ -3310,7 +3503,11 @@ export class RoutstrClient {
                   baseUrl,
                   attemptedForSpend,
                   fundedMintUrlsForFailover,
-                  params.mode
+                  params.mode,
+                  // CashuSpender fallback: the third selection in this request.
+                  // It must ask the same admission question as the first, or a
+                  // review-disabled node is reachable on hop one and lost here.
+                  params.reAdmitProvider
                 );
                 if (nextProvider && attemptedForSpend.has(nextProvider)) {
                   nextProvider = null;
@@ -3329,7 +3526,9 @@ export class RoutstrClient {
               baseUrl,
               attemptedForSpend,
               fundedMintUrlsForFailover,
-              params.mode
+              params.mode,
+              // Same third-hop selection as above (non-model-path branch).
+              params.reAdmitProvider
             );
             if (nextProvider && attemptedForSpend.has(nextProvider)) {
               nextProvider = null;

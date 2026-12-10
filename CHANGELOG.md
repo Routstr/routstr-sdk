@@ -2,6 +2,24 @@
 
 ## 0.6.3
 
+### `required` means "prove it"; `exclude` is gone
+
+- **An unreviewed node can serve in `required`.** A valid signed claim now
+  enters the candidate set and the live appraisal decides, so no review label,
+  manual enable or pin is needed. A negative review, an explicit manual disable,
+  a withdrawn listing or a failed proof still refuse the node. `auto` keeps the
+  review gate, so nothing starts appraising nodes nobody vetted.
+- **`exclude` is removed** from `EnclavaMode`, and `"pinned-excluded"` from
+  `EnclavaNotEligibleReason`. Node identity comes from signed listings, so
+  "unpinned nodes only" no longer names a set.
+- **`pins` is optional** on `createEnclavaTransport`, and a pin carries only
+  transport budgets (`origin`, `ttlMs`, `timeoutMs`, `proofTimeoutMs`,
+  `failureTtlMs`, `ca`). `isPinned` now answers "does this origin publish an
+  enclave claim (or is pinned explicitly)" instead of "was a pin configured".
+- **The transport accepts a `ca`** for origins without a per-pin override, so a
+  loopback or private enclave does not need a pin entry only to carry a trust
+  anchor.
+
 ### An Enclava pin is an origin, and usually not even that
 
 A client no longer restates facts that are already inside signed events. This is

@@ -22,6 +22,7 @@ export const SDK_STORAGE_KEYS = {
   LAST_MODEL_ID_MAPPINGS_UPDATE: "lastModelIdMappingsUpdate",
   LAST_MODEL_PATH_WHITELIST_UPDATE: "lastModelPathWhitelistUpdate",
   ROUTSTR21_MODELS: "routstr21Models",
+  ENCLAVA_TRACKED_ADDRESSES: "enclava_tracked_addresses",
   LAST_ROUTSTR21_MODELS_UPDATE: "lastRoutstr21ModelsUpdate",
   CACHED_RECEIVE_TOKENS: "cached_receive_tokens",
   USAGE_TRACKING: "usage_tracking",

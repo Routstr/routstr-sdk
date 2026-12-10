@@ -70,6 +70,14 @@ export interface SdkStorageStore extends SdkStorageState {
   setModelPathWhitelistLastUpdate: (value: number | null) => void;
   setRoutstr21Models: (value: string[]) => void;
   setRoutstr21ModelsLastUpdate: (value: number | null) => void;
+  /**
+   * Persist the followed Enclava listing addresses. Resolves when the write
+   * has landed, so a caller can confirm durability before relying on it to
+   * attribute a withdrawal after a restart.
+   */
+  setEnclavaTrackedAddresses: (
+    value: Record<string, string[]>
+  ) => Promise<void>;
   setCachedReceiveTokens: (value: CachedReceiveTokenWrite[]) => void;
   setClientIds: (
     value:
@@ -149,6 +157,7 @@ const createEmptyStore = (
     lastModelPathWhitelistUpdate: null,
     routstr21Models: [],
     lastRoutstr21ModelsUpdate: null,
+    enclavaTrackedAddresses: {},
     cachedReceiveTokens: [],
     clientIds: [],
     failedProviders: [],
@@ -344,6 +353,22 @@ const createEmptyStore = (
       void driver.setItem(SDK_STORAGE_KEYS.LAST_ROUTSTR21_MODELS_UPDATE, value);
       set({ lastRoutstr21ModelsUpdate: value });
     },
+    setEnclavaTrackedAddresses: (value) => {
+      set({ enclavaTrackedAddresses: value });
+      const write = driver.setItem(
+        SDK_STORAGE_KEYS.ENCLAVA_TRACKED_ADDRESSES,
+        value
+      );
+      // Not a credential, but pruning depends on this landing: an untagged
+      // withdrawal can only be attributed by the persisted copy of this map.
+      write.catch((error) => {
+        console.error(
+          `[sdk store] write failed for "${SDK_STORAGE_KEYS.ENCLAVA_TRACKED_ADDRESSES}":`,
+          error
+        );
+      });
+      return write;
+    },
     setCachedReceiveTokens: (value) => {
       const normalized = value.map((entry) => ({
         token: entry.token,
@@ -492,6 +517,7 @@ const hydrateStoreFromDriver = async (
     rawLastModelPathWhitelistUpdate,
     rawRoutstr21Models,
     rawLastRoutstr21ModelsUpdate,
+    rawEnclavaTrackedAddresses,
     rawCachedReceiveTokens,
     rawClientIds,
     rawFailedProviders,
@@ -555,6 +581,7 @@ const hydrateStoreFromDriver = async (
       SDK_STORAGE_KEYS.LAST_ROUTSTR21_MODELS_UPDATE,
       null
     ),
+    driver.getItem<Record<string, string[]>>(SDK_STORAGE_KEYS.ENCLAVA_TRACKED_ADDRESSES, {}),
     driver.getItem<CachedReceiveTokenWrite[]>(SDK_STORAGE_KEYS.CACHED_RECEIVE_TOKENS, []),
     driver.getItem<
       Array<{
@@ -656,6 +683,7 @@ const hydrateStoreFromDriver = async (
 
   const routstr21Models = rawRoutstr21Models;
   const lastRoutstr21ModelsUpdate = rawLastRoutstr21ModelsUpdate;
+  const enclavaTrackedAddresses = rawEnclavaTrackedAddresses ?? {};
 
   const cachedReceiveTokens = rawCachedReceiveTokens?.map((entry) => ({
     token: entry.token,
@@ -724,6 +752,7 @@ const hydrateStoreFromDriver = async (
     lastModelPathWhitelistUpdate: rawLastModelPathWhitelistUpdate,
     routstr21Models,
     lastRoutstr21ModelsUpdate,
+    enclavaTrackedAddresses,
     cachedReceiveTokens: deduplicatedReceiveTokens,
     clientIds,
     failedProviders,
@@ -846,6 +875,9 @@ export const createDiscoveryAdapterFromStore = (
   setModelPathWhitelistLastUpdate: (timestamp) =>
     store.getState().setModelPathWhitelistLastUpdate(timestamp),
   getRoutstr21Models: () => store.getState().routstr21Models,
+  getEnclavaTrackedAddresses: () => store.getState().enclavaTrackedAddresses,
+  setEnclavaTrackedAddresses: (addresses) =>
+    store.getState().setEnclavaTrackedAddresses(addresses),
   setRoutstr21Models: (models) => store.getState().setRoutstr21Models(models),
   getRoutstr21ModelsLastUpdate: () =>
     store.getState().lastRoutstr21ModelsUpdate,

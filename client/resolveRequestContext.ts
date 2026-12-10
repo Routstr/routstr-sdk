@@ -140,9 +140,13 @@ export interface ResolvedContext {
  */
 export async function resolveRequestContext(
   input: ResolveContextInput,
-  operation = input.client?.beginEnclavaOperation?.(),
+  operation?: EnclavaOperation,
 ): Promise<ResolvedContext> {
-  const enclavaMode = operation?.mode ?? "off";
+  // A caller may hand us an operation it already began (routeRequests takes
+  // that snapshot before its first await). Otherwise the client is asked at the
+  // top, and the scoped policy is attached below once the manager can answer.
+  const startedOperation = operation ?? input.client?.beginEnclavaOperation?.();
+  const enclavaMode = startedOperation?.mode ?? "off";
   const {
     modelId,
     forcedProvider,
@@ -166,11 +170,28 @@ export async function resolveRequestContext(
     logger,
   } = input;
 
-  const providerEligible = enclavaMode === "required" || enclavaMode === "exclude"
+  // Subtractive only: it removes origins that publish no enclave claim, and
+  // never re-admits one. Re-admission is the separate, narrowly scoped
+  // `reAdmitted` below.
+  const providerEligible = enclavaMode === "required"
     ? (baseUrl: string) => eligibleForMode(enclavaMode, input.client!.isEnclavaPinned(baseUrl))
     : undefined;
   const noProvider = () => providerEligible ? new EnclavaNotEligibleError(enclavaMode, "no-eligible-provider")
     : new Error(`No providers found for model: ${modelId}`);
+  /**
+   * Whether a review-disabled origin may still serve **under `required` only**.
+   *
+   * `required` is the mode whose contract is "prove it": a node that publishes
+   * an enclave claim is a candidate and the live appraisal decides, so a
+   * missing positive review is not a refusal. Every other mode keeps the review
+   * gate untouched — `off` routes over plain HTTPS and `auto` only appraises
+   * vetted nodes, so in neither of them may this override a disabled provider.
+   *
+   * The model manager answers the underlying question, and it refuses a manual
+   * disable, a negative review on any node advertising the URL, and any
+   * discovery exclusion. Assigned once the manager exists.
+   */
+  let reviewReAdmitted: ((baseUrl: string) => boolean) | undefined;
 
   // ── ModelManager bootstrap ──────────────────────────────────────────
   let modelManager: ModelManager;
@@ -201,6 +222,17 @@ export async function resolveRequestContext(
 
     await modelManager.fetchModels(providers, forceRefresh);
   }
+
+  // Discovery owns the review index, so it answers the one question `required`
+  // mode is allowed to override. Nothing outside `required` may ask it: in
+  // `off` and `auto` a disabled provider stays disabled, and a mode that never
+  // gates on review state must not acquire a review bypass by accident.
+  const scopedReAdmission = enclavaMode === "required"
+    ? (baseUrl: string) => modelManager.enclavaReviewDisableIsOverridable(baseUrl)
+    : undefined;
+  reviewReAdmitted = scopedReAdmission;
+
+  const reAdmission = () => (scopedReAdmission ? { reAdmitProvider: scopedReAdmission } : {});
 
   // ── ProviderManager ─────────────────────────────────────────────────
   const providerManager =
@@ -254,14 +286,17 @@ export async function resolveRequestContext(
       : `${forcedProvider}/`;
 
     if (providerEligible?.(normalizedProvider) === false) {
-      throw new EnclavaNotEligibleError(enclavaMode, enclavaMode === "required" ? "not-pinned" : "pinned-excluded", normalizedProvider);
+      throw new EnclavaNotEligibleError(enclavaMode, "not-pinned", normalizedProvider);
     }
 
-    // Honor disabled providers list even for forced providers.
-    // This includes manually-disabled providers that must never be
-    // re-enabled by a Nostr review sync cycle.
+    // Honor disabled providers list even for forced providers. This includes
+    // manually-disabled providers that must never be re-enabled by a Nostr
+    // review sync cycle. The one exception is `required` mode's scoped
+    // re-admission, which `reviewReAdmitted` grants only when the disable is
+    // nothing but a missing positive review. Outside `required` it is
+    // undefined, so a forced provider is refused exactly as before.
     const disabledProviders = discoveryAdapter.getDisabledProviders();
-    if (disabledProviders.includes(normalizedProvider)) {
+    if (disabledProviders.includes(normalizedProvider) && reviewReAdmitted?.(normalizedProvider) !== true) {
       throw new Error(
         `Provider ${normalizedProvider} is disabled. Use 'routstrd providers enable' to re-enable it.`
       );
@@ -347,7 +382,7 @@ export async function resolveRequestContext(
     // degrades to the normal price ranking unpinned.
     const ranking = await providerManager.getModelPathProviderRanking(
       modelId,
-      { torMode, ...(providerEligible ? { providerEligible } : {}) }
+      { torMode, ...(providerEligible ? { providerEligible } : {}), ...reAdmission() }
     );
     const eligibleRanking = providerEligible ? ranking.filter(entry => providerEligible(entry.baseUrl)) : ranking;
     if (eligibleRanking.length > 0) {
@@ -363,7 +398,8 @@ export async function resolveRequestContext(
     } else {
       const fallback = providerManager.getProviderPriceRankingForModel(
         modelId,
-        { torMode, includeDisabled: false, basket: WARM_COST_BASKET, ...(providerEligible ? { providerEligible } : {}) }
+        { torMode, includeDisabled: false, basket: WARM_COST_BASKET,
+          ...(providerEligible ? { providerEligible } : {}), ...reAdmission() }
       );
       const eligibleFallback = providerEligible ? fallback.filter(entry => providerEligible(entry.baseUrl)) : fallback;
       if (eligibleFallback.length === 0) {
@@ -381,6 +417,7 @@ export async function resolveRequestContext(
       includeDisabled: false,
       basket: WARM_COST_BASKET,
       ...(providerEligible ? { providerEligible } : {}),
+      ...reAdmission(),
     });
     const eligibleRanking = providerEligible ? ranking.filter(entry => providerEligible(entry.baseUrl)) : ranking;
     if (eligibleRanking.length === 0) {
@@ -430,6 +467,7 @@ export async function resolveRequestContext(
         providerManager,
         logger,
         requestResponseLogSink: input.requestResponseLogSink,
+        ...(reviewReAdmitted ? { enclavaReviewOverridable: reviewReAdmitted } : {}),
       }
     );
 
@@ -440,7 +478,16 @@ export async function resolveRequestContext(
   }
 
   return {
-    operation: operation ?? client.beginEnclavaOperation?.(),
+    // The final operation carries this request's scoped re-admission, so the
+    // supplied-client path and the pre-write failover inside it answer from one
+    // snapshot instead of reading mutable client fields.
+    operation: scopedReAdmission
+      // Attach to the snapshot taken at entry: the mode must not be re-read
+      // from a client that may have been switched while this call awaited.
+      ? (startedOperation && client.attachEnclavaReAdmission
+          ? client.attachEnclavaReAdmission(startedOperation, scopedReAdmission)
+          : client.beginEnclavaOperation?.(scopedReAdmission))
+      : startedOperation ?? client.beginEnclavaOperation?.(),
     client,
     baseUrl,
     mintUrl,

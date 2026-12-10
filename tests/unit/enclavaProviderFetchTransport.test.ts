@@ -16,10 +16,12 @@ import { createDeadlineHandle } from "../../client/deadlines";
 import { ProviderDeadlineError, ProviderPrewriteError } from "../../client/ProviderFetch";
 import { ENCLAVA_TEST_TLS_CERT as cert, ENCLAVA_TEST_TLS_KEY as key } from "../fixtures/enclavaTls";
 
-import { nodeTag, enclavaProofBundle, enclavaReleaseContent, enclavaTestPolicy, listingTag, passEnclavaTestAppraisal as pass } from "../fixtures/enclavaAppraisal";
+import { nodeTag, enclavaProofBundle, enclavaReleaseContent, enclavaTestPolicy, listingTag, passEnclavaTestAppraisal as pass, testNode } from "../fixtures/enclavaAppraisal";
 
 const nodeKey = new Uint8Array(32).fill(1);
 const teamKey = new Uint8Array(32).fill(2);
+/** An unrelated signer: a different key making a claim about the same URL. */
+const rivalKey = new Uint8Array(32).fill(3);
 const coordinate = `38421:${getPublicKey(nodeKey)}:test`;
 const imageRepository = "ghcr.io/routstr/core";
 const digest = `sha256:${"a".repeat(64)}`;
@@ -148,6 +150,339 @@ describe("Enclava attested fetch over loopback TLS", () => {
     expect(proofs).toHaveLength(1);
   });
 
+  describe("multi-candidate selection by live proof", () => {
+    /**
+     * A distinct node tuple under an unrelated key: a different
+     * org/application/keyring triple is a different verifier policy, so the
+     * appraisal — not the candidate order — decides which claim is the enclave.
+     */
+    const A_TUPLE = { ...testNode, applicationId: "00000000-0000-4000-8000-0000000000aa" };
+    function candidateA(created_at = 2, imageDigest = digest) {
+      const release = finalizeEvent({ kind: 8428, created_at, tags: [],
+        content: enclavaReleaseContent(`${imageRepository}@${imageDigest}`, imageDigest),
+      }, teamKey);
+      const announcement = finalizeEvent({ kind: 38421, created_at, content: "", tags: [
+        ["d", "node-a"], ["u", origin], nodeTag(origin, A_TUPLE), listingTag(origin),
+      ] }, rivalKey);
+      return { announcement, releases: [release] };
+    }
+    /** Verdict from the composed policy, the way the real verifier decides. */
+    const verdictFor = (input: EnclavaAppraiseInput, winner: string) =>
+      JSON.parse(input.policyJson).target.application_ids[0] === winner;
+    const appTuple = () => testNode.applicationId;
+    const tupleA = () => A_TUPLE.applicationId;
+    const settle = () => new Promise<void>(resolve => setTimeout(resolve, 0));
+
+    it("selects the candidate whose node tuple the live policy matches, not the first offered", async () => {
+      const config = options();
+      const B = config.resolveIdentity();
+      const A = candidateA();
+      const appraised: string[] = [];
+      const providerFetch = createEnclavaProviderFetch({
+        ...config,
+        resolveIdentities: () => [A, B],
+        appraiser: async input => {
+          appraised.push(JSON.parse(input.policyJson).target.application_ids[0]);
+          return verdictFor(input, appTuple()) ? pass(input) : { ...(await pass(input)), verdict: "FAIL" as const };
+        },
+      });
+      const response = await providerFetch(`${origin}/`, paid);
+      expect(await response.text()).toBe("provider response");
+      // A was appraised first and rejected by its own tuple; B then matched.
+      expect(appraised).toEqual([tupleA(), appTuple()]);
+      expect(proofs).toHaveLength(1);            // one origin-wide proof
+      expect(requests).toHaveLength(1);          // exactly one paid write
+      expect(getAttestationMetadata(response)).toMatchObject({ listing_id: B.announcement.id });
+      expect(getAttestationMetadata(response)!.listing_id).not.toBe(A.announcement.id);
+    });
+
+    it("attributes listing_id to the selected claim, which is not a proven signer", async () => {
+      const config = options();
+      const B = config.resolveIdentity();
+      const response = await createEnclavaProviderFetch({
+        ...config, resolveIdentities: () => [B],
+      })(`${origin}/`, paid);
+      await response.text();
+      const metadata = getAttestationMetadata(response)!;
+      expect(metadata.listing_id).toBe(B.announcement.id);
+      expect(metadata.release_id).toBe(B.releases[0]!.id);
+      expect(Object.keys(metadata).sort())
+        .toEqual(["bundle_sha256", "channel_spki_sha256", "listing_id", "policy_sha256", "release_id"]);
+    });
+
+    it("fetches the proof once and ends the request when it fails, however many candidates", async () => {
+      const config = options();
+      replyProof = res => { res.writeHead(503); res.end("proof unavailable"); };
+      await expect(createEnclavaProviderFetch({
+        ...config, resolveIdentities: () => [candidateA(), config.resolveIdentity()],
+      })(`${origin}/`, paid)).rejects.toBeInstanceOf(ProviderPrewriteError);
+      expect(proofs).toHaveLength(1);
+      expect(requests).toHaveLength(0);
+    });
+
+    it("writes nothing when no candidate's tuple passes", async () => {
+      const config = options();
+      const providerFetch = createEnclavaProviderFetch({
+        ...config,
+        resolveIdentities: () => [candidateA(), config.resolveIdentity()],
+        appraiser: async input => ({ ...(await pass(input)), verdict: "FAIL" as const }),
+      });
+      await expect(providerFetch(`${origin}/v1/wallet/topup`, paid)).rejects.toBeInstanceOf(ProviderPrewriteError);
+      expect(requests).toHaveLength(0);
+      expect(proofs).toHaveLength(1);
+    });
+
+    it("delivers the body exactly once and never replays a losing candidate", async () => {
+      const config = options();
+      const appraised: string[] = [];
+      const providerFetch = createEnclavaProviderFetch({
+        ...config,
+        resolveIdentities: () => [candidateA(), config.resolveIdentity()],
+        appraiser: async input => {
+          appraised.push(JSON.parse(input.policyJson).target.application_ids[0]);
+          return verdictFor(input, appTuple()) ? pass(input) : { ...(await pass(input)), verdict: "FAIL" as const };
+        },
+      });
+      await (await providerFetch(`${origin}/`, paid)).text();
+      expect(appraised).toEqual([tupleA(), appTuple()]);
+      expect(requests).toHaveLength(1);
+      expect(requests[0]!.body).toBe(paid.body);
+      expect(connections).toHaveLength(2); // one paid socket, one proof socket
+    });
+
+    it("reuses B's PASS warmed alone, then offered after A, without re-appraising", async () => {
+      const config = options();
+      const B = config.resolveIdentity();
+      const A = candidateA();
+      let appraised: string[] = [];
+      let offer: readonly { announcement: NostrEvent; releases: readonly NostrEvent[] }[] = [B];
+      const providerFetch = createEnclavaProviderFetch({
+        ...config, ttlMs: 60_000,
+        resolveIdentities: () => offer,
+        appraiser: async input => {
+          appraised.push(JSON.parse(input.policyJson).target.application_ids[0]);
+          return verdictFor(input, appTuple()) ? pass(input) : { ...(await pass(input)), verdict: "FAIL" as const };
+        },
+      });
+      // Warm B alone: this request earns the PASS.
+      const first = await providerFetch(`${origin}/`, paid);
+      expect(await first.text()).toBe("provider response");
+      expect(appraised).toEqual([appTuple()]);
+      expect(getAttestationMetadata(first)!.listing_id).toBe(B.announcement.id);
+
+      // Now A leads. A must be appraised and rejected; B's PASS is reused.
+      appraised = [];
+      offer = [A, B];
+      const second = await providerFetch(`${origin}/`, paid);
+      await second.text();
+      expect(appraised).toEqual([tupleA()]);
+      expect(getAttestationMetadata(second)!.listing_id).toBe(B.announcement.id);
+      // A was uncached, so this request legitimately fetched its one proof;
+      // B's reuse then needed no further network work.
+      expect(proofs).toHaveLength(2);
+      expect(requests).toHaveLength(2); // one write per request, never a replay
+    });
+
+    it("refuses the write when a reused PASS expires during the final release scan", async () => {
+      const config = options();
+      const B = config.resolveIdentity();
+      let now = 1_700_000_000_000;
+      const realNow = Date.now;
+      Date.now = () => now;
+      // Arm the clock advance only for the pre-write scan, so the PASS is
+      // legitimately live when the request is admitted and dies during
+      // revalidation — not before it.
+      let armOnScan = false;
+      let fired = 0;
+      const base = B.releases[0]!;
+      const probe: typeof base = { ...base };
+      Object.defineProperty(probe, "sig", {
+        configurable: true,
+        enumerable: true,
+        get() {
+          // `sig` is only touched by release verification, i.e. the scan itself.
+          fired += 1;
+          if (armOnScan && fired === 1) now += 120_000;
+          return base.sig;
+        },
+      });
+      try {
+        const providerFetch = createEnclavaProviderFetch({
+          ...config, ttlMs: 60_000, failureTtlMs: 0,
+          resolveIdentities: () => [{ announcement: B.announcement, releases: [probe] }],
+          appraiser: async input => pass(input),
+        });
+        // Warm B so the second request takes the cached-PASS path.
+        await (await providerFetch(`${origin}/`, paid)).text();
+        // The warming request verified the release more than once; what matters
+        // is that it did scan, with the clock unarmed.
+        expect(fired).toBeGreaterThan(0);
+        fired = 0;
+        now += 1_000;          // still inside ttlMs
+        armOnScan = true;
+        await expect(providerFetch(`${origin}/`, paid)).rejects.toMatchObject({
+          code: "ENCLAVA_IDENTITY_MISMATCH",
+          message: expect.stringContaining("expired"),
+        });
+        // The clock only moved because the scan ran: the PASS was live until then.
+        expect(fired).toBeGreaterThan(0);
+        expect(requests).toHaveLength(1); // only the warming write
+      } finally {
+        Date.now = realNow;
+      }
+    });
+
+    it("refuses the write when the proof budget expires during the final release scan", async () => {
+      // Cache-hit path: no appraisal runs, so no other boundary can catch this.
+      // Only the shared-budget check after the final synchronous revalidation is
+      // in a position to refuse.
+      const realNow = performance.now.bind(performance);
+      const config = options();
+      const B = config.resolveIdentity();
+      let offset = 0;
+      const clock = vi.spyOn(performance, "now").mockImplementation(() => realNow() + offset);
+      const base = B.releases[0]!;
+      let fired = 0;
+      let armOnScan = false;
+      const probe: typeof base = { ...base };
+      Object.defineProperty(probe, "sig", {
+        configurable: true, enumerable: true,
+        get() {
+          fired += 1;
+          // Burn the whole proof budget inside the pre-write release scan.
+          if (armOnScan && fired === 1) offset += 60_000;
+          return base.sig;
+        },
+      });
+      try {
+        const providerFetch = createEnclavaProviderFetch({
+          ...config, ttlMs: 60_000, failureTtlMs: 0, proofTimeoutMs: 15_000,
+          resolveIdentities: () => [{ announcement: B.announcement, releases: [probe] }],
+          appraiser: async input => pass(input),
+        });
+        await (await providerFetch(`${origin}/`, paid)).text();
+        expect(requests).toHaveLength(1);
+        fired = 0;
+        armOnScan = true;
+        await expect(providerFetch(`${origin}/`, paid)).rejects.toMatchObject({
+          code: "ENCLAVA_IDENTITY_UNAVAILABLE",
+          message: expect.stringContaining("budget exhausted"),
+        });
+        expect(fired).toBeGreaterThan(0); // the scan did run before refusing
+        expect(requests).toHaveLength(1); // nothing written
+      } finally {
+        clock.mockRestore();
+      }
+    });
+
+    it("does not renew a cached failure when it is merely reported", async () => {
+      const config = options();
+      const A = candidateA();
+      let verdicts = 0;
+      let now = 1_700_000_000_000;
+      const realNow = Date.now;
+      Date.now = () => now;
+      try {
+        const providerFetch = createEnclavaProviderFetch({
+          ...config, failureTtlMs: 120,
+          resolveIdentities: () => [A],
+          appraiser: async input => {
+            verdicts += 1;
+            return { ...(await pass(input)), verdict: "FAIL" as const };
+          },
+        });
+        await expect(providerFetch(`${origin}/`, paid)).rejects.toBeInstanceOf(ProviderPrewriteError);
+        expect(verdicts).toBe(1);
+        // Inside the window: reported from cache, not re-appraised.
+        now += 60;
+        await expect(providerFetch(`${origin}/`, paid)).rejects.toBeInstanceOf(ProviderPrewriteError);
+        expect(verdicts).toBe(1);
+        // Past the original window: re-appraised, so the TTL did not slide.
+        now += 90;
+        await expect(providerFetch(`${origin}/`, paid)).rejects.toBeInstanceOf(ProviderPrewriteError);
+        expect(verdicts).toBe(2);
+      } finally {
+        Date.now = realNow;
+      }
+    });
+
+    it("stops even at a cached candidate once the proof budget is exhausted", async () => {
+      // One transport instance with mutable candidates: B is warmed first, then
+      // the same instance is offered [A, B]. The budget is monotonic, so this
+      // test spends real time rather than faking the clock.
+      const BUDGET_MS = 100;
+      const config = options();
+      const B = config.resolveIdentity();
+      const A = candidateA();
+      const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+      let offer: readonly { announcement: NostrEvent; releases: readonly NostrEvent[] }[] = [B];
+      let appraisals = 0;
+      let wasted = false;
+      const providerFetch = createEnclavaProviderFetch({
+        ...config, ttlMs: 60_000, failureTtlMs: 0, proofTimeoutMs: BUDGET_MS,
+        resolveIdentities: () => offer,
+        appraiser: async input => {
+          appraisals += 1;
+          if (verdictFor(input, appTuple())) return pass(input);
+          // Spend past the shared budget on the losing candidate.
+          await sleep(BUDGET_MS * 3);
+          return { ...(await pass(input)), verdict: "FAIL" as const };
+        },
+      });
+
+      // Warm B alone on this instance, so a reusable PASS exists.
+      await (await providerFetch(`${origin}/`, paid)).text();
+      expect(appraisals).toBe(1);
+      expect(requests).toHaveLength(1);
+
+      // Same instance, now A leads. A exhausts the budget; B's cache hit must
+      // not rescue the request.
+      offer = [A, B];
+      wasted = true;
+      await expect(providerFetch(`${origin}/`, paid)).rejects.toMatchObject({
+        code: "ENCLAVA_IDENTITY_UNAVAILABLE",
+        message: expect.stringContaining("budget exhausted"),
+      });
+      expect(wasted).toBe(true);
+      expect(appraisals).toBe(2);          // only A was appraised again
+      expect(requests).toHaveLength(1);    // no second write
+    });
+
+    it("refuses to write when the appraised candidate stops being offered", async () => {
+      const config = options();
+      let offered = [config.resolveIdentity()];
+      const providerFetch = createEnclavaProviderFetch({
+        ...config,
+        resolveIdentities: () => offered,
+        appraiser: async input => { offered = []; return pass(input); },
+      });
+      await expect(providerFetch(`${origin}/`, paid)).rejects.toMatchObject({
+        code: "ENCLAVA_IDENTITY_UNAVAILABLE",
+      });
+      expect(requests).toHaveLength(0);
+    });
+
+    it("refuses to write when the appraised candidate is replaced by another claim", async () => {
+      const config = options();
+      let offered = [config.resolveIdentity()];
+      const providerFetch = createEnclavaProviderFetch({
+        ...config,
+        resolveIdentities: () => offered,
+        appraiser: async input => { offered = [candidateA()]; return pass(input); },
+      });
+      await expect(providerFetch(`${origin}/`, paid)).rejects.toMatchObject({
+        code: "ENCLAVA_IDENTITY_MISMATCH",
+      });
+      expect(requests).toHaveLength(0);
+    });
+
+    it("keeps the single-candidate contract when resolveIdentities is absent", async () => {
+      const providerFetch = createEnclavaProviderFetch(options());
+      await (await providerFetch(`${origin}/`, paid)).text();
+      expect(requests).toHaveLength(1);
+    });
+  });
+
   it("checks final origin, policy and release signer before opening TLS", async () => {
     await expect(createEnclavaProviderFetch(options())("https://elsewhere.example/", paid)).rejects.toBeInstanceOf(ProviderPrewriteError);
     // A different origin fails before any connection is opened.
@@ -250,12 +585,15 @@ describe("Enclava attested fetch over loopback TLS", () => {
     const readIdentity = config.resolveIdentity;
     let reads = 0;
     config.resolveIdentity = () => {
-      // Advance past the old transport-only budget at the pre-write recheck.
+      // Advance past the 60 s header deadline at the pre-write recheck.
       if (++reads === 2) clock.mockImplementation(() => now() + 65_000);
       return readIdentity();
     };
     try {
-      const response = await createEnclavaProviderFetch(config)(`${origin}/v1/messages`, {
+      // The shared proof budget is deliberately wider than the jump above, so
+      // this test keeps measuring only the header deadline: the pre-write
+      // proof-budget check is covered by its own test.
+      const response = await createEnclavaProviderFetch({ ...config, proofTimeoutMs: 120_000 })(`${origin}/v1/messages`, {
         ...paid, signal: new AbortController().signal,
       });
       expect(await response.text()).toBe("provider response");
