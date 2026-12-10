@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.6.3
+
+### An Enclava pin is an origin, and usually not even that
+
+A client no longer restates facts that are already inside signed events. This is
+a breaking change to `EnclavaTrustSpec`; the daemon side follows in
+`routstrd` 0.6.2.
+
+- **`releasePubkey` is gone from a pin.** The release signer is
+  `ModelManager`'s Routstr pubkey — the same key reviews come from. Name it once
+  on the trust spec (`releasePubkey`) to override, or leave it out.
+- **`imageRepository` is gone from a pin.** `verifyEnclavaRelease` parses the
+  repository out of the signed record's `image` field and requires that
+  reference's digest to equal `image_digest`, so the two cannot disagree inside
+  one signature. `resolveEnclavaRelease` no longer takes the value.
+- **`coordinate` is gone from a pin.** `enclavaCoordinateOf(event)` derives
+  `38421:<author>:<d>` from the listing itself; `verifyEnclavaListingClaim`
+  therefore verifies a node's own signature instead of a caller's guess.
+- **`pins: []` now means "every discovered origin".** `createEnclavaTransport`
+  covers whatever discovery lists, and `assertReady` loads an origin's evidence
+  on the first request to it instead of sweeping every origin at startup. A
+  narrow allow-list is still available by naming origins in `pins`.
+- `ModelManager.readEnclavaIdentity(origin, releasePubkey)` and
+  `primeEnclavaIdentity(origin, releasePubkey, force)` no longer take a
+  coordinate; `trackEnclavaCoordinate` became `trackEnclavaOrigin`.
+- A replaceable listing that withdraws its tags supersedes the earlier version:
+  reads collapse each admitted address to its newest version *before* requiring
+  the claim, so a retired node is refused instead of falling back to its older
+  self.
+- `validateEnclavaTrustSpec` refuses `coordinate`, per-pin `releasePubkey`,
+  `imageRepository`, `policyPath` and `policySha256` by name. Silently dropping
+  one would change what "approved" means.
+
 ## 0.6.2
 
 ### A pinned model path reserves against that route's own limits
