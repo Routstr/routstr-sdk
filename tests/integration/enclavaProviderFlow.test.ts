@@ -108,7 +108,8 @@ async function setup(failProof?: number, refreshOnProof?: number, ttlMs = 30_000
     sats_pricing: { prompt: 0, completion: 0, request: 1, image: 0, web_search: 0,
       internal_reasoning: 0, max_cost: 1, max_prompt_cost: 0, max_completion_cost: 0 } }] });
   const eventStore = new EventStore();
-  const providerKey = keyFor(1), releaseKey = keyFor(2), reviewer = keyFor(3);
+  // One Routstr identity signs reviews and image releases alike.
+  const providerKey = keyFor(1), reviewer = keyFor(3), releaseKey = reviewer;
   const pubkey = getPublicKey(providerKey);
   const coordinate = `38421:${pubkey}:loopback`;
   const created_at = Math.floor(Date.now() / 1000);
@@ -158,7 +159,7 @@ async function setup(failProof?: number, refreshOnProof?: number, ttlMs = 30_000
   };
   const usage = createMemoryUsageTrackingDriver();
   const transport = createEnclavaTransport({
-    pins: [{ coordinate, origin, releasePubkey: getPublicKey(releaseKey), appraiser, ca: cert, ttlMs }],
+    pins: [{ origin, appraiser, ca: cert, ttlMs }],
     modelManager, discoveryAdapter: discovery,
   });
   const client = new RoutstrClient(wallet, storage, discovery, "min", "apikeys", {
@@ -247,7 +248,7 @@ it("stores a tracked URL-less withdrawal through ordinary refresh without advert
   expect(t.eventStore.getTimeline({ ids: [t.withdrawal.id, unrelated.id] }).map(event => event.id))
     .toEqual([t.withdrawal.id]);
   expect((await t.modelManager.getProviderReviewIndex()).providerNodes.has(t.baseUrl)).toBe(false);
-  expect(() => t.modelManager.readEnclavaIdentity(t.coordinate, t.origin)).toThrow();
+  expect(() => t.modelManager.readEnclavaIdentity(t.origin, t.releaseSigner)).toThrow();
 });
 
 it("vetoes the paid write when discovery receives a signed withdrawal during an otherwise passing appraisal", async () => {

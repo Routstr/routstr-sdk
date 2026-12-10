@@ -32,12 +32,8 @@ function specFor(js = verifier) {
       jsPath: "~/verifier.js", jsSha256: sha256(js),
       wasmPath: "~/verifier.wasm", wasmSha256: sha256(wasm),
     },
-    pins: [{
-      origin,
-      coordinate: `38421:${"b".repeat(64)}:primary`,
-      releasePubkey: "c".repeat(64),
-      ttlMs: 0,
-    }],
+    releasePubkey: "c".repeat(64),
+    pins: [{ origin, ttlMs: 0 }],
   };
 }
 
@@ -71,7 +67,7 @@ describe("Enclava trust loader", () => {
   it.each(["policyPath", "policySha256"])("does not silently ignore the retired %s pin", field => {
     const spec = specFor();
     const pins = [{ ...spec.pins[0], [field]: "old-policy" }];
-    expect(() => validateEnclavaTrustSpec({ pins })).toThrow(/Remove policyPath\/policySha256/);
+    expect(() => validateEnclavaTrustSpec({ pins })).toThrow(new RegExp(`Remove ${field}`));
   });
 
   it("uses the packaged appraiser when a pin carries no verifier override", async () => {
@@ -106,7 +102,7 @@ describe("Enclava trust loader", () => {
 
   it("rejects two pins for the same HTTPS origin before file I/O", async () => {
     const spec = specFor();
-    spec.pins.push({ ...spec.pins[0], coordinate: `38421:${"d".repeat(64)}:secondary` });
+    spec.pins.push({ ...spec.pins[0] });
     expect(() => validateEnclavaTrustSpec(spec)).toThrow(/duplicate/i);
     await expect(loadEnclavaTrust(spec)).rejects.toThrow(/duplicate/i);
   });
@@ -153,10 +149,9 @@ describe("Enclava trust loader", () => {
     await writeArtifacts();
     const pins = await loadEnclavaTrust(spec);
     expect(pins).toHaveLength(1);
-    expect(pins[0]).toMatchObject({
-      origin, coordinate: spec.pins[0].coordinate, releasePubkey: spec.pins[0].releasePubkey,
-      ttlMs: 0,
-    });
+    expect(pins[0]).toMatchObject({ origin, ttlMs: 0 });
+    expect(pins[0]).not.toHaveProperty("coordinate");
+    expect(pins[0]).not.toHaveProperty("releasePubkey");
 
     // Lazy WASM initialization must not reopen an artifact after verification.
     await Promise.all(["verifier.js", "verifier.wasm"].map(file =>

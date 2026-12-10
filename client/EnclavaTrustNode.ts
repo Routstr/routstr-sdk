@@ -8,7 +8,12 @@ import type { EnclavaMode, EnclavaTransport } from "./EnclavaTrust";
 import { createEnclavaProviderFetch, type EnclavaProviderConfig } from "./NodeEnclavaTransport";
 import { ambientProviderFetch, ProviderPrewriteError, type ProviderFetch } from "./ProviderFetch";
 
-export type EnclavaProviderPin = Omit<EnclavaProviderConfig, "resolveIdentity">;
+/**
+ * A pin is now just "this origin, with these optional transport budgets". The
+ * release signer is the SDK's own default (the same key reviews come from) and
+ * the listing's coordinate comes from the listing, so neither is configuration.
+ */
+export type EnclavaProviderPin = Omit<EnclavaProviderConfig, "resolveIdentity" | "coordinate" | "releasePubkey">;
 
 type EnclavaEntry = {
   fetch: ProviderFetch;
@@ -16,11 +21,10 @@ type EnclavaEntry = {
   readListing: () => ReturnType<typeof verifyEnclavaListingClaim>;
 };
 
-function readListing(manager: ModelManager, pin: EnclavaProviderPin) {
-  const { coordinate, origin, releasePubkey } = pin;
+function readListing(manager: ModelManager, origin: string, releasePubkey: string) {
   let announcement: ReturnType<ModelManager["readEnclavaIdentity"]>["announcement"];
   try {
-    announcement = manager.readEnclavaIdentity(coordinate, origin, releasePubkey).announcement;
+    announcement = manager.readEnclavaIdentity(origin, releasePubkey).announcement;
   } catch (cause) {
     if (isEnclavaPolicyError(cause)) {
       throw new EnclavaProviderPrewriteError("ENCLAVA_POLICY_MISMATCH", `Enclava policy for ${origin}: ${cause.message}`, cause);
@@ -28,13 +32,13 @@ function readListing(manager: ModelManager, pin: EnclavaProviderPin) {
     throw new EnclavaProviderPrewriteError("ENCLAVA_IDENTITY_UNAVAILABLE", `Enclava identity is not ready for ${origin}`, cause);
   }
   try {
-    return verifyEnclavaListingClaim(announcement, { coordinate, origin });
+    return verifyEnclavaListingClaim(announcement, { origin });
   } catch (cause) {
     throw new EnclavaProviderPrewriteError(
       isEnclavaPolicyError(cause) ? "ENCLAVA_POLICY_MISMATCH" : "ENCLAVA_IDENTITY_MISMATCH",
       isEnclavaPolicyError(cause)
         ? `Enclava policy for ${origin}: ${cause.message}`
-        : `Enclava listing does not match pins for ${origin}`,
+        : `Enclava listing for ${origin} is not admissible`,
       cause,
     );
   }
@@ -47,15 +51,16 @@ export type EnclavaPinIdentityCheck =
       reason: string };
 
 /**
- * Check that a loaded pin has a stored, review-admitted signed listing with a
+ * Check that an origin has a stored, review-admitted signed listing with a
  * valid `enclava-node-v1` claim. This is not release verification: which
- * release applies depends on the proof’s image digest and SNP measurement, so it is resolved
- * and enforced at the first request. This performs no I/O or appraisal.
+ * release applies depends on the proof's image digest and SNP measurement, so
+ * it is resolved and enforced at the first request. No I/O or appraisal here.
  */
-export function checkEnclavaPinListing(modelManager: ModelManager, pin: EnclavaProviderPin): EnclavaPinIdentityCheck {
-  const { origin } = pin;
+export function checkEnclavaPinListing(
+  modelManager: ModelManager, origin: string, releasePubkey: string,
+): EnclavaPinIdentityCheck {
   try {
-    return { ok: true, origin, listingId: readListing(modelManager, pin).announcementId };
+    return { ok: true, origin, listingId: readListing(modelManager, origin, releasePubkey).announcementId };
   } catch (error) {
     const code = isEnclavaPrewriteError(error) && error.code !== "ENCLAVA_CHANNEL_UNVERIFIED"
       ? error.code : "ENCLAVA_IDENTITY_UNAVAILABLE";
@@ -71,35 +76,45 @@ function originFor(baseUrl: string): string | undefined {
   catch { return undefined; }
 }
 
-/** Bind host-approved pins to the discovery state used for routing. */
-export function createEnclavaTransport({ pins, modelManager, discoveryAdapter }: {
+/**
+ * Bind a host-approved origin to the discovery state used for routing.
+ *
+ * There is nothing else to bind. The release signer is the SDK default and the
+ * listing supplies its own coordinate, so a caller names an origin and the
+ * client establishes the rest from signed evidence and live proof.
+ */
+export function createEnclavaTransport({ pins, modelManager, discoveryAdapter, releasePubkey }: {
   pins: readonly EnclavaProviderPin[];
   modelManager: ModelManager;
   discoveryAdapter: DiscoveryAdapter;
+  /** Release signer to admit. Defaults to the SDK's Routstr pubkey. */
+  releasePubkey?: string;
 }): EnclavaTransport {
   if (!Array.isArray(pins)) throw new TypeError("pins must be an array");
   if (!modelManager || !modelManager.usesDiscoveryAdapter(discoveryAdapter)) {
     throw new TypeError("Enclava configuration requires the shared ModelManager with this client's discovery adapter");
   }
+  const signer = releasePubkey ?? modelManager.getReleasePubkey();
   const providers = new Map<string, EnclavaEntry>();
   const isRegistered = (origin: string) => discoveryAdapter.getBaseUrlsList().some(base => originFor(base) === origin);
   for (const pin of pins) {
-    const { coordinate, origin, releasePubkey } = pin;
+    const { origin } = pin;
     validatePinIdentity(pin);
     if (providers.has(origin)) throw new TypeError(`Duplicate Enclava provider pin: ${origin}`);
-    const readListingForPin = () => readListing(modelManager, pin);
+    const readListingForPin = () => readListing(modelManager, origin, signer);
     providers.set(origin, {
       fetch: createEnclavaProviderFetch({
         ...pin,
-        resolveIdentity: () => modelManager.readEnclavaIdentity(coordinate, origin, releasePubkey),
+        releasePubkey: signer,
+        resolveIdentity: () => modelManager.readEnclavaIdentity(origin, signer),
       }),
       async prime(forceRefresh) {
-        await modelManager.primeEnclavaIdentity(coordinate, origin, releasePubkey, forceRefresh);
+        await modelManager.primeEnclavaIdentity(origin, signer, forceRefresh);
         readListingForPin();
       },
       readListing: readListingForPin,
     });
-    modelManager.trackEnclavaCoordinate(coordinate);
+    modelManager.trackEnclavaOrigin(origin);
   }
   for (const origin of providers.keys()) {
     if (!isRegistered(origin)) consoleLogger.warn(`Enclava pin ${origin} has no discovered provider yet`);

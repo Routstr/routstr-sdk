@@ -18,7 +18,7 @@ import {
 } from "../core/modelPathWhitelist";
 import type { DiscoveryAdapter, ModelPathWhitelistEvents, ProviderInfo } from "./interfaces";
 import { withProviderDeadline } from "./providerDeadline";
-import { ENCLAVA_RELEASE_KIND, verifyEnclavaListing } from "../client/EnclavaRelease";
+import { assertCanonicalOrigin, enclavaAddressOf, enclavaCoordinateOf, enclavaListingClaims, ENCLAVA_RELEASE_KIND, verifyEnclavaListing } from "../client/EnclavaRelease";
 import {
   classifyProviderFailure,
   diffProviderOutage,
@@ -347,7 +347,9 @@ export class ModelManager {
   private eventStore: EventStore | null = null;
   private readonly memoryEventStore = new EventStore({ verifyEvent });
   private readonly queryLastUpdate = new Map<string, number>();
-  private readonly enclavaCoordinates = new Set<string>();
+  private readonly enclavaOrigins = new Set<string>();
+  /** `[origin, address]` for every listing admitted for a tracked origin. */
+  private readonly enclavaAdmitted = new Set<[string, string]>();
   private readonly releaseScans = new Map<string, Promise<void>>();
   private readonly releaseScanTimes = new Map<string, number>();
   private eventStoreDb: PersistentEventDatabase | null = null;
@@ -518,10 +520,29 @@ export class ModelManager {
     }
   }
 
-  /** Keep signed updates to pinned listings even when they no longer advertise a URL. */
+  /** Keep signed updates to tracked listings even when they no longer advertise a URL. */
   private isProviderListingEvidence(event: NostrEvent): boolean {
-    return this.isProviderAnnouncement(event) ||
-      this.enclavaCoordinates.has(`38421:${event.pubkey}:${getReplaceableIdentifier(event)}`);
+    if (this.isProviderAnnouncement(event)) return true;
+    if (event.kind !== 38421) return false;
+    // An admitted address is followed across updates, including a version that
+    // withdraws its tags: otherwise pruning would resurrect the older listing
+    // and we would keep trusting an address its operator has retired.
+    if ([...this.enclavaAdmitted].some(([, address]) => address === enclavaAddressOf(event))) return true;
+    return [...this.enclavaOrigins].some(origin => this.isEnclavaListingFor(event, origin));
+  }
+
+  /**
+   * Remember the addresses of stored listings that claim a tracked origin, so
+   * later versions of those addresses stay visible. Reads the local store only.
+   */
+  private trackEnclavaAddresses(rows: readonly NostrEvent[]): void {
+    if (this.enclavaOrigins.size === 0) return;
+    for (const event of rows) {
+      if (event.kind !== 38421) continue;
+      for (const origin of this.enclavaOrigins) {
+        if (this.isEnclavaListingFor(event, origin)) this.enclavaAdmitted.add([origin, enclavaAddressOf(event)]);
+      }
+    }
   }
 
   /**
@@ -758,10 +779,11 @@ export class ModelManager {
     let removed = 0;
     try {
       for (const kind of DISCOVERY_KINDS) {
+        const rows = eventStore.getTimeline({ kinds: [kind] });
+        if (kind === 38421) this.trackEnclavaAddresses(rows);
         const accept = kind === 38421
           ? (event: NostrEvent) => this.isProviderListingEvidence(event)
           : undefined;
-        const rows = eventStore.getTimeline({ kinds: [kind] });
         // Rows the read dropped are either superseded versions or events the
         // query rejects outright; neither can ever be returned again. An
         // address with no trustworthy version keeps its newest row, so a
@@ -1357,21 +1379,35 @@ export class ModelManager {
     };
   }
 
+  /** The release signer this client admits: the same pubkey its reviews come from. */
+  getReleasePubkey(): string {
+    return this.routstrPubkey;
+  }
+
   /** Require the same adapter instance for discovery and Node routing. */
   usesDiscoveryAdapter(adapter: DiscoveryAdapter): boolean {
     return this.adapter === adapter;
   }
 
-  /** Keep the latest pinned listing even if it withdraws its provider URL. */
-  trackEnclavaCoordinate(coordinate: string): void {
-    this.enclavaAnnouncementFilter(coordinate);
-    this.enclavaCoordinates.add(coordinate);
+  /**
+   * Keep this origin's listings even when one stops advertising its provider
+   * URL. Tracked per origin rather than per coordinate: an operator publishes
+   * the listing, not its address.
+   */
+  trackEnclavaOrigin(origin: string): void {
+    assertCanonicalOrigin(origin);
+    this.enclavaOrigins.add(origin);
   }
 
-  private enclavaAnnouncementFilter(coordinate: string) {
-    const match = /^38421:([0-9a-f]{64}):(.+)$/.exec(coordinate);
-    if (!match) throw new Error("Invalid Enclava provider announcement coordinate");
-    return { kinds: [38421], authors: [match[1]], "#d": [match[2]] } satisfies Filter;
+  /** Relay filter for every 38421 that could claim this origin. */
+  private enclavaListingFilter(origin: string, knownAuthors: readonly string[] = []) {
+    const filter: Filter = { kinds: [38421], "#u": [origin, `${origin}/`] };
+    return knownAuthors.length === 0 ? filter : { ...filter, authors: [...knownAuthors] };
+  }
+
+  /** A 38421 is this origin's listing when its newest version advertises the origin and claims the enclave scheme for it. */
+  private isEnclavaListingFor(event: NostrEvent, origin: string): boolean {
+    return enclavaListingClaims(event, origin);
   }
 
   /**
@@ -1441,35 +1477,64 @@ export class ModelManager {
   }
 
   /**
-   * Refresh the signed listing and the pinned signer's recent releases so
-   * request-time release resolution is store-only. A listing no longer names a
-   * release: the client selects one from the digest the enclave attests, so
-   * priming fetches the signer's recent releases instead of following an id.
+   * Refresh this origin's signed listings and the release signer's recent
+   * releases so request-time resolution is store-only.
+   *
+   * Nothing here is pinned in advance. Any node may publish a 38421 claiming
+   * `["attestation","enclava-tee",origin]`; the listing is self-signed and its
+   * own `d` tag is what binds it, so this fetches by origin and lets
+   * `readEnclavaIdentity` choose the newest admitted version. A listing no
+   * longer names a release either: the client selects one from the digest the
+   * enclave attests, so priming pulls the signer's recent releases instead.
    */
   async primeEnclavaIdentity(
-    coordinate: string, origin: string, releasePubkey: string, forceRefresh = false,
+    origin: string, releasePubkey: string, forceRefresh = false,
   ): Promise<void> {
-    this.trackEnclavaCoordinate(coordinate);
-    const filter = this.enclavaAnnouncementFilter(coordinate);
+    // Ask by the tags this origin advertises and by the addresses already
+    // admitted for it. A replaceable listing may withdraw its tags entirely,
+    // and only its address can still find that newer version.
+    const knownAddresses = this.enclavaKnownAddresses(origin);
+    const filter = this.enclavaListingFilter(origin, this.enclavaKnownAuthors(origin));
     const [announcements] = await Promise.all([
       this.getNostrEvents(filter, forceRefresh, undefined, event =>
-        event.kind === 38421 && event.pubkey === filter.authors[0] &&
-        getReplaceableIdentifier(event) === filter["#d"][0]
+        event.kind === 38421 &&
+        // A withdrawal keeps its `d`, so the address still identifies it, and
+        // `readEnclavaIdentity` re-reads the collapsed state: the newest
+        // version of the address decides, not the arrival order of this fetch.
+        (knownAddresses.includes(enclavaAddressOf(event)) ||
+          this.isWithdrawnListing(event) ||
+          this.isEnclavaListingFor(event, origin))
       ),
       this.fetchReviewLabels(forceRefresh),
       this.primeEnclavaReleases(releasePubkey, forceRefresh),
     ]);
-    const [announcement] = announcements;
-    if (!announcement) throw new Error("Signed Enclava provider announcement not found");
-    verifyEnclavaListing(announcement, coordinate, origin);
-    this.readEnclavaIdentity(coordinate, origin, releasePubkey);
+    if (announcements.length === 0) throw new Error("Signed Enclava provider announcement not found");
+    this.readEnclavaIdentity(origin, releasePubkey);
   }
 
-  /** Read signed discovery evidence only. Never initializes storage or contacts relays. */
+  /** Addresses already admitted for an origin. */
+  private enclavaKnownAddresses(origin: string): string[] {
+    return [...this.enclavaAdmitted].filter(([known]) => known === origin).map(([, address]) => address);
+  }
+
+  /** Authors behind those addresses, for the relay query. */
+  private enclavaKnownAuthors(origin: string): string[] {
+    return [...new Set(this.enclavaKnownAddresses(origin).map(address => address.split(":")[0]!))];
+  }
+
+  /** A replaceable listing whose newest version advertises nothing was withdrawn. */
+  private isWithdrawnListing(event: NostrEvent): boolean {
+    return !event.tags.some(tag => tag[0] === "u");
+  }
+
+  /**
+   * Read signed discovery evidence only. Never initializes storage or contacts
+   * relays. The coordinate is derived from the listing itself, so an operator
+   * never has to restate it: author + `d` are inside the signed event.
+   */
   readEnclavaIdentity(
-    coordinate: string, origin: string, releasePubkey: string,
+    origin: string, releasePubkey: string,
   ): { announcement: NostrEvent; releases: NostrEvent[] } {
-    const filter = this.enclavaAnnouncementFilter(coordinate);
     const store = this.eventStore ?? this.memoryEventStore;
     const url = this.normalizeUrl(origin);
     const isDisabled = [
@@ -1482,11 +1547,37 @@ export class ModelManager {
     if (isDisabled || !this.reachable(url) || this.excludeProviderUrls.some(base => this.normalizeUrl(base) === url)) {
       throw new Error("Enclava provider is disabled or unavailable");
     }
-    const [announcement] = this.readStoredEvents(store, filter);
+    // Collapse each address to its newest version *before* requiring the
+    // claim. Filtering first would surface an older version of an address that
+    // has since withdrawn its tags, so an operator could retire a listing and
+    // still be admitted for it. This reads the local store only.
+    // Collapse each candidate address to its newest version *before* requiring
+    // the claim. Filtering on the claim first would resurrect an older version
+    // of an address that has since withdrawn, letting a retired listing stay
+    // admitted. Candidates are the authors already admitted for this origin
+    // plus any address whose stored history claims it.
+    const known = new Set(this.enclavaKnownAddresses(origin));
+    // Addresses whose history claims this origin, including a newer version
+    // that withdrew the tags: the withdrawal must be visible so we can refuse.
+    for (const row of store.getTimeline({ kinds: [38421] })) {
+      if (this.isEnclavaListingFor(row, origin)) known.add(enclavaAddressOf(row));
+    }
+    const [announcement] = this.readStoredEvents(
+      store,
+      { kinds: [38421] },
+      event => known.has(enclavaAddressOf(event)),
+    );
     if (!announcement) throw new Error("Signed Enclava provider announcement not found; prime Enclava discovery");
+    if (!this.isEnclavaListingFor(announcement, origin)) {
+      throw new Error(`Signed Enclava provider announcement was withdrawn for ${origin}`);
+    }
     // Check the current listing, not an older version that happens to have a
-    // valid tuple. A new announcement can invalidate a previously usable pin.
-    verifyEnclavaListing(announcement, coordinate, origin);
+    // valid tuple. A new announcement can invalidate a previously usable one.
+    verifyEnclavaListing(announcement, enclavaCoordinateOf(announcement), origin);
+    // Admit this address for the lifetime of the client: a later version of the
+    // same replaceable event may withdraw its tags, and that withdrawal must
+    // stay visible instead of being pruned as unrelated noise.
+    this.enclavaAdmitted.add([origin, enclavaAddressOf(announcement)]);
     const labels = latestReviewLabelsByNode(this.readStoredEvents(store, {
       kinds: [38425], authors: [this.routstrPubkey],
     }));

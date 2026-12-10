@@ -42,7 +42,6 @@ const BUFFER_LIMIT = 16 * 1024 * 1024;
 const BODY_READ_TIMEOUT_MS = 300_000;
 
 export interface EnclavaProviderConfig {
-  coordinate: string;
   origin: string;
   releasePubkey: string;
   appraiser: EnclavaAppraiser;
@@ -296,7 +295,7 @@ function assertTlsBindingRuntime(): void {
 /** One TLS socket per sensitive request. Never hand bytes to HTTP before appraisal. */
 export function createEnclavaProviderFetch(config: EnclavaProviderConfig): ProviderFetch {
   assertTlsBindingRuntime();
-  const { origin, coordinate, releasePubkey, ca, appraiser } = config;
+  const { origin, releasePubkey, ca, appraiser } = config;
   const resolveIdentity = config.resolveIdentity.bind(config);
   assertCanonicalOrigin(origin);
   if (typeof appraiser !== "function") throw new Error("A trusted Enclava appraiser is required");
@@ -340,7 +339,7 @@ export function createEnclavaProviderFetch(config: EnclavaProviderConfig): Provi
     try {
       // Only the listing is admitted here. The release that authorizes this
       // request is resolved later, from the digest the enclave itself attests.
-      return { claim: verifyEnclavaListingClaim(identity.announcement, { coordinate, origin }), releases: identity.releases };
+      return { claim: verifyEnclavaListingClaim(identity.announcement, { origin }), releases: identity.releases };
     } catch (error) {
       throw new EnclavaProviderPrewriteError(
         isEnclavaPolicyError(error) ? "ENCLAVA_POLICY_MISMATCH" : "ENCLAVA_IDENTITY_MISMATCH",

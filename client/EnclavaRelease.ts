@@ -19,14 +19,42 @@ export function isEnclavaPolicyError(error: unknown): error is EnclavaPolicyErro
   return code === POLICY_ERROR_CODE || code === ENCLAVA_RELEASE_NOT_FOUND;
 }
 
+/**
+ * A 38421's address is inside the event: author plus the single `d` tag. The
+ * client derives it instead of being told, so no operator restates a value the
+ * node already signs.
+ */
+/** Replaceable address of a 38421: author plus its `d` tag, without a kind prefix. */
+export function enclavaAddressOf(event: NostrEvent): string {
+  const identifiers = event.tags.filter(tag => tag[0] === "d");
+  return `${event.pubkey}:${identifiers.length === 1 ? identifiers[0][1] ?? "" : ""}`;
+}
+
+/**
+ * Whether a listing's newest version still claims this origin. A replaceable
+ * listing may withdraw by dropping the tags entirely; that version supersedes
+ * the earlier one and is not an admission.
+ */
+export function enclavaListingClaims(event: NostrEvent, origin: string): boolean {
+  if (event.kind !== 38421) return false;
+  const advertises = event.tags.some(tag => tag[0] === "u" && (tag[1] === origin || tag[1] === `${origin}/`));
+  return advertises &&
+    event.tags.some(tag => tag[0] === "attestation" && tag[1] === "enclava-tee" && tag[2] === origin);
+}
+
+export function enclavaCoordinateOf(event: NostrEvent): string {
+  const identifiers = event.tags.filter(tag => tag[0] === "d");
+  if (identifiers.length !== 1 || !identifiers[0][1]) throw new Error("Expected exactly one d tag on a 38421 listing");
+  return `38421:${event.pubkey}:${identifiers[0][1]}`;
+}
+
 export function assertCanonicalOrigin(origin: string): void {
   const url = new URL(origin);
   if (url.protocol !== "https:" || url.origin !== origin) throw new TypeError("Expected a canonical HTTPS origin");
 }
 
-export function validatePinIdentity(pin: { origin: string; coordinate: string }): void {
+export function validatePinIdentity(pin: { origin: string }): void {
   assertCanonicalOrigin(pin.origin);
-  if (typeof pin.coordinate !== "string" || !/^38421:[0-9a-f]{64}:.+$/.test(pin.coordinate)) throw new TypeError("Invalid Enclava coordinate");
 }
 
 /**

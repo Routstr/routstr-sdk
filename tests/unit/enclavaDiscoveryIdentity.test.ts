@@ -33,7 +33,7 @@ vi.mock("applesauce-relay", () => ({
 }));
 
 const key = (n: number) => Uint8Array.from({ length: 32 }, (_, i) => i === 31 ? n : 0);
-const author = key(1), reviewer = key(2), releaseSigner = key(3), other = key(4);
+const author = key(1), reviewer = key(2), releaseSigner = reviewer, other = key(4);
 const now = Math.floor(Date.now() / 1000);
 const coordinate = `38421:${getPublicKey(author)}:test-node`;
 const origin = "https://enclave.invalid";
@@ -50,8 +50,9 @@ const announce = (created_at = now) => finalizeEvent({
 const review = (node: Uint8Array, label = "lgtm", created_at = now) => finalizeEvent({
   kind: 38425, created_at, tags: [["d", getPublicKey(node)], ["node", getPublicKey(node)], ["t", label]], content: "",
 }, reviewer);
+const signer = getPublicKey(releaseSigner);
 const pin: EnclavaProviderPin = {
-  origin, coordinate, releasePubkey: getPublicKey(releaseSigner),
+  origin,
   appraiser: async () => { throw new Error("Tests must not connect to the provider"); },
 };
 
@@ -89,7 +90,7 @@ describe("Enclava discovery/client identity", () => {
     ] as const;
     for (const [listing, code] of cases) {
       const { manager } = await setup(listing ? [listing, review(author)] : []);
-      expect(checkEnclavaPinIdentity(manager, pin)).toEqual(code
+      expect(checkEnclavaPinIdentity(manager, origin, signer)).toEqual(code
         ? { ok: false, origin, code, reason: expect.stringContaining(origin) }
         : { ok: true, origin, listingId: good.id });
     }
@@ -103,8 +104,8 @@ describe("Enclava discovery/client identity", () => {
     const wrongSigner = release(digest, other);
     const expired = release(digest, releaseSigner, now, { not_after: now });
     const { manager } = await setup([wrongSigner, expired, announce(), review(author)]);
-    expect(checkEnclavaPinIdentity(manager, pin)).toEqual({ ok: true, origin, listingId: announce().id });
-    expect(() => resolveEnclavaRelease({ releases: [wrongSigner, expired], releasePubkey: pin.releasePubkey,
+    expect(checkEnclavaPinIdentity(manager, origin, signer)).toEqual({ ok: true, origin, listingId: announce().id });
+    expect(() => resolveEnclavaRelease({ releases: [wrongSigner, expired], releasePubkey: signer,
       imageDigest: digest, measurement: testPlatform.measurement })).toThrow(/No signed kind-8428 release/);
     expect(relay.queries).toEqual([]);
   });
@@ -113,7 +114,7 @@ describe("Enclava discovery/client identity", () => {
     const original = announce();
     const staleListing = finalizeEvent({ ...original, tags: original.tags.filter(tag => tag[0] !== "enclava-node-v1") }, author);
     const { manager } = await setup([staleListing, review(author)]);
-    expect(checkEnclavaPinIdentity(manager, pin)).toMatchObject({
+    expect(checkEnclavaPinIdentity(manager, origin, signer)).toMatchObject({
       ok: false, code: "ENCLAVA_POLICY_MISMATCH", reason: expect.stringContaining("enclava-node-v1"),
     });
   });
@@ -130,13 +131,13 @@ describe("Enclava discovery/client identity", () => {
     expect((await client.primeEnclavaProviders()).get(origin)).toEqual({ status: "fulfilled", value: undefined });
     expect(relay.queries.map(q => q.kinds?.[0])).toEqual([38421, 38425, 8428]);
     // Priming fetches the pinned signer's recent releases, not one referenced id.
-    expect(relay.queries.at(-1)).toMatchObject({ authors: [pin.releasePubkey], limit: 50 });
+    expect(relay.queries.at(-1)).toMatchObject({ authors: [signer], limit: 50 });
     expect(relay.queries.at(-1)).not.toHaveProperty("ids");
     relay.queries.length = 0;
     relay.events.length = 0;
-    const stored = manager.readEnclavaIdentity(coordinate, origin, pin.releasePubkey);
+    const stored = manager.readEnclavaIdentity(origin, signer);
     expect(stored.releases.map(event => event.id)).toContain(signedRelease.id);
-    expect(resolveEnclavaRelease({ releases: stored.releases, releasePubkey: pin.releasePubkey,
+    expect(resolveEnclavaRelease({ releases: stored.releases, releasePubkey: signer,
       imageDigest: digest, measurement: testPlatform.measurement }).event.id).toBe(signedRelease.id);
     await transport.assertReady(`${origin}/some-prefix/`, "auto");
     expect(client.isEnclavaPinned(`${origin}/some-prefix/`)).toBe(true);
@@ -152,8 +153,8 @@ describe("Enclava discovery/client identity", () => {
     relay.histories.set("wss://one.invalid", [...tied, older]);
     relay.histories.set("wss://two.invalid", differentRelay);
     const { manager } = await setup([announce(), review(author)], true, [...relay.histories.keys()]);
-    await manager.primeEnclavaIdentity(coordinate, origin, pin.releasePubkey);
-    const stored = manager.readEnclavaIdentity(coordinate, origin, pin.releasePubkey);
+    await manager.primeEnclavaIdentity(origin, signer);
+    const stored = manager.readEnclavaIdentity(origin, signer);
     expect(new Set(stored.releases.map(e => e.id))).toEqual(new Set([...tied, older, ...differentRelay].map(e => e.id)));
   });
 
@@ -163,13 +164,13 @@ describe("Enclava discovery/client identity", () => {
     const missing = release(digest, releaseSigner, now - 1);
     relay.events.push(...tied, missing);
     const { manager } = await setup([announce(), review(author)]);
-    await manager.primeEnclavaIdentity(coordinate, origin, pin.releasePubkey);
+    await manager.primeEnclavaIdentity(origin, signer);
     const pages = relay.queries.filter(q => q.kinds?.includes(8428));
     expect(pages.map(q => q.limit)).toEqual([50, 50, 100, 200, 400]);
     expect(pages.slice(1).every(q => q.until === now)).toBe(true);
-    const { releases } = manager.readEnclavaIdentity(coordinate, origin, pin.releasePubkey);
+    const { releases } = manager.readEnclavaIdentity(origin, signer);
     expect(releases).toHaveLength(400);
-    expect(() => resolveEnclavaRelease({ releases, releasePubkey: pin.releasePubkey,
+    expect(() => resolveEnclavaRelease({ releases, releasePubkey: signer,
       imageDigest: digest, measurement: testPlatform.measurement })).toThrow(/No signed kind-8428 release/);
   });
 
@@ -178,19 +179,19 @@ describe("Enclava discovery/client identity", () => {
     relay.events.push(...history);
     const { manager } = await setup([announce(), review(author)]);
     relay.failReleasePage = true;
-    await manager.primeEnclavaIdentity(coordinate, origin, pin.releasePubkey);
-    const stored = () => manager.readEnclavaIdentity(coordinate, origin, pin.releasePubkey).releases.map(e => e.id);
+    await manager.primeEnclavaIdentity(origin, signer);
+    const stored = () => manager.readEnclavaIdentity(origin, signer).releases.map(e => e.id);
     expect(stored()).toHaveLength(50);
     expect(stored()).not.toContain(history.at(-1)!.id);
     relay.failReleasePage = false;
-    await manager.primeEnclavaIdentity(coordinate, origin, pin.releasePubkey);
+    await manager.primeEnclavaIdentity(origin, signer);
     expect(stored()).toContain(history.at(-1)!.id);
   });
 
   it("resolves a release added to the store later without touching relays", async () => {
     const { eventStore, manager } = await setup([announce(), review(author)]);
-    const stored = () => manager.readEnclavaIdentity(coordinate, origin, pin.releasePubkey).releases;
-    const resolveStored = () => resolveEnclavaRelease({ releases: stored(), releasePubkey: pin.releasePubkey,
+    const stored = () => manager.readEnclavaIdentity(origin, signer).releases;
+    const resolveStored = () => resolveEnclavaRelease({ releases: stored(), releasePubkey: signer,
       imageDigest: digest, measurement: testPlatform.measurement });
     expect(resolveStored).toThrow(/No signed kind-8428 release/);
     const later = release(digest, releaseSigner, now + 1);
@@ -202,17 +203,19 @@ describe("Enclava discovery/client identity", () => {
   it("lets an explicit manual enable stand in for a missing review, but not a negative one", async () => {
     const signedRelease = release();
     const { manager, transport, eventStore, discovery } = await setup([announce(), review(other)]);
-    expect(() => manager.readEnclavaIdentity(coordinate, origin, pin.releasePubkey)).toThrow(/missing an enabled review/);
+    expect(() => manager.readEnclavaIdentity(origin, signer)).toThrow(/missing an enabled review/);
     discovery.setManuallyEnabledProviders?.([`${origin}/`]);
     await expect(transport.assertReady(origin, "auto")).resolves.toBeUndefined();
     eventStore.add(review(author, "avoid", now + 1));
-    expect(() => manager.readEnclavaIdentity(coordinate, origin, pin.releasePubkey)).toThrow(/negative review/);
+    expect(() => manager.readEnclavaIdentity(origin, signer)).toThrow(/negative review/);
     expect(relay.queries).toEqual([]);
   });
 
   it("does not substitute a stale valid tuple for a newer signed withdrawal", async () => {
-    const signedRelease = release();
     const { transport, eventStore, manager } = await setup([announce(), review(author)]);
+    // Admitting the listing is what remembers its address; there is no
+    // coordinate to be configured with any more.
+    await transport.assertReady(origin, "auto");
     const withdrawn = finalizeEvent({ kind: 38421, created_at: now + 1, tags: [["d", "test-node"]], content: "" }, author);
     eventStore.add(withdrawn);
     await manager.pruneSupersededDiscoveryEvents();
@@ -230,9 +233,18 @@ describe("Enclava discovery/client identity", () => {
     expect(withdrawn.id < listed.id).toBe(true);
     const { manager, eventStore, transport } = await setup([review(author)]);
     relay.events.push(...(order === "listing first" ? [listed, withdrawn] : [withdrawn, listed]));
+    // Competing listings at one second are both retained by the fetch path, so
+    // the tie is decided by ID rather than by arrival order.
+    eventStore.keepOldVersions = true;
+    for (const event of order === "listing first" ? [listed, withdrawn] : [withdrawn, listed]) {
+      eventStore.add(event);
+    }
+    eventStore.keepOldVersions = false;
 
-    await expect(manager.primeEnclavaIdentity(coordinate, origin, pin.releasePubkey, true))
-      .rejects.toThrow(/announcement does not match/i);
+    // The withdrawal wins the address, so priming finds no admissible listing:
+    // the newest version of the address does not claim this origin.
+    await expect(manager.primeEnclavaIdentity(origin, signer, true))
+      .rejects.toThrow(/withdrawn/i);
     await manager.pruneSupersededDiscoveryEvents();
     expect(eventStore.getTimeline({ kinds: [38421] }).map(event => event.id)).toEqual([withdrawn.id]);
     await expect(transport.assertReady(origin, "auto")).rejects.toMatchObject({ code: "ENCLAVA_IDENTITY_UNAVAILABLE" });
@@ -243,8 +255,8 @@ describe("Enclava discovery/client identity", () => {
     const { transport, manager } = await setup([untrusted, announce(), review(author)]);
     // Readiness knows no digest and does not verify releases.
     await expect(transport.assertReady(origin, "auto")).resolves.toBeUndefined();
-    const releases = manager.readEnclavaIdentity(coordinate, origin, pin.releasePubkey).releases;
-    expect(() => resolveEnclavaRelease({ releases: [...releases, untrusted], releasePubkey: pin.releasePubkey,
+    const releases = manager.readEnclavaIdentity(origin, signer).releases;
+    expect(() => resolveEnclavaRelease({ releases: [...releases, untrusted], releasePubkey: signer,
       imageDigest: digest, measurement: testPlatform.measurement })).toThrow(/No signed kind-8428 release/);
     expect(relay.queries).toEqual([]);
   });
@@ -252,7 +264,7 @@ describe("Enclava discovery/client identity", () => {
   it("primes independently per origin and does not register configured pins as discovered providers", async () => {
     const signedRelease = release();
     const { manager, discovery } = await setup([announce(), review(author)]);
-    const second = { ...pin, origin: "https://second.invalid", coordinate: `38421:${getPublicKey(other)}:other-node` };
+    const second = { ...pin, origin: "https://second.invalid" };
     const transport = createEnclavaTransport({ modelManager: manager, discoveryAdapter: discovery, pins: [pin, second] });
     const primed = await transport.prime(false);
     expect(primed.get(origin)?.status).toBe("fulfilled");
