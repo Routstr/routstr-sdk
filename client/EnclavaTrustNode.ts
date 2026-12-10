@@ -6,6 +6,7 @@ import { verifyEnclavaListingClaim } from "./EnclavaIdentityPolicy";
 import { isEnclavaPolicyError, validatePinIdentity } from "./EnclavaRelease";
 import type { EnclavaMode, EnclavaTransport } from "./EnclavaTrust";
 import { createEnclavaProviderFetch, type EnclavaProviderConfig } from "./NodeEnclavaTransport";
+import { createBundledEnclavaAppraiser } from "./EnclavaAttest";
 import { ambientProviderFetch, ProviderPrewriteError, type ProviderFetch } from "./ProviderFetch";
 
 /**
@@ -83,51 +84,97 @@ function originFor(baseUrl: string): string | undefined {
  * listing supplies its own coordinate, so a caller names an origin and the
  * client establishes the rest from signed evidence and live proof.
  */
-export function createEnclavaTransport({ pins, modelManager, discoveryAdapter, releasePubkey }: {
+export function createEnclavaTransport({ pins, modelManager, discoveryAdapter, releasePubkey, appraiser }: {
+  /**
+   * Optional per-origin transport overrides. Empty means "every discovered
+   * origin that publishes an admitted listing", which is what attested-only
+   * routing should mean: the operator signs its own claim, and the team-signed
+   * release decides whether the live proof is acceptable.
+   */
   pins: readonly EnclavaProviderPin[];
   modelManager: ModelManager;
   discoveryAdapter: DiscoveryAdapter;
   /** Release signer to admit. Defaults to the SDK's Routstr pubkey. */
   releasePubkey?: string;
+  /**
+   * Appraiser for origins with no per-pin override. Defaults to the verifier
+   * bundled with this SDK build, which is what a pin used to carry.
+   */
+  appraiser?: EnclavaProviderConfig["appraiser"];
 }): EnclavaTransport {
   if (!Array.isArray(pins)) throw new TypeError("pins must be an array");
   if (!modelManager || !modelManager.usesDiscoveryAdapter(discoveryAdapter)) {
     throw new TypeError("Enclava configuration requires the shared ModelManager with this client's discovery adapter");
   }
   const signer = releasePubkey ?? modelManager.getReleasePubkey();
+  const defaultAppraiser = appraiser ?? (pins.length === 0 ? createBundledEnclavaAppraiser() : undefined);
   const providers = new Map<string, EnclavaEntry>();
+  const overrides = new Map<string, EnclavaProviderPin>();
   const isRegistered = (origin: string) => discoveryAdapter.getBaseUrlsList().some(base => originFor(base) === origin);
   for (const pin of pins) {
     const { origin } = pin;
     validatePinIdentity(pin);
-    if (providers.has(origin)) throw new TypeError(`Duplicate Enclava provider pin: ${origin}`);
-    const readListingForPin = () => readListing(modelManager, origin, signer);
-    providers.set(origin, {
+    if (overrides.has(origin)) throw new TypeError(`Duplicate Enclava provider pin: ${origin}`);
+    overrides.set(origin, pin);
+  }
+  if (overrides.size === 0) {
+    // Nothing pinned: cover every origin that advertises the enclave scheme,
+    // discovered or later added. The listing and its proof still decide.
+    for (const base of discoveryAdapter.getBaseUrlsList()) {
+      const origin = originFor(base);
+      if (!origin) continue;
+      modelManager.trackEnclavaOrigin(origin);
+    }
+  }
+  const build = (origin: string): EnclavaEntry => {
+    const readListingForOrigin = () => readListing(modelManager, origin, signer);
+    const override = overrides.get(origin);
+    return {
       fetch: createEnclavaProviderFetch({
-        ...pin,
+        ...override,
+        origin,
         releasePubkey: signer,
+        appraiser: override?.appraiser ?? defaultAppraiser ?? (() => {
+          throw new Error("An appraiser is required to route unpinned Enclava origins");
+        }),
         resolveIdentity: () => modelManager.readEnclavaIdentity(origin, signer),
       }),
       async prime(forceRefresh) {
         await modelManager.primeEnclavaIdentity(origin, signer, forceRefresh);
-        readListingForPin();
+        readListingForOrigin();
       },
-      readListing: readListingForPin,
-    });
+      readListing: readListingForOrigin,
+    };
+  };
+  for (const origin of overrides.keys()) {
+    providers.set(origin, build(origin));
     modelManager.trackEnclavaOrigin(origin);
   }
-  for (const origin of providers.keys()) {
-    if (!isRegistered(origin)) consoleLogger.warn(`Enclava pin ${origin} has no discovered provider yet`);
-  }
+  /** An origin with no override is covered when nothing was configured at all. */
+  const entryForOrigin = (origin: string): EnclavaEntry | undefined => {
+    const existing = providers.get(origin);
+    if (existing) return existing;
+    if (overrides.size > 0) return undefined;
+    const built = build(origin);
+    providers.set(origin, built);
+    return built;
+  };
 
   const entryFor = (baseUrl: string) => {
     const origin = originFor(baseUrl);
-    return origin === undefined ? undefined : providers.get(origin);
+    return origin === undefined ? undefined : entryForOrigin(origin);
   };
   const usesPins = (mode: EnclavaMode) => mode === "auto" || mode === "required";
   return {
-    pinnedOrigins: () => [...providers.keys()],
-    isPinned: baseUrl => entryFor(baseUrl) !== undefined,
+    /**
+     * Coverage, not configuration: with no pins every discovered origin is a
+     * candidate, and each still has to pass its own appraisal before a byte is
+     * written. A pin narrows this; an empty pin list does not mean "nothing".
+     */
+    pinnedOrigins: () => (overrides.size === 0
+      ? discoveryAdapter.getBaseUrlsList().map(originFor).filter((origin): origin is string => origin !== undefined)
+      : [...providers.keys()]),
+    isPinned: baseUrl => overrides.size === 0 || entryFor(baseUrl) !== undefined,
     fetch(baseUrl, mode) {
       return (usesPins(mode) ? entryFor(baseUrl)?.fetch : undefined) ?? ambientProviderFetch(baseUrl);
     },
@@ -135,14 +182,24 @@ export function createEnclavaTransport({ pins, modelManager, discoveryAdapter, r
       if (!usesPins(mode)) return;
       signal?.throwIfAborted();
       const origin = originFor(baseUrl);
-      const entry = origin === undefined ? undefined : providers.get(origin);
+      const entry = origin === undefined ? undefined : entryForOrigin(origin);
       if (!entry || !origin || !isRegistered(origin)) {
         throw new ProviderPrewriteError("No TEE provider discovered for this request");
       }
       entry.readListing();
     },
     async prime(forceRefresh) {
-      const entries = [...providers.entries()];
+      if (overrides.size === 0) {
+        for (const base of discoveryAdapter.getBaseUrlsList()) {
+          const origin = originFor(base);
+          if (origin) modelManager.trackEnclavaOrigin(origin);
+        }
+      }
+      const entries = [...(overrides.size === 0
+        ? discoveryAdapter.getBaseUrlsList().map(originFor)
+            .filter((origin): origin is string => origin !== undefined)
+            .map(origin => [origin, entryForOrigin(origin)!] as [string, EnclavaEntry])
+        : [...providers.entries()])];
       const results = await Promise.allSettled(entries.map(([, entry]) => entry.prime(forceRefresh)));
       return new Map(entries.map(([origin], index) => [origin, results[index]]));
     },

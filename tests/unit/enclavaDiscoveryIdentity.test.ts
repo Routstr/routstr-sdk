@@ -292,4 +292,16 @@ describe("Enclava discovery/client identity", () => {
     expect(() => new RoutstrClient(wallet, storage, discovery, "min", "apikeys", { enclava: { mode: "required" }, logger: noopLogger }))
       .toThrow(TypeError);
   });
+
+  it("routes every discovered origin that attests when nothing is pinned", async () => {
+    // No pins is not "nothing": the operator signs its own claim and the
+    // team-signed release decides whether the live proof is acceptable.
+    const { manager, discovery, transport } = await setup([], false);
+    const unpinned = createEnclavaTransport({ pins: [], modelManager: manager, discoveryAdapter: discovery });
+    discovery.setBaseUrlsList([`${origin}/`, "https://other.example/"]);
+    expect(unpinned.pinnedOrigins()).toEqual([origin, "https://other.example"]);
+    expect(unpinned.isPinned(origin)).toBe(true);
+    // Coverage still requires an admitted listing; there is none yet.
+    await expect(unpinned.assertReady(origin, "required")).rejects.toThrow(/identity is not ready/i);
+  });
 });
