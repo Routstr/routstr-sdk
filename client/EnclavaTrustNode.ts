@@ -140,7 +140,19 @@ export function createEnclavaTransport({ pins, modelManager, discoveryAdapter, r
         resolveIdentity: () => modelManager.readEnclavaIdentity(origin, signer),
       }),
       async prime(forceRefresh) {
-        await modelManager.primeEnclavaIdentity(origin, signer, forceRefresh);
+        try {
+          await modelManager.primeEnclavaIdentity(origin, signer, forceRefresh);
+        } catch (cause) {
+          // Same mapping as a read miss, so callers see one vocabulary whether
+          // the failure happened while loading or after.
+          throw new EnclavaProviderPrewriteError(
+            isEnclavaPolicyError(cause) ? "ENCLAVA_POLICY_MISMATCH" : "ENCLAVA_IDENTITY_UNAVAILABLE",
+            isEnclavaPolicyError(cause)
+              ? `Enclava policy for ${origin}: ${cause instanceof Error ? cause.message : String(cause)}`
+              : `Enclava identity is not ready for ${origin}`,
+            cause,
+          );
+        }
         readListingForOrigin();
       },
       readListing: readListingForOrigin,
@@ -186,20 +198,24 @@ export function createEnclavaTransport({ pins, modelManager, discoveryAdapter, r
       if (!entry || !origin || !isRegistered(origin)) {
         throw new ProviderPrewriteError("No TEE provider discovered for this request");
       }
-      entry.readListing();
+      try {
+        entry.readListing();
+      } catch (error) {
+        // With no pins nothing was primed at startup, so the first request to
+        // an origin loads that origin's own evidence once. A pinned origin
+        // keeps its startup behaviour: this only re-primes on a miss.
+        if (overrides.size > 0) throw error;
+        signal?.throwIfAborted();
+        await entry.prime(false);
+        signal?.throwIfAborted();
+        entry.readListing();
+      }
     },
     async prime(forceRefresh) {
-      if (overrides.size === 0) {
-        for (const base of discoveryAdapter.getBaseUrlsList()) {
-          const origin = originFor(base);
-          if (origin) modelManager.trackEnclavaOrigin(origin);
-        }
-      }
-      const entries = [...(overrides.size === 0
-        ? discoveryAdapter.getBaseUrlsList().map(originFor)
-            .filter((origin): origin is string => origin !== undefined)
-            .map(origin => [origin, entryForOrigin(origin)!] as [string, EnclavaEntry])
-        : [...providers.entries()])];
+      // Unpinned priming is per origin, on demand (`assertReady`); sweeping
+      // every discovered origin here would query relays for hundreds of nodes
+      // the client may never contact.
+      const entries = [...providers.entries()];
       const results = await Promise.allSettled(entries.map(([, entry]) => entry.prime(forceRefresh)));
       return new Map(entries.map(([origin], index) => [origin, results[index]]));
     },
