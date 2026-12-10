@@ -99,7 +99,7 @@ describe("Enclava attested fetch over loopback TLS", () => {
     const announcement = finalizeEvent({ kind: 38421, created_at: 1, content: "", tags: [
       ["d", "test"], ["u", origin], nodeTag(origin), listingTag(origin),
     ] }, nodeKey);
-    return { coordinate, origin, imageRepository, releasePubkey: getPublicKey(teamKey), ca: cert,
+    return { coordinate, origin, releasePubkey: getPublicKey(teamKey), ca: cert,
       appraiser: input => (appraiseHook ?? pass)(input), resolveIdentity: () => ({ announcement, releases: [release] }) };
   }
 
@@ -707,7 +707,7 @@ describe("reuse cache peer-key scope", () => {
     ] }, nodeKey);
     try {
       const providerFetch = createEnclavaProviderFetch({
-        coordinate: `38421:${getPublicKey(nodeKey)}:test`, origin, imageRepository,
+        coordinate: `38421:${getPublicKey(nodeKey)}:test`, origin,
         releasePubkey: getPublicKey(teamKey), ca: [cert, other.cert], ttlMs: 60_000,
         appraiser, resolveIdentity: () => ({ announcement, releases }),
       });

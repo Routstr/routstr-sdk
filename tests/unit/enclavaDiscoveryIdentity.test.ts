@@ -51,7 +51,7 @@ const review = (node: Uint8Array, label = "lgtm", created_at = now) => finalizeE
   kind: 38425, created_at, tags: [["d", getPublicKey(node)], ["node", getPublicKey(node)], ["t", label]], content: "",
 }, reviewer);
 const pin: EnclavaProviderPin = {
-  origin, coordinate, releasePubkey: getPublicKey(releaseSigner), imageRepository,
+  origin, coordinate, releasePubkey: getPublicKey(releaseSigner),
   appraiser: async () => { throw new Error("Tests must not connect to the provider"); },
 };
 
@@ -105,7 +105,7 @@ describe("Enclava discovery/client identity", () => {
     const { manager } = await setup([wrongSigner, expired, announce(), review(author)]);
     expect(checkEnclavaPinIdentity(manager, pin)).toEqual({ ok: true, origin, listingId: announce().id });
     expect(() => resolveEnclavaRelease({ releases: [wrongSigner, expired], releasePubkey: pin.releasePubkey,
-      imageRepository, imageDigest: digest, measurement: testPlatform.measurement })).toThrow(/No signed kind-8428 release/);
+      imageDigest: digest, measurement: testPlatform.measurement })).toThrow(/No signed kind-8428 release/);
     expect(relay.queries).toEqual([]);
   });
 
@@ -137,7 +137,7 @@ describe("Enclava discovery/client identity", () => {
     const stored = manager.readEnclavaIdentity(coordinate, origin, pin.releasePubkey);
     expect(stored.releases.map(event => event.id)).toContain(signedRelease.id);
     expect(resolveEnclavaRelease({ releases: stored.releases, releasePubkey: pin.releasePubkey,
-      imageRepository, imageDigest: digest, measurement: testPlatform.measurement }).event.id).toBe(signedRelease.id);
+      imageDigest: digest, measurement: testPlatform.measurement }).event.id).toBe(signedRelease.id);
     await transport.assertReady(`${origin}/some-prefix/`, "auto");
     expect(client.isEnclavaPinned(`${origin}/some-prefix/`)).toBe(true);
     expect(transport.fetch(origin, "auto")).toBe(transport.fetch(`${origin}/some-prefix/`, "auto"));
@@ -170,7 +170,7 @@ describe("Enclava discovery/client identity", () => {
     const { releases } = manager.readEnclavaIdentity(coordinate, origin, pin.releasePubkey);
     expect(releases).toHaveLength(400);
     expect(() => resolveEnclavaRelease({ releases, releasePubkey: pin.releasePubkey,
-      imageRepository, imageDigest: digest, measurement: testPlatform.measurement })).toThrow(/No signed kind-8428 release/);
+      imageDigest: digest, measurement: testPlatform.measurement })).toThrow(/No signed kind-8428 release/);
   });
 
   it("retains signed evidence but retries an interrupted page instead of caching an incomplete scan", async () => {
@@ -191,7 +191,7 @@ describe("Enclava discovery/client identity", () => {
     const { eventStore, manager } = await setup([announce(), review(author)]);
     const stored = () => manager.readEnclavaIdentity(coordinate, origin, pin.releasePubkey).releases;
     const resolveStored = () => resolveEnclavaRelease({ releases: stored(), releasePubkey: pin.releasePubkey,
-      imageRepository, imageDigest: digest, measurement: testPlatform.measurement });
+      imageDigest: digest, measurement: testPlatform.measurement });
     expect(resolveStored).toThrow(/No signed kind-8428 release/);
     const later = release(digest, releaseSigner, now + 1);
     eventStore.add(later);
@@ -245,7 +245,7 @@ describe("Enclava discovery/client identity", () => {
     await expect(transport.assertReady(origin, "auto")).resolves.toBeUndefined();
     const releases = manager.readEnclavaIdentity(coordinate, origin, pin.releasePubkey).releases;
     expect(() => resolveEnclavaRelease({ releases: [...releases, untrusted], releasePubkey: pin.releasePubkey,
-      imageRepository, imageDigest: digest, measurement: testPlatform.measurement })).toThrow(/No signed kind-8428 release/);
+      imageDigest: digest, measurement: testPlatform.measurement })).toThrow(/No signed kind-8428 release/);
     expect(relay.queries).toEqual([]);
   });
 

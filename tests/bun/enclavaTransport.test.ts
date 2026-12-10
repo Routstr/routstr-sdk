@@ -158,7 +158,7 @@ describe("Enclava attested transport on Bun", () => {
     for (const event of [release, announcement, review]) eventStore.add(event);
     const modelManager = new ModelManager(discoveryAdapter, { eventStore, routstrPubkey: getPublicKey(reviewerKey), logger: noopLogger });
     const transport = createTransport({
-      pins: [{ coordinate, origin, imageRepository, releasePubkey: getPublicKey(teamKey), ca: cert, appraiser }],
+      pins: [{ coordinate, origin, releasePubkey: getPublicKey(teamKey), ca: cert, appraiser }],
       modelManager, discoveryAdapter,
     });
     await transport.assertReady(origin, "required");

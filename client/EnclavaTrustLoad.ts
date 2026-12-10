@@ -11,7 +11,7 @@ export interface EnclavaTrustSpec {
   /** Omit to use the SDK's packaged verifier; overrides must pin both files. */
   verifier?: { jsPath: string; jsSha256: string; wasmPath: string; wasmSha256: string };
   /** Pins carry identity only: the signed release supplies the portable platform profile. */
-  pins: Array<Pick<EnclavaProviderPin, "origin" | "coordinate" | "releasePubkey" | "imageRepository" | "ttlMs">>;
+  pins: Array<Pick<EnclavaProviderPin, "origin" | "coordinate" | "releasePubkey" | "ttlMs">>;
 }
 
 function checkFile(path: string, hash: string): void {
@@ -33,8 +33,8 @@ export function validateEnclavaTrustSpec(spec: EnclavaTrustSpec): EnclavaTrustSp
   const origins = new Set<string>();
   const pins = spec.pins.map(pin => {
     if ("policyPath" in pin || "policySha256" in pin) throw new TypeError("Remove policyPath/policySha256: Enclava pins no longer use local policy files");
-    const { origin, coordinate, releasePubkey, imageRepository, ttlMs } = pin;
-    const identity = { origin, coordinate, releasePubkey, imageRepository };
+    const { origin, coordinate, releasePubkey, ttlMs } = pin;
+    const identity = { origin, coordinate, releasePubkey };
     validatePinIdentity(identity);
     if (origins.has(origin)) throw new TypeError(`Duplicate Enclava provider pin: ${origin}`);
     origins.add(origin);

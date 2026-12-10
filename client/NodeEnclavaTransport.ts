@@ -45,7 +45,6 @@ export interface EnclavaProviderConfig {
   coordinate: string;
   origin: string;
   releasePubkey: string;
-  imageRepository: string;
   appraiser: EnclavaAppraiser;
   /** Synchronously read current, already-loaded, review-admitted listing and the pinned signer's stored releases. */
   resolveIdentity(): EnclavaIdentityEvents;
@@ -297,7 +296,7 @@ function assertTlsBindingRuntime(): void {
 /** One TLS socket per sensitive request. Never hand bytes to HTTP before appraisal. */
 export function createEnclavaProviderFetch(config: EnclavaProviderConfig): ProviderFetch {
   assertTlsBindingRuntime();
-  const { origin, coordinate, releasePubkey, imageRepository, ca, appraiser } = config;
+  const { origin, coordinate, releasePubkey, ca, appraiser } = config;
   const resolveIdentity = config.resolveIdentity.bind(config);
   assertCanonicalOrigin(origin);
   if (typeof appraiser !== "function") throw new Error("A trusted Enclava appraiser is required");
@@ -355,7 +354,7 @@ export function createEnclavaProviderFetch(config: EnclavaProviderConfig): Provi
 
   const policyForProof = (identity: ReturnType<typeof readVerifiedIdentity>, selector: ReturnType<typeof readEnclavaReleaseSelector>) => {
     try {
-      const release = resolveEnclavaRelease({ releases: identity.releases, releasePubkey, imageRepository, ...selector });
+      const release = resolveEnclavaRelease({ releases: identity.releases, releasePubkey, ...selector });
       return { release, ...buildEnclavaPolicyForDigest(identity.claim, release.imageDigest, release.platform) };
     } catch (error) {
       throw new EnclavaProviderPrewriteError(
@@ -393,7 +392,7 @@ export function createEnclavaProviderFetch(config: EnclavaProviderConfig): Provi
         `Enclava release that authorized this request is no longer stored (${phase})`);
     }
     try {
-      verifyEnclavaRelease(stored, releaseId, releasePubkey, imageRepository);
+      verifyEnclavaRelease(stored, releaseId, releasePubkey);
     } catch (error) {
       evict();
       throw new EnclavaProviderPrewriteError("ENCLAVA_POLICY_MISMATCH",

@@ -36,7 +36,6 @@ function specFor(js = verifier) {
       origin,
       coordinate: `38421:${"b".repeat(64)}:primary`,
       releasePubkey: "c".repeat(64),
-      imageRepository: "ghcr.io/routstr/core",
       ttlMs: 0,
     }],
   };
@@ -156,7 +155,7 @@ describe("Enclava trust loader", () => {
     expect(pins).toHaveLength(1);
     expect(pins[0]).toMatchObject({
       origin, coordinate: spec.pins[0].coordinate, releasePubkey: spec.pins[0].releasePubkey,
-      imageRepository: spec.pins[0].imageRepository, ttlMs: 0,
+      ttlMs: 0,
     });
 
     // Lazy WASM initialization must not reopen an artifact after verification.

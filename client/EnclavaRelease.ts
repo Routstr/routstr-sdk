@@ -24,11 +24,29 @@ export function assertCanonicalOrigin(origin: string): void {
   if (url.protocol !== "https:" || url.origin !== origin) throw new TypeError("Expected a canonical HTTPS origin");
 }
 
-export function validatePinIdentity(pin: { origin: string; coordinate: string; releasePubkey: string; imageRepository: string }): void {
+export function validatePinIdentity(pin: { origin: string; coordinate: string }): void {
   assertCanonicalOrigin(pin.origin);
   if (typeof pin.coordinate !== "string" || !/^38421:[0-9a-f]{64}:.+$/.test(pin.coordinate)) throw new TypeError("Invalid Enclava coordinate");
-  if (typeof pin.releasePubkey !== "string" || !HEX_ID.test(pin.releasePubkey)) throw new TypeError("Invalid Enclava releasePubkey");
-  if (typeof pin.imageRepository !== "string" || !REPOSITORY.test(pin.imageRepository)) throw new TypeError("Invalid Enclava imageRepository");
+}
+
+/**
+ * The signed record names its own image. Consumers no longer supply a
+ * repository to compare against: `image` must be a single qualified
+ * `repo@sha256:…` reference whose digest equals `image_digest`, so the two
+ * fields cannot disagree inside one signature.
+ */
+function imageOfRecord(image: unknown, imageDigest: unknown): string {
+  if (typeof imageDigest !== "string" || !DIGEST.test(imageDigest)) {
+    throw new EnclavaPolicyError("The signed release has no lowercase sha256 image_digest");
+  }
+  if (typeof image !== "string" || image.length > 512) {
+    throw new EnclavaPolicyError("The signed release has no image reference");
+  }
+  const at = image.lastIndexOf("@");
+  if (at < 0 || !REPOSITORY.test(image.slice(0, at)) || image.slice(at + 1) !== imageDigest) {
+    throw new EnclavaPolicyError("The signed release image must be repo@image_digest");
+  }
+  return image;
 }
 
 export interface EnclavaListingClaim {
@@ -122,7 +140,7 @@ function strictReleaseRecord(content: string): Record<string, unknown> {
 }
 
 export function verifyEnclavaRelease(
-  release: NostrEvent, expectedId: string, releasePubkey: string, imageRepository: string,
+  release: NostrEvent, expectedId: string, releasePubkey: string,
   now: () => number = Date.now,
 ) {
   const event = verifiedSnapshot(release);
@@ -139,8 +157,7 @@ export function verifyEnclavaRelease(
     throw new EnclavaPolicyError("Unknown release field; verifier policy and deployment pins do not belong in an image release");
   }
   const imageDigest = record.image_digest;
-  if (!REPOSITORY.test(imageRepository) || typeof imageDigest !== "string" || !DIGEST.test(imageDigest) ||
-      record.image !== `${imageRepository}@${imageDigest}`) throw new Error("Unexpected Enclava image digest or repository");
+  imageOfRecord(record.image, imageDigest);
   const expiry = record.not_after;
   if (expiry !== undefined) {
     // Through the last second of year 9999. In particular milliseconds from
@@ -150,7 +167,7 @@ export function verifyEnclavaRelease(
     }
     if (Math.floor(now() / 1000) >= expiry) throw new EnclavaPolicyError("The signed kind-8428 release has expired (not_after)");
   }
-  return { imageDigest, platform: record.platform, notAfter: expiry };
+  return { imageDigest: imageDigest as string, platform: record.platform, notAfter: expiry };
 }
 
 /** The attested digest has no signed release from the pinned signer. */
@@ -193,12 +210,11 @@ export interface ResolvedEnclavaRelease {
 export function resolveEnclavaRelease(input: {
   releases: readonly NostrEvent[];
   releasePubkey: string;
-  imageRepository: string;
   imageDigest: string;
   measurement: string;
   now?: () => number;
 }): ResolvedEnclavaRelease {
-  const { releases, releasePubkey, imageRepository, imageDigest, measurement } = input;
+  const { releases, releasePubkey, imageDigest, measurement } = input;
   const now = input.now ?? Date.now;
   if (!DIGEST.test(imageDigest)) throw new EnclavaPolicyError("The attested image digest is not a lowercase sha256 digest");
   if (!/^[0-9a-f]{96}$/.test(measurement)) throw new EnclavaPolicyError("Invalid SNP measurement selector");
@@ -206,7 +222,7 @@ export function resolveEnclavaRelease(input: {
   for (const event of releases) {
     if (event?.kind !== ENCLAVA_RELEASE_KIND || event.pubkey !== releasePubkey) continue;
     try {
-      const verified = verifyEnclavaRelease(event, event.id, releasePubkey, imageRepository, now);
+      const verified = verifyEnclavaRelease(event, event.id, releasePubkey, now);
       if (verified.imageDigest !== imageDigest) continue;
       const platform = parseEnclavaReleasePlatform(verified.platform);
       if (platform.measurement !== measurement) continue;

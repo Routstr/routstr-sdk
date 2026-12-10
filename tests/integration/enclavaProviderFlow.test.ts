@@ -158,7 +158,7 @@ async function setup(failProof?: number, refreshOnProof?: number, ttlMs = 30_000
   };
   const usage = createMemoryUsageTrackingDriver();
   const transport = createEnclavaTransport({
-    pins: [{ coordinate, origin, releasePubkey: getPublicKey(releaseKey), imageRepository, appraiser, ca: cert, ttlMs }],
+    pins: [{ coordinate, origin, releasePubkey: getPublicKey(releaseKey), appraiser, ca: cert, ttlMs }],
     modelManager, discoveryAdapter: discovery,
   });
   const client = new RoutstrClient(wallet, storage, discovery, "min", "apikeys", {
