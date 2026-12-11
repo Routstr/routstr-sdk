@@ -16,7 +16,8 @@ export class EnclavaPolicyError extends TypeError {
 /** Match by code, not `instanceof`: independently bundled entrypoints carry separate classes. */
 export function isEnclavaPolicyError(error: unknown): error is EnclavaPolicyError {
   const code = (error as { code?: unknown } | null)?.code;
-  return code === POLICY_ERROR_CODE || code === ENCLAVA_RELEASE_NOT_FOUND;
+  return code === POLICY_ERROR_CODE || code === ENCLAVA_RELEASE_NOT_FOUND ||
+    code === ENCLAVA_RELEASE_UNAUTHORIZABLE;
 }
 
 /**
@@ -187,7 +188,7 @@ export function verifyEnclavaRelease(
 ) {
   const event = verifiedSnapshot(release);
   if (event.kind !== ENCLAVA_RELEASE_KIND || event.id !== expectedId || event.pubkey !== releasePubkey || event.tags.length !== 0) {
-    throw new Error("Release does not match the referenced kind, ID and pinned signer");
+    throw new Error("Release does not match the referenced kind, ID and release signer");
   }
   const record = strictReleaseRecord(event.content);
   if (record.schema !== "routstr.enclava-image-release.v2" || record.scheme !== "enclava-tee") {
@@ -212,8 +213,18 @@ export function verifyEnclavaRelease(
   return { imageDigest: imageDigest as string, platform: record.platform, notAfter: expiry };
 }
 
-/** The attested digest has no signed release from the pinned signer. */
+/** The attested digest has no signed release from the release signer. */
 export const ENCLAVA_RELEASE_NOT_FOUND = "ENCLAVA_RELEASE_NOT_FOUND";
+
+/**
+ * The store holds records from the signer, but none is a release that could
+ * authorize any proof: a legacy `v1` record, an expired release, or a record
+ * that fails `verifyEnclavaRelease`. This is deliberately a different answer
+ * from `ENCLAVA_RELEASE_NOT_FOUND`: "no release matches this digest" points at
+ * the image that shipped, while "nothing stored can authorize" points at the
+ * evidence the client is holding.
+ */
+export const ENCLAVA_RELEASE_UNAUTHORIZABLE = "ENCLAVA_RELEASE_UNAUTHORIZABLE";
 
 export class EnclavaReleaseMissingError extends EnclavaPolicyError {
   readonly code = ENCLAVA_RELEASE_NOT_FOUND;
@@ -221,7 +232,7 @@ export class EnclavaReleaseMissingError extends EnclavaPolicyError {
   readonly measurement: string;
 
   constructor(imageDigest: string, measurement: string) {
-    super(`No signed kind-8428 release from the pinned signer matches the attested image digest ${imageDigest} and SNP measurement ${measurement}`);
+    super(`No signed kind-8428 release from the release signer matches the attested image digest ${imageDigest} and SNP measurement ${measurement}`);
     this.imageDigest = imageDigest;
     this.measurement = measurement;
   }
@@ -230,6 +241,21 @@ export class EnclavaReleaseMissingError extends EnclavaPolicyError {
 export function isEnclavaReleaseMissingError(error: unknown): error is EnclavaReleaseMissingError {
   return typeof error === "object" && error !== null &&
     (error as { code?: unknown }).code === ENCLAVA_RELEASE_NOT_FOUND;
+}
+
+export class EnclavaReleaseUnauthorizableError extends EnclavaPolicyError {
+  readonly code = ENCLAVA_RELEASE_UNAUTHORIZABLE;
+
+  constructor(readonly releasePubkey: string) {
+    super(`The stored kind-8428 records signed by ${releasePubkey} cannot authorize a proof: ` +
+      "none is an unexpired routstr.enclava-image-release.v2 with a valid platform profile");
+    this.name = "EnclavaReleaseUnauthorizableError";
+  }
+}
+
+export function isEnclavaReleaseUnauthorizableError(error: unknown): error is EnclavaReleaseUnauthorizableError {
+  return typeof error === "object" && error !== null &&
+    (error as { code?: unknown }).code === ENCLAVA_RELEASE_UNAUTHORIZABLE;
 }
 
 export interface ResolvedEnclavaRelease {
@@ -261,12 +287,17 @@ export function resolveEnclavaRelease(input: {
   if (!DIGEST.test(imageDigest)) throw new EnclavaPolicyError("The attested image digest is not a lowercase sha256 digest");
   if (!/^[0-9a-f]{96}$/.test(measurement)) throw new EnclavaPolicyError("Invalid SNP measurement selector");
   const candidates: ResolvedEnclavaRelease[] = [];
+  // Whether *any* stored record could authorize a proof, even for a different
+  // digest. Holding only legacy `v1` records is a different failure from
+  // holding a valid release for an image this node is not running.
+  let authorizable = false;
   for (const event of releases) {
     if (event?.kind !== ENCLAVA_RELEASE_KIND || event.pubkey !== releasePubkey) continue;
     try {
       const verified = verifyEnclavaRelease(event, event.id, releasePubkey, now);
-      if (verified.imageDigest !== imageDigest) continue;
       const platform = parseEnclavaReleasePlatform(verified.platform);
+      authorizable = true;
+      if (verified.imageDigest !== imageDigest) continue;
       if (platform.measurement !== measurement) continue;
       candidates.push({ event, imageDigest: verified.imageDigest, platform, notAfter: verified.notAfter });
     } catch {
@@ -276,6 +307,9 @@ export function resolveEnclavaRelease(input: {
   candidates.sort((a, b) => b.event.created_at - a.event.created_at ||
     (a.event.id < b.event.id ? -1 : a.event.id > b.event.id ? 1 : 0));
   const [chosen] = candidates;
-  if (!chosen) throw new EnclavaReleaseMissingError(imageDigest, measurement);
+  if (!chosen) {
+    if (!authorizable) throw new EnclavaReleaseUnauthorizableError(releasePubkey);
+    throw new EnclavaReleaseMissingError(imageDigest, measurement);
+  }
   return chosen;
 }

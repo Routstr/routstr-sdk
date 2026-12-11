@@ -275,7 +275,7 @@ export async function fetchAIResponse(
     }
 
     const enclavaMode = operation?.mode ?? "off";
-    if (enclavaMode === "required" && !client.isEnclavaPinned?.(baseUrl)) throw new EnclavaNotEligibleError(enclavaMode, "not-pinned", baseUrl);
+    if (enclavaMode === "required" && !client.isEnclavaPinned?.(baseUrl)) throw new EnclavaNotEligibleError(enclavaMode, "no-enclave-claim", baseUrl);
     const apiMessages = await convertMessages(messageHistory);
 
     callbacks.onPaymentProcessing?.(true);

@@ -18,7 +18,7 @@ import {
 } from "../core/modelPathWhitelist";
 import type { DiscoveryAdapter, ModelPathWhitelistEvents, ProviderInfo } from "./interfaces";
 import { withProviderDeadline } from "./providerDeadline";
-import { assertCanonicalOrigin, enclavaCoordinateOf, enclavaListingClaims, enclavaStorageAddressOf, ENCLAVA_RELEASE_KIND, verifyEnclavaListing } from "../client/EnclavaRelease";
+import { assertCanonicalOrigin, enclavaCoordinateOf, enclavaListingClaims, enclavaStorageAddressOf, ENCLAVA_RELEASE_KIND, verifyEnclavaListing, verifyEnclavaRelease } from "../client/EnclavaRelease";
 import {
   classifyProviderFailure,
   diffProviderOutage,
@@ -2073,16 +2073,29 @@ export class ModelManager {
   }
 
   /**
-   * Whether this client holds any release signed by the admitted signer.
+   * Whether this client holds a release signed by the admitted signer that
+   * could authorize *some* proof.
    *
-   * Readiness needs this: a listing alone does not authorize a request, because
-   * the release is resolved per request from the digest the enclave attests.
-   * Reads the local store only.
+   * Readiness needs this, and "a release" is not enough: only an unexpired
+   * `routstr.enclava-image-release.v2` with a valid platform profile can
+   * authorize anything. A store holding just a legacy `v1` record used to
+   * satisfy this check and suppress the one prime that would fetch the `v2`
+   * release, so the first request then failed with a misleading "no signed
+   * release matches". Expiry is evaluated now, not at write time. Reads the
+   * local store only.
    */
-  hasEnclavaReleases(releasePubkey: string): boolean {
+  hasAuthorizableEnclavaRelease(releasePubkey: string): boolean {
     const store = this.eventStore ?? this.memoryEventStore;
     return this.readStoredEvents(store, { kinds: [ENCLAVA_RELEASE_KIND], authors: [releasePubkey] },
-      event => event.kind === ENCLAVA_RELEASE_KIND && event.pubkey === releasePubkey).length > 0;
+      event => event.kind === ENCLAVA_RELEASE_KIND && event.pubkey === releasePubkey)
+      .some(event => {
+        try {
+          verifyEnclavaRelease(event, event.id, releasePubkey);
+          return true;
+        } catch {
+          return false;
+        }
+      });
   }
 
   /**

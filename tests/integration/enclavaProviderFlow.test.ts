@@ -131,15 +131,24 @@ async function setup(failProof?: number, refreshOnProof?: number, ttlMs = 30_000
     ["d", "loopback"], ["u", origin], nodeTag(origin), listingTag(origin),
   ] }, providerKey);
   eventStore.add(announcement);
+  const reviews: NostrEvent[] = [];
   if (!admission.reviewless) {
-    eventStore.add(finalizeEvent({ kind: 38425, created_at, content: "", tags: [
+    reviews.push(finalizeEvent({ kind: 38425, created_at, content: "", tags: [
       ["d", pubkey], ["node", pubkey], ["t", "lgtm"],
     ] }, reviewer));
   }
   (admission.reviews ?? []).forEach((label, index) => {
-    eventStore.add(finalizeEvent({ kind: 38425, created_at: created_at + index + 1, content: "",
+    reviews.push(finalizeEvent({ kind: 38425, created_at: created_at + index + 1, content: "",
       tags: [["d", pubkey], ["node", pubkey], ["t", label]] }, reviewer));
   });
+  for (const event of reviews) eventStore.add(event);
+  if (admission.unpinned) {
+    // An unpinned transport primes its first request per origin and re-reads
+    // each admitted address exactly. This relay is where the listing and the
+    // labels come from, so it must answer with them: a mock that returns
+    // nothing is indistinguishable from a withdrawal or an unreachable relay.
+    relay.events.push(announcement, ...reviews);
+  }
   if (admission.manuallyDisabled) discovery.setManuallyDisabledProviders?.([baseUrl]);
   const withdrawal = finalizeEvent({ kind: 38421, created_at: created_at + 1,
     tags: [["d", "loopback"]], content: "" }, providerKey);
@@ -755,11 +764,13 @@ async function setupTwoNodes(count = 2, options: {
   const created_at = Math.floor(Date.now() / 1000);
   eventStore.add(finalizeEvent({ kind: 8428, created_at, tags: [],
     content: enclavaReleaseContent(`${imageRepository}@${digest}`, digest) }, reviewer));
-  nodes.forEach((node, index) => {
-    eventStore.add(finalizeEvent({ kind: 38421, created_at, content: "", tags: [
-      ["d", `node-${index}`], ["u", node.origin], nodeTag(node.origin), listingTag(node.origin),
-    ] }, keyFor(1 + index)));
-  });
+  const listings = nodes.map((node, index) => finalizeEvent({ kind: 38421, created_at, content: "", tags: [
+    ["d", `node-${index}`], ["u", node.origin], nodeTag(node.origin), listingTag(node.origin),
+  ] }, keyFor(1 + index)));
+  for (const listing of listings) eventStore.add(listing);
+  // The relay serves what the store holds, so a cold prime's exact address
+  // re-read confirms each listing instead of looking like a withdrawal.
+  relay.events.push(...listings);
   // No 38425 review for either node: this is the case `required` must serve.
   const modelManager = new ModelManager(discovery, {
     eventStore, routstrPubkey: getPublicKey(reviewer), logger: noopLogger,

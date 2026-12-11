@@ -169,7 +169,7 @@ describe("Enclava client routing on the API-key flow", () => {
     for (const [baseUrl, pinned] of [[A, true], [OPEN, false]] as const) {
       const attempt = h.request({ baseUrl, pinnedProvider: true });
       if (mode === "required" && !pinned) {
-        await expect(attempt).rejects.toMatchObject({ mode, reason: "not-pinned" });
+        await expect(attempt).rejects.toMatchObject({ mode, reason: "no-enclave-claim" });
       } else {
         const response = await attempt;
         expect(response.status).toBe(200);
@@ -217,7 +217,7 @@ describe("Enclava client routing on the API-key flow", () => {
     expect(noModel).toMatchObject({ mode: "required", reason: "no-eligible-provider" });
     const unpinned = await h.request({ baseUrl: OPEN }).catch(error => error);
     expect(isEnclavaNotEligibleError(unpinned)).toBe(true);
-    expect(unpinned).toMatchObject({ mode: "required", reason: "not-pinned", baseUrl: OPEN });
+    expect(unpinned).toMatchObject({ mode: "required", reason: "no-enclave-claim", baseUrl: OPEN });
     expect(() => new RoutstrClient(h.wallet, h.storage, h.discovery, "min", "apikeys", { enclava: { mode: "required" }, logger }))
       .toThrow(TypeError);
     expect(h.onReady).not.toHaveBeenCalled();

@@ -751,9 +751,13 @@ export class RoutstrClient {
   }
 
   /**
-   * Whether this origin may be appraised. Not "is it configured": a node's
-   * identity is the claim it signs, so an unpinned client answers from
-   * discovery rather than from a pin list.
+   * Whether this origin is covered by the transport, i.e. may be appraised.
+   * Not "is it configured": a node's identity is the claim it signs, so a
+   * client with no pin list answers from discovery. The name predates the
+   * removal of provider pins and is kept for compatibility; an origin can be
+   * covered by an explicit pin as well as by the claim it publishes, so a
+   * refusal under `required` reads `no-enclave-claim` rather than
+   * `not-pinned` — there is no pin list left to check.
    */
   isEnclavaPinned(baseUrl: string): boolean {
     if (!this.transport) return false;
@@ -840,7 +844,7 @@ export class RoutstrClient {
   }
 
   private _assertModeAllowsProvider(baseUrl: string, mode: EnclavaMode): void {
-    if (mode === "required" && !this.isEnclavaPinned(baseUrl)) throw new EnclavaNotEligibleError(mode, "not-pinned", baseUrl);
+    if (mode === "required" && !this.isEnclavaPinned(baseUrl)) throw new EnclavaNotEligibleError(mode, "no-enclave-claim", baseUrl);
   }
 
   protected async _assertFundingReady(baseUrl: string, mode: EnclavaMode, signal?: AbortSignal): Promise<void> {

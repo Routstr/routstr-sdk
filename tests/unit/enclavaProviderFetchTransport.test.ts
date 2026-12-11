@@ -489,9 +489,11 @@ describe("Enclava attested fetch over loopback TLS", () => {
     expect(connections).toHaveLength(0);
     await expect(createEnclavaProviderFetch(options(digest, teamKey, { not_after: 1 }))(`${origin}/v1/wallet/info`))
       .rejects.toMatchObject({ code: "ENCLAVA_POLICY_MISMATCH" });
-    // A release from an unpinned signer is not selected at all.
+    // A release from a foreign signer is not evidence at all: nothing the
+    // configured release signer published is stored, so the refusal names the
+    // evidence, not the attested digest.
     await expect(createEnclavaProviderFetch(options(digest, nodeKey))(`${origin}/v1/wallet/info`))
-      .rejects.toMatchObject({ code: "ENCLAVA_POLICY_MISMATCH", message: expect.stringContaining("No signed kind-8428 release") });
+      .rejects.toMatchObject({ code: "ENCLAVA_POLICY_MISMATCH", message: expect.stringContaining("cannot authorize a proof") });
     // The proof fetch reaches TLS to learn the digest, but no paid request does.
     expect(requests).toHaveLength(0);
   });

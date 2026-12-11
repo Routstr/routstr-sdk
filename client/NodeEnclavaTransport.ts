@@ -20,7 +20,8 @@ import { isEventStreamContentType } from "./sse";
 import { buildEnclavaPolicyForDigest, verifyEnclavaListingClaim, type EnclavaIdentityEvents } from "./EnclavaIdentityPolicy";
 import { readEnclavaReleaseSelector } from "./EnclavaBundle";
 import {
-  assertCanonicalOrigin, isEnclavaPolicyError, isEnclavaReleaseMissingError, resolveEnclavaRelease, verifyEnclavaRelease,
+  assertCanonicalOrigin, isEnclavaPolicyError, isEnclavaReleaseMissingError,
+  isEnclavaReleaseUnauthorizableError, resolveEnclavaRelease, verifyEnclavaRelease,
 } from "./EnclavaRelease";
 import { setAttestationMetadata } from "./attestationMetadata";
 import { EnclavaProviderPrewriteError } from "./EnclavaErrors";
@@ -51,7 +52,7 @@ export interface EnclavaProviderConfig {
   origin: string;
   releasePubkey: string;
   appraiser: EnclavaAppraiser;
-  /** Synchronously read current, already-loaded, review-admitted listing and the pinned signer's stored releases. */
+  /** Synchronously read current, already-loaded, review-admitted listing and the release signer's stored releases. */
   resolveIdentity(): EnclavaIdentityEvents;
   /**
    * Synchronously read *every* currently admissible listing for this origin,
@@ -412,11 +413,11 @@ export function createEnclavaProviderFetch(config: EnclavaProviderConfig): Provi
     } catch (error) {
       throw new EnclavaProviderPrewriteError(
         isEnclavaPolicyError(error) || isEnclavaReleaseMissingError(error) ? "ENCLAVA_POLICY_MISMATCH" : "ENCLAVA_IDENTITY_MISMATCH",
-        isEnclavaReleaseMissingError(error)
+        isEnclavaReleaseMissingError(error) || isEnclavaReleaseUnauthorizableError(error)
           ? error.message
           : isEnclavaPolicyError(error)
             ? `Enclava policy: ${error.message}`
-            : "Enclava release does not match the pinned signer or repository",
+            : "Enclava release does not match the release signer or repository",
         error,
       );
     }

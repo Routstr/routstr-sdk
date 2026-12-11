@@ -286,7 +286,7 @@ export async function resolveRequestContext(
       : `${forcedProvider}/`;
 
     if (providerEligible?.(normalizedProvider) === false) {
-      throw new EnclavaNotEligibleError(enclavaMode, "not-pinned", normalizedProvider);
+      throw new EnclavaNotEligibleError(enclavaMode, "no-enclave-claim", normalizedProvider);
     }
 
     // Honor disabled providers list even for forced providers. This includes
