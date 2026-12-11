@@ -19,16 +19,76 @@ export function isEnclavaPolicyError(error: unknown): error is EnclavaPolicyErro
   return code === POLICY_ERROR_CODE || code === ENCLAVA_RELEASE_NOT_FOUND;
 }
 
+/**
+ * A 38421's address is inside the event: author plus the single `d` tag. The
+ * client derives it instead of being told, so no operator restates a value the
+ * node already signs.
+ */
+/** Replaceable address of a 38421: author plus its `d` tag, without a kind prefix. */
+export function enclavaAddressOf(event: NostrEvent): string {
+  const identifiers = event.tags.filter(tag => tag[0] === "d");
+  return `${event.pubkey}:${identifiers.length === 1 ? identifiers[0][1] ?? "" : ""}`;
+}
+
+/**
+ * The replaceable address a store groups a 38421 under: author plus the
+ * *first* `d` tag, matching NIP-01 and `getReplaceableIdentifier`.
+ *
+ * Storage identity and listing validity are different questions. A newer
+ * version with a malformed shape still supersedes the older one — that is what
+ * makes a bad update take effect instead of being silently ignored — so groups,
+ * pruning and exact fetches key on this, while the strict single-`d` rule lives
+ * in {@link enclavaCoordinateOf} and is applied to the winning version.
+ */
+export function enclavaStorageAddressOf(event: NostrEvent): string {
+  return `${event.pubkey}:${event.tags.find(tag => tag[0] === "d")?.[1] ?? ""}`;
+}
+
+/**
+ * Whether a listing's newest version still claims this origin. A replaceable
+ * listing may withdraw by dropping the tags entirely; that version supersedes
+ * the earlier one and is not an admission.
+ */
+export function enclavaListingClaims(event: NostrEvent, origin: string): boolean {
+  if (event.kind !== 38421) return false;
+  const advertises = event.tags.some(tag => tag[0] === "u" && (tag[1] === origin || tag[1] === `${origin}/`));
+  return advertises &&
+    event.tags.some(tag => tag[0] === "attestation" && tag[1] === "enclava-tee" && tag[2] === origin);
+}
+
+export function enclavaCoordinateOf(event: NostrEvent): string {
+  const identifiers = event.tags.filter(tag => tag[0] === "d");
+  if (identifiers.length !== 1 || !identifiers[0][1]) throw new Error("Expected exactly one d tag on a 38421 listing");
+  return `38421:${event.pubkey}:${identifiers[0][1]}`;
+}
+
 export function assertCanonicalOrigin(origin: string): void {
   const url = new URL(origin);
   if (url.protocol !== "https:" || url.origin !== origin) throw new TypeError("Expected a canonical HTTPS origin");
 }
 
-export function validatePinIdentity(pin: { origin: string; coordinate: string; releasePubkey: string; imageRepository: string }): void {
+export function validatePinIdentity(pin: { origin: string }): void {
   assertCanonicalOrigin(pin.origin);
-  if (typeof pin.coordinate !== "string" || !/^38421:[0-9a-f]{64}:.+$/.test(pin.coordinate)) throw new TypeError("Invalid Enclava coordinate");
-  if (typeof pin.releasePubkey !== "string" || !HEX_ID.test(pin.releasePubkey)) throw new TypeError("Invalid Enclava releasePubkey");
-  if (typeof pin.imageRepository !== "string" || !REPOSITORY.test(pin.imageRepository)) throw new TypeError("Invalid Enclava imageRepository");
+}
+
+/**
+ * The signed record names its own image. Consumers no longer supply a
+ * repository to compare against: `image` must be a single qualified
+ * `repo@sha256:…` reference whose digest equals `image_digest`, so the two
+ * fields cannot disagree inside one signature.
+ */
+function imageOfRecord(image: unknown, imageDigest: unknown): string {
+  if (typeof imageDigest !== "string" || !DIGEST.test(imageDigest)) {
+    throw new EnclavaPolicyError("The signed release has no lowercase sha256 image_digest");
+  }
+  if (typeof image !== "string" || image.length > 512) {
+    throw new EnclavaPolicyError("The signed release has no image reference");
+  }
+  const at = image.lastIndexOf("@");
+  if (at < 0 || !REPOSITORY.test(image.slice(0, at)) || image.slice(at + 1) !== imageDigest) {
+    throw new EnclavaPolicyError("The signed release image must be repo@image_digest");
+  }
+  return image;
 }
 
 export interface EnclavaListingClaim {
@@ -122,7 +182,7 @@ function strictReleaseRecord(content: string): Record<string, unknown> {
 }
 
 export function verifyEnclavaRelease(
-  release: NostrEvent, expectedId: string, releasePubkey: string, imageRepository: string,
+  release: NostrEvent, expectedId: string, releasePubkey: string,
   now: () => number = Date.now,
 ) {
   const event = verifiedSnapshot(release);
@@ -139,8 +199,7 @@ export function verifyEnclavaRelease(
     throw new EnclavaPolicyError("Unknown release field; verifier policy and deployment pins do not belong in an image release");
   }
   const imageDigest = record.image_digest;
-  if (!REPOSITORY.test(imageRepository) || typeof imageDigest !== "string" || !DIGEST.test(imageDigest) ||
-      record.image !== `${imageRepository}@${imageDigest}`) throw new Error("Unexpected Enclava image digest or repository");
+  imageOfRecord(record.image, imageDigest);
   const expiry = record.not_after;
   if (expiry !== undefined) {
     // Through the last second of year 9999. In particular milliseconds from
@@ -150,7 +209,7 @@ export function verifyEnclavaRelease(
     }
     if (Math.floor(now() / 1000) >= expiry) throw new EnclavaPolicyError("The signed kind-8428 release has expired (not_after)");
   }
-  return { imageDigest, platform: record.platform, notAfter: expiry };
+  return { imageDigest: imageDigest as string, platform: record.platform, notAfter: expiry };
 }
 
 /** The attested digest has no signed release from the pinned signer. */
@@ -193,12 +252,11 @@ export interface ResolvedEnclavaRelease {
 export function resolveEnclavaRelease(input: {
   releases: readonly NostrEvent[];
   releasePubkey: string;
-  imageRepository: string;
   imageDigest: string;
   measurement: string;
   now?: () => number;
 }): ResolvedEnclavaRelease {
-  const { releases, releasePubkey, imageRepository, imageDigest, measurement } = input;
+  const { releases, releasePubkey, imageDigest, measurement } = input;
   const now = input.now ?? Date.now;
   if (!DIGEST.test(imageDigest)) throw new EnclavaPolicyError("The attested image digest is not a lowercase sha256 digest");
   if (!/^[0-9a-f]{96}$/.test(measurement)) throw new EnclavaPolicyError("Invalid SNP measurement selector");
@@ -206,7 +264,7 @@ export function resolveEnclavaRelease(input: {
   for (const event of releases) {
     if (event?.kind !== ENCLAVA_RELEASE_KIND || event.pubkey !== releasePubkey) continue;
     try {
-      const verified = verifyEnclavaRelease(event, event.id, releasePubkey, imageRepository, now);
+      const verified = verifyEnclavaRelease(event, event.id, releasePubkey, now);
       if (verified.imageDigest !== imageDigest) continue;
       const platform = parseEnclavaReleasePlatform(verified.platform);
       if (platform.measurement !== measurement) continue;

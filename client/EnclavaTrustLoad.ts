@@ -10,8 +10,15 @@ import { createNodeEnclavaAppraiser } from "./NodeEnclavaTransport";
 export interface EnclavaTrustSpec {
   /** Omit to use the SDK's packaged verifier; overrides must pin both files. */
   verifier?: { jsPath: string; jsSha256: string; wasmPath: string; wasmSha256: string };
-  /** Pins carry identity only: the signed release supplies the portable platform profile. */
-  pins: Array<Pick<EnclavaProviderPin, "origin" | "coordinate" | "releasePubkey" | "imageRepository" | "ttlMs">>;
+  /** Release signer to admit. Defaults to the SDK's Routstr pubkey. */
+  releasePubkey?: string;
+  /**
+   * Origins this client will route attested traffic to, with optional transport
+   * budgets. Everything else about the node is derived from signed evidence:
+   * the listing supplies its own coordinate, and the signed release supplies
+   * the image repository and platform profile.
+   */
+  pins: Array<Pick<EnclavaProviderPin, "origin" | "ttlMs" | "timeoutMs" | "proofTimeoutMs" | "failureTtlMs" | "ca">>;
 }
 
 function checkFile(path: string, hash: string): void {
@@ -22,6 +29,13 @@ function checkFile(path: string, hash: string): void {
 /** Validate host-supplied configuration without opening files or executing code. */
 export function validateEnclavaTrustSpec(spec: EnclavaTrustSpec): EnclavaTrustSpec {
   if (!Array.isArray(spec?.pins)) throw new TypeError("Expected Enclava pins");
+  let releasePubkey: EnclavaTrustSpec["releasePubkey"];
+  if (spec.releasePubkey !== undefined) {
+    if (typeof spec.releasePubkey !== "string" || !/^[0-9a-f]{64}$/.test(spec.releasePubkey)) {
+      throw new TypeError("Expected a lowercase 32-byte releasePubkey");
+    }
+    releasePubkey = spec.releasePubkey;
+  }
   let verifier: EnclavaTrustSpec["verifier"];
   if (spec.verifier !== undefined) {
     if (!spec.verifier || typeof spec.verifier !== "object") throw new TypeError("Expected an Enclava verifier override");
@@ -30,18 +44,46 @@ export function validateEnclavaTrustSpec(spec: EnclavaTrustSpec): EnclavaTrustSp
     checkFile(wasmPath, wasmSha256);
     verifier = { jsPath, jsSha256, wasmPath, wasmSha256 };
   }
+  const retired = ["coordinate", "releasePubkey", "imageRepository", "policyPath", "policySha256"] as const;
   const origins = new Set<string>();
   const pins = spec.pins.map(pin => {
-    if ("policyPath" in pin || "policySha256" in pin) throw new TypeError("Remove policyPath/policySha256: Enclava pins no longer use local policy files");
-    const { origin, coordinate, releasePubkey, imageRepository, ttlMs } = pin;
-    const identity = { origin, coordinate, releasePubkey, imageRepository };
-    validatePinIdentity(identity);
+    const extra = retired.find(field => field in pin);
+    if (extra) {
+      throw new TypeError(
+        fieldHint(extra),
+      );
+    }
+    const { origin, ttlMs, timeoutMs, proofTimeoutMs, failureTtlMs, ca } = pin;
+    validatePinIdentity({ origin } as Parameters<typeof validatePinIdentity>[0]);
     if (origins.has(origin)) throw new TypeError(`Duplicate Enclava provider pin: ${origin}`);
     origins.add(origin);
-    if (ttlMs !== undefined && (!Number.isSafeInteger(ttlMs) || ttlMs < 0)) throw new TypeError("Expected nonnegative ttlMs");
-    return { ...identity, ...(ttlMs === undefined ? {} : { ttlMs }) };
+    for (const [name, value] of Object.entries({ ttlMs, timeoutMs, proofTimeoutMs, failureTtlMs })) {
+      if (value !== undefined && (!Number.isSafeInteger(value) || value < 0)) throw new TypeError(`Expected nonnegative ${name}`);
+    }
+    return {
+      origin,
+      ...(ttlMs === undefined ? {} : { ttlMs }),
+      ...(timeoutMs === undefined ? {} : { timeoutMs }),
+      ...(proofTimeoutMs === undefined ? {} : { proofTimeoutMs }),
+      ...(failureTtlMs === undefined ? {} : { failureTtlMs }),
+      ...(ca === undefined ? {} : { ca }),
+    };
   });
-  return { ...(verifier && { verifier }), pins };
+  return { ...(verifier && { verifier }), ...(releasePubkey && { releasePubkey }), pins };
+}
+
+/** Retired pin fields are refused rather than dropped: silence would look like acceptance. */
+function fieldHint(field: string): string {
+  if (field === "coordinate") {
+    return "Remove coordinate: a listing's address is inside the signed event (author + d tag)";
+  }
+  if (field === "releasePubkey") {
+    return "Remove releasePubkey from a pin: set releasePubkey on the trust spec, or omit it for the SDK default";
+  }
+  if (field === "imageRepository") {
+    return "Remove imageRepository: the signed kind-8428 release names its own image";
+  }
+  return `Remove ${field}: Enclava pins no longer use local policy files`;
 }
 
 async function verifiedFile(path: string, digest: string) {
@@ -73,4 +115,9 @@ export async function loadEnclavaTrust(input: EnclavaTrustSpec): Promise<Enclava
   const { verifier, pins } = validateEnclavaTrustSpec(input);
   const appraiser = verifier ? await loadVerifierOverride(verifier) : createBundledEnclavaAppraiser();
   return pins.map(identity => ({ ...identity, appraiser }));
+}
+
+/** The release signer a spec admits, or undefined to use the SDK default. */
+export function releasePubkeyOf(spec: EnclavaTrustSpec): string | undefined {
+  return validateEnclavaTrustSpec(spec).releasePubkey;
 }

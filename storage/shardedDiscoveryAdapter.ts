@@ -125,6 +125,7 @@ export const createShardedDiscoveryAdapter = async (
     lastModelPathWhitelistUpdate,
     rawRoutstr21Models,
     lastRoutstr21ModelsUpdate,
+    rawEnclavaTrackedAddresses,
   ] = await Promise.all([
     driver.getItem<Record<string, number>>(
       SDK_STORAGE_KEYS.NOSTR_QUERY_LAST_UPDATE, {}
@@ -155,6 +156,10 @@ export const createShardedDiscoveryAdapter = async (
     driver.getItem<number | null>(
       SDK_STORAGE_KEYS.LAST_ROUTSTR21_MODELS_UPDATE,
       null,
+    ),
+    driver.getItem<Record<string, string[]>>(
+      SDK_STORAGE_KEYS.ENCLAVA_TRACKED_ADDRESSES,
+      {},
     ),
   ]);
 
@@ -255,6 +260,7 @@ export const createShardedDiscoveryAdapter = async (
   let _lastModelPathWhitelistUpdate: number | null = lastModelPathWhitelistUpdate;
   let _routstr21Models: string[] = rawRoutstr21Models;
   let _lastRoutstr21ModelsUpdate: number | null = lastRoutstr21ModelsUpdate;
+  let _enclavaTrackedAddresses: Record<string, string[]> = rawEnclavaTrackedAddresses;
 
   const persistProviderIndex = (): void => {
     void driver.setItem(PROVIDER_INDEX_KEY, [...providerIndex]);
@@ -480,6 +486,27 @@ export const createShardedDiscoveryAdapter = async (
         SDK_STORAGE_KEYS.LAST_ROUTSTR21_MODELS_UPDATE,
         timestamp,
       );
+    },
+
+    // -- Enclava tracked listing addresses (kv) --
+
+    getEnclavaTrackedAddresses: () => _enclavaTrackedAddresses,
+
+    setEnclavaTrackedAddresses: (addresses: Record<string, string[]>) => {
+      _enclavaTrackedAddresses = addresses;
+      // Returned, not fired and forgotten: pruning must be able to confirm the
+      // write landed before it deletes a withdrawal only this map attributes.
+      const write = driver.setItem(
+        SDK_STORAGE_KEYS.ENCLAVA_TRACKED_ADDRESSES,
+        addresses,
+      );
+      write.catch((error) => {
+        console.error(
+          `[sdk discovery] write failed for "${SDK_STORAGE_KEYS.ENCLAVA_TRACKED_ADDRESSES}":`,
+          error,
+        );
+      });
+      return write;
     },
   };
 };

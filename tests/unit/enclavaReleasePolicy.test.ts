@@ -23,9 +23,9 @@ const release = (imageDigest = digest, extras: Record<string, unknown> = {}, cre
 const listing = (origin = "https://one.example", key = nodeKey, tags: string[][] = [nodeTag(origin)], attestation = listingTag(origin)) =>
   finalizeEvent({ kind: 38421, created_at: 1, tags: [["d", "n"], ["u", origin], ...tags, attestation], content: "" }, key);
 
-const pin = { origin: "https://one.example", coordinate: `38421:${getPublicKey(nodeKey)}:n`, releasePubkey, imageRepository };
+const pin = { origin: "https://one.example", coordinate: `38421:${getPublicKey(nodeKey)}:n`, releasePubkey };
 const resolve = (releases: ReturnType<typeof release>[], imageDigest = digest, now?: () => number, measurement = testPlatform.measurement) =>
-  resolveEnclavaRelease({ releases, releasePubkey, imageRepository, imageDigest, measurement, ...(now ? { now } : {}) });
+  resolveEnclavaRelease({ releases, releasePubkey, imageDigest, measurement, ...(now ? { now } : {}) });
 
 describe("listing attestation tag", () => {
   it("accepts exactly the 3-element enclave tag for the selected origin", () => {

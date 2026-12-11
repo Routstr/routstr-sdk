@@ -161,22 +161,27 @@ describe("Enclava client routing on the API-key flow", () => {
     expect(h.wire).not.toHaveBeenCalled();
   });
 
-  it.each(["off", "auto", "required", "exclude"] as const)("direct requests use current mode %s", async mode => {
+  it.each(["off", "auto", "required"] as const)("direct requests use current mode %s", async mode => {
     const h = harness();
     h.client.setEnclavaMode(mode);
     vi.stubGlobal("fetch", vi.fn().mockImplementation(async () => Response.json(PASS)));
-    const fetch = vi.spyOn(h.transport, "fetch");
+    const transportFetch = vi.spyOn(h.transport, "fetch");
     for (const [baseUrl, pinned] of [[A, true], [OPEN, false]] as const) {
       const attempt = h.request({ baseUrl, pinnedProvider: true });
-      if ((mode === "required" && !pinned) || (mode === "exclude" && pinned)) {
-        await expect(attempt).rejects.toMatchObject({ mode, reason: pinned ? "pinned-excluded" : "not-pinned" });
+      if (mode === "required" && !pinned) {
+        await expect(attempt).rejects.toMatchObject({ mode, reason: "not-pinned" });
       } else {
         const response = await attempt;
         expect(response.status).toBe(200);
         await response.finalize?.();
       }
     }
-    if (mode === "off") expect(fetch).not.toHaveBeenCalled();
+    if (mode === "off") expect(transportFetch).not.toHaveBeenCalled();
+  });
+
+  it("rejects exclude: the mode no longer exists", () => {
+    const h = harness();
+    expect(() => h.client.setEnclavaMode("exclude" as never)).toThrow(/Invalid Enclava mode/);
   });
 
   it("selects a TEE node instead of the cheapest ambient node; fails over prewrite to another pin", async () => {
@@ -325,16 +330,16 @@ describe("Enclava client routing on the API-key flow", () => {
     expect(ambient).not.toHaveBeenCalled();
   });
 
-  it.each(["auto", "exclude"] as const)("allows %s without pins and warns only once", async mode => {
+  it("allows auto without a transport, warns only once, and refuses required", async () => {
     const h = harness();
     const warn = vi.fn();
-    const client = new RoutstrClient(h.wallet, h.storage, h.discovery, "min", "apikeys", { logger: { ...logger, warn }, enclava: { mode } });
-    expect(client.getEnclavaMode()).toBe(mode);
-    client.setEnclavaMode(mode);
+    const client = new RoutstrClient(h.wallet, h.storage, h.discovery, "min", "apikeys", { logger: { ...logger, warn }, enclava: { mode: "auto" } });
+    expect(client.getEnclavaMode()).toBe("auto");
+    client.setEnclavaMode("auto");
     expect(warn).toHaveBeenCalledTimes(1);
     expect(await client.primeEnclavaProviders()).toEqual(new Map());
     expect(() => client.setEnclavaMode("required")).toThrow(TypeError);
-    expect(client.getEnclavaMode()).toBe(mode);
+    expect(client.getEnclavaMode()).toBe("auto");
   });
 
   it("attests and uses B in required mode when A is blocked before inference", async () => {

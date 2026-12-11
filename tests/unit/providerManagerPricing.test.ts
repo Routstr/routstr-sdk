@@ -3334,3 +3334,88 @@ describe("ProviderManager", () => {
     });
   });
 });
+
+// ---------------------------------------------------------------------------
+// Ranking admission callbacks
+//
+// `providerEligible` is strictly subtractive, and re-admission is a separate,
+// narrow callback. These pin the contract so a future `required`-mode change
+// cannot quietly turn one into the other.
+// ---------------------------------------------------------------------------
+
+describe("ranking admission callbacks", () => {
+  const A = "https://a.example/";
+  const B = "https://b.example/";
+  const models = () => ({
+    [A]: [makeModel({ id: "m", sats_pricing: { prompt: 1, completion: 1, max_cost: 100 } })],
+    [B]: [makeModel({ id: "m", sats_pricing: { prompt: 2, completion: 2, max_cost: 100 } })],
+  });
+  const ranked = (overrides: Partial<DiscoveryAdapter>, options = {}) =>
+    new ProviderManager(createRegistry({ getCachedModels: models, ...overrides }), undefined as never)
+      .getProviderPriceRankingForModel("m", options).map(entry => entry.baseUrl);
+
+  it("providerEligible removes candidates and never adds one back", () => {
+    // Nothing disabled: a `true` answer is not an admission, it is a no-op.
+    expect(ranked({}, { providerEligible: () => true })).toEqual([A, B]);
+    expect(ranked({}, { providerEligible: base => base === B })).toEqual([B]);
+    expect(ranked({}, { providerEligible: () => false })).toEqual([]);
+  });
+
+  it("a disabled provider stays out even when providerEligible says yes", () => {
+    const discovery = { getDisabledProviders: () => [A] };
+    expect(ranked(discovery)).toEqual([B]);
+    // Subtractive only: `true` cannot resurrect it.
+    expect(ranked(discovery, { providerEligible: () => true })).toEqual([B]);
+    expect(ranked(discovery, { providerEligible: base => base === A })).toEqual([]);
+  });
+
+  it("reAdmitProvider restores only the provider it names", () => {
+    const discovery = { getDisabledProviders: () => [A] };
+    expect(ranked(discovery, { reAdmitProvider: base => base === A })).toEqual([A, B]);
+    expect(ranked(discovery, { reAdmitProvider: () => true })).toEqual([A, B]);
+    expect(ranked(discovery, { reAdmitProvider: () => false })).toEqual([B]);
+  });
+
+  it("a manual disable is never re-admitted, only the review disable list is", () => {
+    const discovery = {
+      getDisabledProviders: () => [A],
+      getManuallyDisabledProviders: () => [A],
+    };
+    expect(ranked(discovery, { reAdmitProvider: () => true })).toEqual([B]);
+  });
+
+  it("reAdmission cannot override providerEligible's subtraction", () => {
+    const discovery = { getDisabledProviders: () => [A] };
+    expect(ranked(discovery, {
+      providerEligible: () => false,
+      reAdmitProvider: () => true,
+    })).toEqual([]);
+  });
+});
+
+describe("findNextBestProvider admission forwarding", () => {
+  const A = "https://a.example/";
+  const B = "https://b.example/";
+  const disabled = () => ({
+    getCachedModels: () => ({
+      [A]: [makeModel({ id: "m", sats_pricing: { prompt: 1, completion: 1, max_cost: 100 } })],
+      [B]: [makeModel({ id: "m", sats_pricing: { prompt: 2, completion: 2, max_cost: 100 } })],
+    }),
+    getCachedMints: () => ({}),
+    getDisabledProviders: () => [B],
+  });
+  const next = (options: object) =>
+    new ProviderManager(createRegistry(disabled()), undefined as never)
+      .findNextBestProvider("m", A, new Set([A]), options);
+
+  it("drops a review-disabled candidate unless the caller hands over re-admission", () => {
+    // Without forwarding, failover cannot see what selection saw.
+    expect(next({})).toBeNull();
+    expect(next({ reAdmitProvider: base => base === B })).toBe(B);
+    expect(next({ reAdmitProvider: () => false })).toBeNull();
+  });
+
+  it("still honors providerEligible as a hard filter", () => {
+    expect(next({ reAdmitProvider: () => true, providerEligible: () => false })).toBeNull();
+  });
+});
