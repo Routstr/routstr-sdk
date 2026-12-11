@@ -213,10 +213,11 @@ export interface RefundResult {
   message?: string;
   requestId?: string;
   /**
-   * True when the refund bailed out before touching the provider, so no
-   * wallet mutation happened: no API key to refund, a refused provider-wallet
-   * guard, or the recent-use guard. Distinct from a refund that reached the
-   * provider and failed. Callers must not treat a skip as a refund attempt —
+   * True when the refund moved nothing at the provider: it bailed out before
+   * asking (no API key to refund, a refused provider-wallet guard, or the
+   * recent-use guard), or the provider only handed back a payout this wallet
+   * already took. Distinct from a refund that reached the provider and failed.
+   * Callers must not treat a skip as a refund attempt —
    * in particular it must not arm or refresh the provider wallet cooldown,
    * which would block the top-up a 402 recovery needs.
    */

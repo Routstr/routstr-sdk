@@ -1293,6 +1293,57 @@ describe("refundApiKey parks the refund token before receiving it", () => {
     expect(ctx.parked()).toEqual(["refund-a"]);
   });
 
+  // The node hands a paid-out key's token out again; the mint then calls it spent.
+  const receiveOnce = () => {
+    let received = 0;
+    return vi.fn<WalletAdapter["receiveToken"]>(async () => {
+      if (received++) throw new Error("Token already spent");
+      return { success: true, amount: 100, unit: "sat" };
+    });
+  };
+
+  it.each([
+    ["two refunds of it overlap", (refund: () => Promise<unknown>) => Promise.all([refund(), refund()])],
+    ["it is refunded again later", async (refund: () => Promise<unknown>) => [await refund(), await refund()]],
+  ])("takes a key's payout in once when %s", async (_, both) => {
+    const receive = receiveOnce();
+    const { refund, parked } = setup(receive);
+
+    const results = (await both(() => refund(NODE_A, "key-a"))) as { success: boolean }[];
+
+    expect(results.map((result) => result.success)).toEqual([true, true]);
+    expect(results[1]).toMatchObject({ skipped: true });
+    expect(receive).toHaveBeenCalledTimes(1);
+    expect(parked()).toEqual([]);
+  });
+
+  it("leaves a parked payout to recovery instead of receiving it again", async () => {
+    const receive = vi.fn<WalletAdapter["receiveToken"]>(async () => {
+      throw new Error("Failed to fetch mint");
+    });
+    const { refund, parked } = setup(receive);
+
+    const results = await Promise.all([refund(NODE_A, "key-a"), refund(NODE_A, "key-a")]);
+
+    expect(results.map((result) => result.success)).toEqual([false, false]);
+    expect(receive).toHaveBeenCalledOnce();
+    expect(parked()).toEqual(["refund-a"]);
+  });
+
+  it("takes in a new payout of a key refunded before", async () => {
+    const receive = vi.fn<WalletAdapter["receiveToken"]>(async () => ({ success: true, amount: 100, unit: "sat" }));
+    const { refund } = setup(receive);
+    let payouts = 0;
+    globalThis.fetch = (async () => new Response(JSON.stringify({ token: `refund-a${++payouts}` }), {
+      status: 200, headers: { "Content-Type": "application/json" },
+    })) as typeof fetch;
+
+    const results = [await refund(NODE_A, "key-a"), await refund(NODE_A, "key-a")];
+
+    expect(results.every((result) => result.success && !result.skipped)).toBe(true);
+    expect(receive.mock.calls.map(([token]) => token)).toEqual(["refund-a1", "refund-a2"]);
+  });
+
   it("keeps both tokens when two refunds fail to receive at the same time", async () => {
     const { storage, refund, parked } = setup(async () => {
       await new Promise((resolve) => setTimeout(resolve, 10));

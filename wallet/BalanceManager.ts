@@ -363,6 +363,8 @@ const providerWalletOperations = new WeakMap<
 interface RefundMarkers {
   pending: Set<string>;
   settlements: Map<string, Promise<unknown>>;
+  /** The payout token this store took for each refunded key, newest last. */
+  taken: Map<string, string>;
 }
 const refundMarkersByStorage = new WeakMap<object, RefundMarkers>();
 
@@ -403,7 +405,7 @@ export class BalanceManager {
   ) {
     this.storageScope = storageIdentity(storageAdapter);
     this.refundMarkers = refundMarkersByStorage.get(this.storageScope) ?? {
-      pending: new Set(), settlements: new Map(),
+      pending: new Set(), settlements: new Map(), taken: new Map(),
     };
     refundMarkersByStorage.set(this.storageScope, this.refundMarkers);
     this.logger = (logger ?? consoleLogger).child("BalanceManager");
@@ -815,10 +817,27 @@ export class BalanceManager {
       }
 
       const refundToken = fetchResult.token;
+      const markerId = refundMarkerId(baseUrl, apiKey);
+      const taken = this.refundMarkers.taken;
+      if (taken.get(markerId) === refundToken) {
+        this.clearApiKeyRefundPending(baseUrl, apiKey);
+        if (this._storedRefundKey(baseUrl, apiKey)) this.storageAdapter.removeApiKey(baseUrl);
+        const parked = this.storageAdapter.getCachedReceiveTokens()
+          .some((entry) => entry.token === refundToken && !entry.received);
+        return {
+          success: !parked,
+          skipped: true,
+          message: parked ? "Refund token kept for recovery" : "Already refunded",
+          requestId: fetchResult.requestId,
+        };
+      }
       this.cashuSpender.cacheReceiveToken(refundToken);
       // The provider has paid out and the token may be the only recoverable
       // value. Do not receive or delete the key until this copy is durable.
       await this.storageAdapter.flush?.();
+      taken.delete(markerId);
+      taken.set(markerId, refundToken);
+      if (taken.size > 100) taken.delete(taken.keys().next().value!);
       // The payout is now ours: the key no longer needs to be quarantined, and
       // a receive failure is handled by the cached-token recovery path.
       this.clearApiKeyRefundPending(baseUrl, apiKey);
