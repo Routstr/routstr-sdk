@@ -258,6 +258,7 @@ describe("funding cancellation boundaries", () => {
 
   it("restarts the actual proactive wrapper for a live newcomer after queued cancellation", async () => {
     const ctx = await setup(); const blocker = await blockedWallet(ctx);
+    ctx.storage.setApiKey(baseUrl, "key");
     const controller = new AbortController();
     const manager = (ctx.client as any).balanceManager;
     vi.spyOn(manager, "getTokenBalance").mockResolvedValue({ amount: 0, reserved: 0, unit: "sat", apiKey: "key", readSeq: 1 });
@@ -284,6 +285,7 @@ describe("funding cancellation boundaries", () => {
 
   it("preserves proactive financial failure results after a started send and caller cancellation", async () => {
     const ctx = await setup(); const entered = gate(); const release = gate();
+    ctx.storage.setApiKey(baseUrl, "key");
     const controller = new AbortController();
     ctx.sendToken.mockImplementationOnce(async () => {
       entered.release(); await release.promise; throw new Error("financial outcome unknown");

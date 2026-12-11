@@ -122,6 +122,10 @@ export interface EnsureBalanceOptions {
   minimumFraction: number;
   shortfallMultiplier?: number;
   signal?: AbortSignal;
+  /** Fund `token` only while it is the key stored for this provider. The
+   *  client's own funding sets this. Without it, a key stored when the call
+   *  starts must still be stored when the deposit is made. */
+  storedKeyOnly?: boolean;
 
   /** Transport policy for this funding operation; defaults to the manager's current mode. Host-only; never derive from request data. */
   mode?: EnclavaMode;
@@ -345,16 +349,16 @@ type ProviderWalletOperation = {
   type: "topup" | "refund";
   /** Last non-skipped completion, even if other calls are still active. */
   lastEndTime?: number;
-  /** Every live same-type caller, shared across managers of this wallet. */
+  /** Every live same-type caller, shared across managers of this wallet or SDK store. */
   activeIds: Set<number>;
 };
 
 /** Monotonic source of provider-wallet call IDs. */
 let nextProviderWalletOperationId = 0;
 
-/** Per-provider wallet mutations (topup / refund) of each wallet */
+/** Per-provider wallet mutations (topup / refund) of each wallet and of each SDK store */
 const providerWalletOperations = new WeakMap<
-  WalletAdapter,
+  object,
   Map<string, ProviderWalletOperation>
 >();
 
@@ -371,14 +375,9 @@ const refundMarkersByStorage = new WeakMap<object, RefundMarkers>();
  */
 export class BalanceManager {
   private cashuSpender: CashuSpender;
-  private get providerWalletOps(): Map<string, ProviderWalletOperation> {
-    let operations = providerWalletOperations.get(this.walletAdapter);
-    if (!operations) {
-      operations = new Map();
-      providerWalletOperations.set(this.walletAdapter, operations);
-    }
-    return operations;
-  }
+  /** The guards this manager shares: its wallet's, and its SDK store's, so a
+   *  manager with another wallet over the same keys waits for them too. */
+  private readonly providerWalletOps: Map<string, ProviderWalletOperation>[];
   /** Cooldown (ms) between opposite operations on the same provider */
   private static readonly PROVIDER_WALLET_COOLDOWN_MS = 10_000;
   /** Providers that have timed out during the current refund cascade. */
@@ -402,6 +401,11 @@ export class BalanceManager {
     private readonly readMode: () => EnclavaMode = () => "off",
   ) {
     this.storageScope = storageIdentity(storageAdapter);
+    this.providerWalletOps = [walletAdapter, this.storageScope].map((scope) => {
+      let operations = providerWalletOperations.get(scope);
+      if (!operations) providerWalletOperations.set(scope, (operations = new Map()));
+      return operations;
+    });
     this.refundMarkers = refundMarkersByStorage.get(this.storageScope) ?? {
       pending: new Set(), settlements: new Map(),
     };
@@ -438,31 +442,28 @@ export class BalanceManager {
     type: "topup" | "refund"
   ): { allowed: boolean; reason?: string } {
     const key = walletEndpointBaseUrl(baseUrl);
-    const existing = this.providerWalletOps.get(key);
-    if (!existing) {
-      return { allowed: true };
-    }
-    if (existing.type === type) {
-      return { allowed: true };
-    }
-    // Opposite type in progress or recently completed
-    if (existing.activeIds.size > 0) {
-      return {
-        allowed: false,
-        reason: `Provider wallet operation locked; ${existing.type} in progress`,
-      };
-    }
-    if (existing.lastEndTime !== undefined) {
-      const elapsed = Date.now() - existing.lastEndTime;
-      if (elapsed < BalanceManager.PROVIDER_WALLET_COOLDOWN_MS) {
+    for (const operations of this.providerWalletOps) {
+      const existing = operations.get(key);
+      if (!existing || existing.type === type) continue;
+      // Opposite type in progress or recently completed
+      if (existing.activeIds.size > 0) {
         return {
           allowed: false,
-          reason: `Provider wallet operation locked; recent ${existing.type} completed ${Math.round(elapsed / 1000)}s ago`,
+          reason: `Provider wallet operation locked; ${existing.type} in progress`,
         };
       }
+      if (existing.lastEndTime !== undefined) {
+        const elapsed = Date.now() - existing.lastEndTime;
+        if (elapsed < BalanceManager.PROVIDER_WALLET_COOLDOWN_MS) {
+          return {
+            allowed: false,
+            reason: `Provider wallet operation locked; recent ${existing.type} completed ${Math.round(elapsed / 1000)}s ago`,
+          };
+        }
+      }
+      // Cooldown expired — clean up stale entry
+      operations.delete(key);
     }
-    // Cooldown expired — clean up stale entry
-    this.providerWalletOps.delete(key);
     return { allowed: true };
   }
 
@@ -472,16 +473,18 @@ export class BalanceManager {
   ): number {
     const id = ++nextProviderWalletOperationId;
     const key = walletEndpointBaseUrl(baseUrl);
-    const existing = this.providerWalletOps.get(key);
-    if (existing?.type === type) {
-      // Keep earlier live callers and any real completion timestamp. A later
-      // no-op must not erase either one's protection.
-      existing.activeIds.add(id);
-    } else {
-      this.providerWalletOps.set(key, {
-        type,
-        activeIds: new Set([id]),
-      });
+    for (const operations of this.providerWalletOps) {
+      const existing = operations.get(key);
+      if (existing?.type === type) {
+        // Keep earlier live callers and any real completion timestamp. A later
+        // no-op must not erase either one's protection.
+        existing.activeIds.add(id);
+      } else {
+        operations.set(key, {
+          type,
+          activeIds: new Set([id]),
+        });
+      }
     }
     return id;
   }
@@ -493,15 +496,17 @@ export class BalanceManager {
     skipped = false
   ): void {
     const key = walletEndpointBaseUrl(baseUrl);
-    const existing = this.providerWalletOps.get(key);
-    if (!existing || existing.type !== type || !existing.activeIds.delete(id)) {
-      return;
-    }
-    // Record every non-skipped completion: later active calls might all skip.
-    // A skip neither starts a new cooldown nor extends an existing one.
-    if (!skipped) existing.lastEndTime = Date.now();
-    if (existing.activeIds.size === 0 && existing.lastEndTime === undefined) {
-      this.providerWalletOps.delete(key);
+    for (const operations of this.providerWalletOps) {
+      const existing = operations.get(key);
+      if (!existing || existing.type !== type || !existing.activeIds.delete(id)) {
+        continue;
+      }
+      // Record every non-skipped completion: later active calls might all skip.
+      // A skip neither starts a new cooldown nor extends an existing one.
+      if (!skipped) existing.lastEndTime = Date.now();
+      if (existing.activeIds.size === 0 && existing.lastEndTime === undefined) {
+        operations.delete(key);
+      }
     }
   }
 
@@ -1232,6 +1237,10 @@ export class BalanceManager {
       (options.shortfallMultiplier ?? 1) <= 0) {
       return { success: false, message: "Invalid balance requirement" };
     }
+    const storedKeyOnly = options.storedKeyOnly || !!this._storedRefundKey(options.baseUrl, options.token);
+    const keyDropped = () => storedKeyOnly && !this._storedRefundKey(options.baseUrl, options.token);
+    const dropped = { success: false, message: "API key is no longer stored for this provider" };
+    if (keyDropped()) return dropped;
     return this._settleTopUp(options.baseUrl, async () => {
       // Hold the settlement barrier across reading, sizing and posting. Mint
       // operations have their own queue; do not re-enter the top-up barrier.
@@ -1253,6 +1262,7 @@ export class BalanceManager {
       );
       const guard = this._canRunProviderWalletOperation(options.baseUrl, "topup");
       if (!guard.allowed) return { success: false, message: guard.reason };
+      if (keyDropped()) return dropped;
       const operationId = this._beginProviderWalletOperation(options.baseUrl, "topup");
       let skipped = false;
       try {

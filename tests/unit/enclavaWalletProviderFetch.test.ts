@@ -93,9 +93,9 @@ describe("wallet provider transport", () => {
     const spender = new CashuSpender(wallet, storage, undefined, manager);
     storage.addXcashuToken(BASE, "cashu-legacy");
     await expect(spender.refundXcashuTokens(MINT)).resolves.toMatchObject([{ success: true }]);
-    // Use an independent wallet to avoid the genuine top-up/refund cooldown.
-    const next = new BalanceManager({ ...wallet }, storage, undefined, undefined, undefined, () => fetchImpl);
-    await expect(next.refundApiKey(REFUND_OPTIONS)).resolves.toMatchObject({ success: true });
+    // Past the genuine top-up/refund cooldown, which every manager over this store shares.
+    vi.setSystemTime(Date.now() + 11_000);
+    await expect(manager.refundApiKey(REFUND_OPTIONS)).resolves.toMatchObject({ success: true });
 
     const calls = fetchImpl.mock.calls;
     expect(calls.map(([url]) => url)).toEqual([
