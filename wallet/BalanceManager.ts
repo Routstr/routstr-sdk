@@ -1999,9 +1999,8 @@ export class BalanceManager {
         }, mode);
         requestId = response.headers.get("x-routstr-request-id") || undefined;
         if (response.ok) {
-          // HTTP success settled the deposit; its unused body must not keep
-          // the socket alive or turn a successful payment into a retry.
-          void response.body?.cancel().catch(() => {});
+          // HTTP success settled the deposit; its body is read below, where
+          // no failure of it can turn the deposit into a retry.
           signal.throwIfAborted();
           return { response, responseBody: undefined };
         }
@@ -2044,6 +2043,7 @@ export class BalanceManager {
         };
       }
 
+      await this._keepTopUpChange(response);
       return { success: true, requestId };
     } catch (error) {
       if (isProviderPrewriteError(error)) throw error;
@@ -2056,6 +2056,33 @@ export class BalanceManager {
         error: "Unknown error occurred during top up request",
       };
     }
+  }
+
+  /** A deposit the node swapped in from a mint it does not trust returns the
+   *  unused Lightning fee reserve as change. It is stored before the top-up
+   *  counts as done, and received into the wallet after. */
+  private async _keepTopUpChange(response: Response): Promise<void> {
+    let change: unknown;
+    try {
+      const body = await withWalletDeadline(10_000, (signal) => readWalletBody(response, signal));
+      change = body.trim() ? JSON.parse(body).change_token : undefined;
+    } catch (error) {
+      this.logger.error("Could not read top-up for its change", error);
+      return;
+    }
+    if (typeof change !== "string" || !change.startsWith("cashu")) return;
+    try {
+      this.cashuSpender.cacheReceiveToken(change);
+      await this.storageAdapter.flush?.();
+    } catch (error) {
+      this.logger.error("Could not store top-up change; receiving it now", error);
+    }
+    void this.cashuSpender.receiveTokenForRecovery(change).then(
+      (received) => {
+        if (!received.success) this.logger.warn(`Top-up change kept for recovery: ${received.message}`);
+      },
+      (error) => this.logger.error("Could not take back top-up change", error),
+    );
   }
 
   /**

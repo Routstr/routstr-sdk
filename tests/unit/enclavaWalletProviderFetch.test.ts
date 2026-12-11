@@ -449,10 +449,13 @@ describe("wallet HTTP deadlines", () => {
     expect(storage.getXcashuTokensForBaseUrl(BASE)).toMatchObject([{ token: TOPUP, topUpPending: true }]);
   });
 
-  it("cancels the unused successful top-up body without waiting for it", async () => {
+  it("reads a successful top-up body for its change, giving up on a stalled one at the deadline", async () => {
+    vi.useFakeTimers();
     const cancel = vi.fn(() => new Promise<void>(() => {}));
     const { manager } = await fixture(async () => new Response(new ReadableStream({ cancel })));
-    await expect(manager.topUp(TOPUP_OPTIONS)).resolves.toMatchObject({ success: true });
+    const topUp = manager.topUp(TOPUP_OPTIONS);
+    await vi.advanceTimersByTimeAsync(10_001);
+    await expect(topUp).resolves.toMatchObject({ success: true });
     expect(cancel).toHaveBeenCalledOnce();
   });
 

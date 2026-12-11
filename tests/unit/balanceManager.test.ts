@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BalanceManager } from "../../wallet/BalanceManager";
+import { CashuSpender } from "../../wallet/CashuSpender";
 import type { StorageAdapter, WalletAdapter } from "../../wallet/interfaces";
 
 const createWallet = (overrides?: Partial<WalletAdapter>): WalletAdapter => ({
@@ -1304,5 +1305,113 @@ describe("refundApiKey parks the refund token before receiving it", () => {
     expect(storage.getApiKey(NODE_A)).toBeNull();
     expect(storage.getApiKey(NODE_B)).toBeNull();
     expect(parked().sort()).toEqual(["refund-a", "refund-b"]);
+  });
+});
+
+describe("topUp takes back the change of a swapped deposit", () => {
+  const MINT = "https://mint.example.com";
+  const NODE = "https://node.example.com/";
+  const originalFetch = globalThis.fetch;
+
+  const changeBody = JSON.stringify({ change_token: "cashuB-change", change_amount: 9, msats: 990_000 });
+
+  const setup = (receiveToken: WalletAdapter["receiveToken"], body: () => BodyInit = () => changeBody) => {
+    let cached: ReturnType<StorageAdapter["getCachedReceiveTokens"]> = [];
+    let stored: string[] = [];
+    const storage: StorageAdapter = {
+      ...createStatefulStorage({ apiKeys: { [NODE]: { key: "key", balance: 0, lastUsed: null } } }),
+      getCachedReceiveTokens: () => cached,
+      setCachedReceiveTokens: (tokens) => {
+        cached = tokens;
+      },
+      // what a flush has written to disk
+      flush: async () => {
+        stored = cached.map((entry) => entry.token);
+      },
+    };
+    const deposit = vi.fn(async () => new Response(body(), { status: 200 }));
+    globalThis.fetch = deposit as unknown as typeof fetch;
+    const receive = vi.fn(receiveToken);
+    const wallet = createWallet({
+      getBalances: async () => ({ [MINT]: 2000 }),
+      getMintUnits: () => ({ [MINT]: "sat" }),
+      receiveToken: receive,
+    });
+    const manager = new BalanceManager(wallet, storage);
+    return {
+      storage,
+      wallet,
+      topUp: () => manager.topUp({ mintUrl: MINT, baseUrl: NODE, amount: 1000 }),
+      deposit,
+      receive,
+      parked: () => cached.map((entry) => entry.token),
+      stored: () => stored,
+    };
+  };
+
+  // a body that arrives a moment after the headers
+  const slowBody = () =>
+    new ReadableStream({
+      start: (controller) => {
+        setTimeout(() => {
+          controller.enqueue(new TextEncoder().encode(changeBody));
+          controller.close();
+        }, 20);
+      },
+    });
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  it("receives the change into the wallet", async () => {
+    const { topUp, receive, parked } = setup(async () => ({ success: true, amount: 9, unit: "sat" }));
+
+    expect((await topUp()).success).toBe(true);
+    await vi.waitFor(() => {
+      expect(receive).toHaveBeenCalledWith("cashuB-change");
+      expect(parked()).toEqual([]);
+    });
+  });
+
+  it("keeps the change for recovery when the mint is down", async () => {
+    const { topUp, receive, parked } = setup(async () => {
+      throw new Error("Failed to fetch mint");
+    });
+
+    expect((await topUp()).success).toBe(true);
+    await vi.waitFor(() => expect(receive).toHaveBeenCalledWith("cashuB-change"));
+    await new Promise((resolve) => setTimeout(resolve));
+    expect(parked()).toEqual(["cashuB-change"]);
+  });
+
+  it("has the change on disk before the top-up counts as done", async () => {
+    const { topUp, stored } = setup(() => new Promise(() => {}), slowBody);
+
+    expect((await topUp()).success).toBe(true);
+    expect(stored()).toEqual(["cashuB-change"]);
+  });
+
+  it("does not deposit again when the body cannot be read", async () => {
+    const broken = () => new ReadableStream({ start: (controller) => controller.error(new Error("socket closed")) });
+    const { topUp, deposit } = setup(async () => ({ success: true, amount: 9, unit: "sat" }), broken);
+
+    expect((await topUp()).success).toBe(true);
+    expect(deposit).toHaveBeenCalledOnce();
+  });
+
+  it("sends the change to the mint once while a recovery sweep runs", async () => {
+    let answer!: (result: Awaited<ReturnType<WalletAdapter["receiveToken"]>>) => void;
+    const { topUp, receive, storage, wallet } = setup(() => new Promise((resolve) => (answer = resolve)));
+    // the client's own spender, beside the one its balance manager made
+    const client = new CashuSpender(wallet, storage);
+
+    expect((await topUp()).success).toBe(true);
+    await vi.waitFor(() => expect(receive).toHaveBeenCalledOnce());
+    const sweep = client.recoverCachedReceiveTokens();
+    answer({ success: true, amount: 9, unit: "sat" });
+    await sweep;
+
+    expect(receive).toHaveBeenCalledOnce();
   });
 });

@@ -25,6 +25,7 @@ import {
 import { BalanceManager } from "./BalanceManager";
 import { persistApiKeyBalance } from "./apiKeyBalance";
 import { getBalanceInSats, isNetworkErrorMessage } from "./tokenUtils";
+import { storageIdentity } from "./storageIdentity";
 import { getTokenMetadata } from "@cashu/cashu-ts";
 
 /**
@@ -60,6 +61,9 @@ type DebugLevel = "DEBUG" | "WARN" | "ERROR";
 type ReceiveResult = Awaited<ReturnType<WalletAdapter["receiveToken"]>>;
 type RecoveryResult = ReceiveResult & { pending?: boolean };
 
+/** Receives in flight, shared by the spenders of one SDK store. */
+const pendingReceivesByStorage = new WeakMap<object, Map<string, Promise<ReceiveResult>>>();
+
 /**
  * CashuSpender manages the spending of Cashu tokens
  */
@@ -87,6 +91,9 @@ export class CashuSpender {
     private readonly readMode?: () => EnclavaMode,
   ) {
     this.logger = (logger ?? consoleLogger).child("CashuSpender");
+    const scope = storageIdentity(storageAdapter);
+    this.pendingReceives = pendingReceivesByStorage.get(scope) ?? new Map();
+    pendingReceivesByStorage.set(scope, this.pendingReceives);
   }
 
   /** Disable failure caching when a durable xcashu record already owns recovery. */
@@ -135,7 +142,7 @@ export class CashuSpender {
     }
   }
 
-  private readonly pendingReceives = new Map<string, Promise<ReceiveResult>>();
+  private readonly pendingReceives: Map<string, Promise<ReceiveResult>>;
 
   private startCachedReceive(token: string): Promise<ReceiveResult> {
     const pending = this.pendingReceives.get(token);
