@@ -903,10 +903,63 @@ function pictureHoldSats(
       return undefined;
     }
   }
-  return (
-    Math.max(1, Number(body.n) || 1, Number(body.variants) || 1) * perPicture +
-    inputs
+  return pictureCount(body) * perPicture + inputs;
+}
+
+function pictureCount(body: Record<string, unknown>): number {
+  return Math.max(1, Number(body.n) || 1, Number(body.variants) || 1);
+}
+
+/** A pinned route prices itself: its sats pricing replaces the model's. */
+function withRoutePricing(model: Model, pathPricing?: ModelPathSatsPricing): Model {
+  if (!pathPricing) return model;
+  const routePricing = Object.fromEntries(
+    Object.entries(pathPricing).filter(([, value]) => value !== undefined)
   );
+  return {
+    ...model,
+    sats_pricing: {
+      ...((model.sats_pricing ?? {}) as unknown as Record<string, unknown>),
+      ...routePricing,
+    },
+  } as unknown as Model;
+}
+
+// Fast mode and US-only inference cost more, at the rates the listing gives.
+function listedUsageMultiplier(model: Model, body: Record<string, unknown>): number {
+  let factor = 1;
+  for (const [field, rates] of Object.entries((model as any).usage_multipliers ?? {})) {
+    const rate = (rates as Record<string, unknown>)?.[String(body[field]).toLowerCase()];
+    if (typeof rate === "number" && rate > 1) factor *= rate;
+  }
+  return factor;
+}
+
+// Searches the node reserves for, per `reserved_web_searches`: a tool's
+// `max_uses`, else the node's default of 8.
+function reservedWebSearches(body: Record<string, unknown>): number {
+  if (!Array.isArray(body.tools)) return 0;
+  let total = 0;
+  for (const tool of body.tools) {
+    const type = tool?.type;
+    if (!(typeof type === "string" && type.startsWith("web_search")) && tool?.name !== "web_search") continue;
+    total += Number.isInteger(tool.max_uses) && tool.max_uses > 0 ? tool.max_uses : 8;
+  }
+  return total;
+}
+
+// Completions past the first: one per `n` or `best_of` choice, for every
+// prompt of a legacy completions batch.
+function extraCompletions(body: Record<string, unknown>): number {
+  let choices = 1;
+  for (const raw of [body.n, body.best_of]) {
+    const value = Math.trunc(Number(raw));
+    if (Number.isFinite(value)) choices = Math.max(choices, value);
+  }
+  const { prompt } = body;
+  const prompts = Array.isArray(prompt) && prompt.length > 0 &&
+    prompt.every((item) => typeof item === "string" || Array.isArray(item)) ? prompt.length : 1;
+  return choices * prompts - 1;
 }
 
 /** Core only checks the `n` descriptor for a default, single-picture request. */
@@ -1775,26 +1828,65 @@ export class ProviderManager {
     baseUrl: string,
     modelId: string
   ): Promise<Model | null> {
-    // Canonicalize so a node listing only the canonical spelling is found
-    // from a provider-native variant id and vice versa. Both spellings on one
-    // node resolve to the canonical entry.
-    modelId = this.canonicalizeModelId(modelId);
-    // Get models for this provider
-    const models = this.discoveryAdapter.getCachedModels()[normalizeBaseUrl(baseUrl)] || [];
-
-    // First try exact or mapped (variant/alias) match
-    const mappedMatch = findModelForId(models, modelId, this.getModelIdMappings());
-    if (mappedMatch) return mappedMatch;
+    const listed = this.getListedModel(baseUrl, modelId);
+    if (listed) return listed;
 
     // Try matching by ID suffix (for backward compatibility with v0.1.x providers)
     const providerInfo = await fetchProviderInfo(this.discoveryAdapter, baseUrl, this.logger);
     if (providerInfo?.version && /^0\.1\./.test(providerInfo.version)) {
-      const suffix = modelId.split("/").pop();
+      const suffix = this.canonicalizeModelId(modelId).split("/").pop();
+      const models = this.discoveryAdapter.getCachedModels()[normalizeBaseUrl(baseUrl)] || [];
       const suffixMatch = models.find((m) => m.id === suffix);
       if (suffixMatch) return suffixMatch;
     }
 
     return null;
+  }
+
+  /** The model's entry in the node's cached listing, without asking the node. */
+  getListedModel(baseUrl: string, modelId: string): Model | null {
+    const models = this.discoveryAdapter.getCachedModels()[normalizeBaseUrl(baseUrl)] || [];
+    // Canonicalize so a node listing only the canonical spelling is found
+    // from a provider-native variant id and vice versa. Both spellings on one
+    // node resolve to the canonical entry.
+    return findModelForId(models, this.canonicalizeModelId(modelId), this.getModelIdMappings()) ?? null;
+  }
+
+  /** A pinned route's price as the node lists it now. */
+  async readRoutePricing(
+    baseUrl: string,
+    modelId: string,
+    selector: string
+  ): Promise<ModelPathSatsPricing | undefined> {
+    const mappings = this.getModelIdMappings();
+    modelId = canonicalizeModelId(modelId, mappings);
+    const policy = modelPathPolicyFor(modelId, this.getModelPathWhitelist(), mappings);
+    const model = this.getListedModel(baseUrl, modelId);
+    if (!policy || !model) return undefined;
+    const paths = await getNodeModelPathsForModel(baseUrl, modelId, {
+      mappings, extraSpellings: [model.id, ...(model.alias_ids ?? [])], force: true,
+    });
+    const resolved = paths && resolveModelPathSelectors(paths, modelId, policy.routes, mappings);
+    const route = canonicalModelPath(selector);
+    const index = resolved?.selectors.findIndex((s) => s !== null && canonicalModelPath(s) === route) ?? -1;
+    return (index >= 0 && resolved!.satsPricing[index]) || undefined;
+  }
+
+  /** Read the node's model listing again, in place of the cached one. */
+  async refreshListing(baseUrl: string): Promise<void> {
+    const base = normalizeBaseUrl(baseUrl);
+    try {
+      const list = await withProviderDeadline(async (signal) => {
+        const response = await fetch(`${base}v1/models`, { credentials: "omit", signal });
+        if (!response.ok) throw new Error(`Failed ${response.status}`);
+        const json = await response.json();
+        return (Array.isArray(json?.data) ? json.data : []) as Model[];
+      }, INFO_FETCH_TIMEOUT_MS);
+      this.discoveryAdapter.setCachedModels({ ...this.discoveryAdapter.getCachedModels(), [base]: list });
+      this.discoveryAdapter.setProviderLastUpdate(base, Date.now());
+    } catch (error) {
+      this.logger.warn(`Could not read the model listing of ${base} again`, error);
+    }
   }
 
   /**
@@ -2277,21 +2369,7 @@ export class ProviderManager {
       if (pathLimits) {
         model = { ...model, ...pathLimits } as Model;
       }
-      if (pathPricing) {
-        const routePricing = Object.fromEntries(
-          Object.entries(pathPricing).filter(([, value]) => value !== undefined)
-        );
-        model = {
-          ...model,
-          sats_pricing: {
-            ...((model.sats_pricing ?? {}) as unknown as Record<
-              string,
-              unknown
-            >),
-            ...routePricing,
-          },
-        } as unknown as Model;
-      }
+      model = withRoutePricing(model, pathPricing);
       const body = requestBody ?? {};
 
       const pictureSats = pictureHoldSats(model, body);
@@ -2422,5 +2500,36 @@ export class ProviderManager {
       const sp = (model as Model)?.sats_pricing as any;
       return sp?.max_cost ?? 50;
     }
+  }
+
+  /**
+   * The most a node may ask for this request, in sats, by its own listing:
+   * - a picture-only model: every picture at its top price;
+   * - otherwise the `max_cost` envelope, plus for each extra completion
+   *   (`n`/`best_of` choices, prompt batches) its `max_completion_cost`
+   *   (or `max_cost`), at the listed `usage_multipliers` rate, plus the web
+   *   searches the node reserves;
+   * times 3, for price moves and rates the listing leaves out.
+   * Undefined when the listing cannot bound it.
+   */
+  getNodeCeilingSats(
+    model: Model,
+    requestBody: Record<string, unknown> = {},
+    pathPricing?: ModelPathSatsPricing
+  ): number | undefined {
+    model = withRoutePricing(model, pathPricing);
+    const sp: any = model.sats_pricing;
+    if (isPictureOnly(model)) {
+      if (pathPricing && !advertisedPictureSats(pathPricing)) return undefined;
+      const hold = pictureHoldSats(model, requestBody);
+      if (hold === undefined) return undefined;
+      return Math.max(hold, pictureCount(requestBody) * sp.image_output) * 3;
+    }
+    if (!(sp?.max_cost > 0) || (pathPricing && pathPricing.max_cost === undefined)) {
+      return undefined;
+    }
+    const searches = reservedWebSearches(requestBody) * (sp.web_search || 0);
+    const answers = sp.max_cost + extraCompletions(requestBody) * (sp.max_completion_cost || sp.max_cost);
+    return (answers * listedUsageMultiplier(model, requestBody) + searches) * 3;
   }
 }

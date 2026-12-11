@@ -634,4 +634,17 @@ describe("runtime model-path policies", () => {
     expect(fetch.mock.calls.every(([url]) => String(url).startsWith(NODE_B))).toBe(true);
     expect(await manager.getModelPathProviderRanking(DEEPSEEK_AUTO_MODEL_ID)).toEqual([]);
   });
+
+  it("reads a pinned route's price as the node lists it now, past the cache", async () => {
+    const node = `${NODE_A}/`;
+    const manager = new ProviderManager(makeDeps({ [node]: [makeModel()] }).discoveryAdapter);
+    const priced = async (completion: number) => {
+      stubPathsFetch({ [NODE_A]: pathsPayload([{ path: DEEPSEEK_SELECTOR, completion }]) });
+      return manager.readRoutePricing(node, DEEPSEEK_AUTO_MODEL_ID, DEEPSEEK_SELECTOR);
+    };
+
+    expect(await priced(1)).toMatchObject({ completion: 1, max_cost: 700 });
+    expect(await priced(5)).toMatchObject({ completion: 5, max_cost: 700 });
+    expect(await manager.readRoutePricing(node, DEEPSEEK_AUTO_MODEL_ID, PPQ_SELECTOR)).toBeUndefined();
+  });
 });
