@@ -840,7 +840,7 @@ export class RoutstrClient {
   }
 
   private _assertModeAllowsProvider(baseUrl: string, mode: EnclavaMode): void {
-    if (mode === "required" && !this.isEnclavaPinned(baseUrl)) throw new EnclavaNotEligibleError(mode, "not-pinned", baseUrl);
+    if (mode === "required" && !this.isEnclavaPinned(baseUrl)) throw new EnclavaNotEligibleError(mode, "no-enclave-claim", baseUrl);
   }
 
   protected async _assertFundingReady(baseUrl: string, mode: EnclavaMode, signal?: AbortSignal): Promise<void> {
