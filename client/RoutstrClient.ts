@@ -2498,6 +2498,28 @@ export class RoutstrClient {
       status === 402 &&
       parsedError.type === CoreErrorType.INSUFFICIENT_QUOTA &&
       parsedError.code === CoreErrorCode.INSUFFICIENT_BALANCE;
+    const askedSats = localWalletShortfall && parsedError.details && parsedError.unit === "msat" &&
+      parsedError.requiredMsats !== undefined ? parsedError.requiredMsats / 1000 : undefined;
+    const routePricing = params.autoModelPath?.satsPricing;
+    const routePriceUnknown = !!this._findModelPathHeader(params.baseHeaders) && !routePricing;
+    const requestBody = (body && typeof body === "object" ? body : {}) as Record<string, unknown>;
+    const ceiling = (pricing = routePricing) => {
+      const listed = selectedModel && this.providerManager.getListedModel(baseUrl, selectedModel.id);
+      return listed ? this.providerManager.getNodeCeilingSats(listed, requestBody, pricing) : undefined;
+    };
+    let ceilingSats = askedSats !== undefined && !routePriceUnknown ? ceiling() : undefined;
+    if (ceilingSats !== undefined && askedSats! > ceilingSats) {
+      const [, freshRoutePricing] = await awaitWithAbort(Promise.all([
+        this.providerManager.refreshListing(baseUrl),
+        params.autoModelPath && selectedModel &&
+          this.providerManager.readRoutePricing(baseUrl, selectedModel.id, params.autoModelPath.selector),
+      ]), params.signal);
+      ceilingSats = Math.max(ceilingSats, ceiling(freshRoutePricing || routePricing) ?? 0);
+    }
+    const overAsk = ceilingSats !== undefined && askedSats! > ceilingSats;
+    const overAskMessage = overAsk
+      ? `Asked ${askedSats} sats, more than the ${ceilingSats!.toFixed(3)} sats its own listing allows for this request`
+      : undefined;
 
     this._log(params.logger,
       "DEBUG",
@@ -2524,7 +2546,7 @@ export class RoutstrClient {
       failures.providerWideExclusions.add(baseUrl);
     }
     const unknownPathError = isUnknownPathError(status, parsedError);
-    const aggregateFailure = upstreamRequestError || requestPayloadTooLarge ||
+    const aggregateFailure = overAsk || upstreamRequestError || requestPayloadTooLarge ||
       status >= 500 ||
       status === 424 || status === 429 || status === -1 ||
       ([401, 402, 403].includes(status) &&
@@ -2532,12 +2554,12 @@ export class RoutstrClient {
     // Keep only diagnostic fields, never raw envelopes containing refund proofs.
     if (aggregateFailure) {
       const message = redactCredentials(
-        parsedError.message ?? (status === -1 ? "Network request failed" : `Upstream returned HTTP ${status}`),
+        overAskMessage ?? parsedError.message ?? (status === -1 ? "Network request failed" : `Upstream returned HTTP ${status}`),
         [params.token]
       );
       // Machine-readable labels are part of the upstream error contract.
       const type = parsedError.type;
-      let code: string | number | undefined = parsedError.code;
+      let code: string | number | undefined = overAsk ? "ask_over_listing" : parsedError.code;
       // Provider envelopes also use numeric codes; the wallet parser only
       // recognizes strings, but diagnostics should preserve either format.
       if (code === undefined && responseBody) {
@@ -2708,12 +2730,16 @@ export class RoutstrClient {
           `[RoutstrClient] _handleErrorResponse: Skipping topup for unrecognized/provider 402 from ${baseUrl} (type=${parsedError.type ?? "unknown"}, code=${parsedError.code ?? "unknown"})`
         );
         tryNextProvider = true;
+      } else if (overAsk) {
+        this._log(params.logger,
+          "WARN",
+          `[RoutstrClient] _handleErrorResponse: ${baseUrl}: ${overAskMessage}; skipping it`
+        );
+        tryNextProvider = true;
       } else {
         // The node's current admission price supersedes a cached model estimate.
         // Only structured msat amounts authorize this override (not legacy prose).
-        const requiredSats = parsedError.details && parsedError.unit === "msat" &&
-          parsedError.requiredMsats !== undefined
-          ? parsedError.requiredMsats / 1000 : params.requiredSats;
+        const requiredSats = askedSats ?? params.requiredSats;
         params = { ...params, requiredSats };
         let balanceValidated = false;
         let balanceSufficient = false;
@@ -3179,7 +3205,7 @@ export class RoutstrClient {
       !upstreamRequestError &&
       !requestPayloadTooLarge &&
       !unknownPathError &&
-      !localWalletShortfall
+      (!localWalletShortfall || overAsk)
     ) {
       if (status === -1 && !prewriteError) {
         this.providerManager.markFailed(baseUrl, failReason, undefined, undefined, true);

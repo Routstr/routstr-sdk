@@ -1,5 +1,6 @@
 import { createMemoryRequestLifecycleDriver } from "../../storage/requestLifecycle";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ProviderManager } from "../../client/ProviderManager";
 import { RoutstrClient } from "../../client/RoutstrClient";
 import { ProviderTopUpUnresolvedError } from "../../wallet/BalanceManager";
 import { FailoverError, InsufficientBalanceError } from "../../core/errors";
@@ -108,7 +109,11 @@ function createClient(nextProvider: string | null = null) {
     getFailedProviders: () => new Set([BASE_URL]),
     findNextBestProvider: vi.fn(() => nextProvider),
     getModelForProvider: vi.fn(async () => model),
+    getListedModel: vi.fn((): Model | null => model),
+    refreshListing: vi.fn(async () => {}),
+    readRoutePricing: vi.fn(async (): Promise<Record<string, number> | undefined> => undefined),
     getRequiredSatsForModel: vi.fn(() => 5),
+    getNodeCeilingSats: ProviderManager.prototype.getNodeCeilingSats,
   } as any;
   const client = new RoutstrClient(
     createWallet(),
@@ -278,6 +283,92 @@ describe("RoutstrClient 402 top-up validation", () => {
       name: "InsufficientBalanceError", required: 28.989, available: 21,
       parsedError: { pricing: structuredDetails.pricing, requestId: "node-id" },
     });
+  });
+
+  // A key with no sats left, a top-up that lands, and a retry that answers.
+  const fundable = (client: RoutstrClient) => {
+    vi.spyOn(client.getBalanceManager(), "getTokenBalance").mockResolvedValue({
+      amount: 0, reserved: 0, unit: "msat", apiKey: API_KEY,
+    });
+    vi.spyOn(client as any, "_makeRequest").mockResolvedValue(Response.json({}));
+    return vi.spyOn(client.getBalanceManager() as any, "_topUpImpl").mockResolvedValue({
+      success: true, message: "ok",
+    });
+  };
+  const asking = (sats: number) =>
+    JSON.stringify({ error: { ...structuredError, details: { ...structuredDetails, required_msats: sats * 1000 } } });
+  const priced = (satsPricing: Record<string, number>) =>
+    ({ ...model, sats_pricing: { ...model.sats_pricing, ...satsPricing } }) as Model;
+
+  it("gives no top-up to a node asking more than its own listing allows, and says so", async () => {
+    const { client, providerManager } = createClient();
+    const topUp = fundable(client);
+
+    const response: Response = await handle402(client, asking(5_000));
+
+    expect(topUp).not.toHaveBeenCalled();
+    expect(providerManager.refreshListing).toHaveBeenCalledWith(BASE_URL);
+    expect(providerManager.markFailed).toHaveBeenCalledWith(
+      BASE_URL, expect.any(String), model.id, undefined
+    );
+    expect(response.status).toBe(502);
+    expect((await response.json()).error.errors).toEqual([expect.objectContaining({
+      status: 402, code: "ask_over_listing",
+      message: "Asked 5000 sats, more than the 300.000 sats its own listing allows for this request",
+    })]);
+  });
+
+  it("pays a node whose listing rose since it was cached", async () => {
+    const { client, providerManager } = createClient();
+    const topUp = fundable(client);
+    providerManager.refreshListing.mockImplementation(async () => {
+      providerManager.getListedModel.mockReturnValue(priced({ max_cost: 2_000 }));
+    });
+
+    await handle402(client, asking(5_000));
+
+    expect(topUp).toHaveBeenCalledWith(expect.objectContaining({ amount: 5_000 * 1.4 }));
+  });
+
+  it("pays a pinned route whose price rose since it was cached", async () => {
+    const { client, providerManager } = createClient();
+    const topUp = fundable(client);
+    providerManager.readRoutePricing.mockResolvedValue({ max_cost: 2_000 });
+
+    await (client as any)._handleErrorResponse(
+      { ...params, autoModelPath: { selector: "url=https%3A%2F%2Fup.example&model-id=gpt-test", satsPricing: { max_cost: 100 } } },
+      API_KEY, 402, "req-402", asking(5_000), 0
+    );
+
+    expect(providerManager.readRoutePricing).toHaveBeenCalledWith(BASE_URL, model.id, expect.any(String));
+    expect(topUp).toHaveBeenCalledWith(expect.objectContaining({ amount: 5_000 * 1.4 }));
+  });
+
+  it("keeps the bound when the fresh listing drops the model", async () => {
+    const { client, providerManager } = createClient();
+    const topUp = fundable(client);
+    providerManager.refreshListing.mockImplementation(async () => {
+      providerManager.getListedModel.mockReturnValue(null);
+    });
+
+    await handle402(client, asking(5_000));
+
+    expect(topUp).not.toHaveBeenCalled();
+  });
+
+  it("tops up an ask the request's own room covers without reading the listing again", async () => {
+    const { client, providerManager } = createClient();
+    const topUp = fundable(client);
+    providerManager.getListedModel.mockReturnValue(priced({ max_completion_cost: 80 }));
+
+    await (client as any)._handleErrorResponse(
+      { ...params, body: { ...params.body, n: 5 } },
+      API_KEY, 402, "req-402", asking(900), 0
+    );
+
+    expect(topUp).toHaveBeenCalledWith(expect.objectContaining({ amount: 900 * 1.4 }));
+    expect(providerManager.refreshListing).not.toHaveBeenCalled();
+    expect(providerManager.getModelForProvider).not.toHaveBeenCalled();
   });
 
   it("never tops up less than the minimum deposit", async () => {
@@ -722,4 +813,37 @@ describe("RoutstrClient 402 top-up validation", () => {
     expect(providerManager.getModelPathProviderRanking.mock.calls[1][1].excludeBaseUrls.has(next)).toBe(true);
   });
 
+});
+
+describe("the most a node's own listing allows for a request", () => {
+  const ceiling = (
+    satsPricing: Record<string, number>,
+    body: Record<string, unknown> = {},
+    extra: Record<string, unknown> = {},
+    route?: Record<string, number>,
+  ) => ProviderManager.prototype.getNodeCeilingSats(
+    { ...model, ...extra, sats_pricing: satsPricing } as unknown as Model, body, route as any
+  );
+
+  it.each([
+    ["the envelope, with 3x room", { max_cost: 100 }, {}, {}, 300],
+    ["each extra choice at its completion budget", { max_cost: 100, max_completion_cost: 10 }, { n: 4 }, {}, 390],
+    ["each extra choice as a whole answer when no budget is listed", { max_cost: 100 }, { best_of: 4 }, {}, 1_200],
+    ["the listed rate for fast inference", { max_cost: 100 }, { speed: "fast" }, { usage_multipliers: { speed: { fast: 2 } } }, 600],
+    ["the web searches the node reserves", { max_cost: 100, web_search: 5 }, { tools: [{ type: "web_search", max_uses: 2 }] }, {}, 330],
+    ["each choice for every prompt of a completions batch", { max_cost: 100, max_completion_cost: 10 }, { n: 2, prompt: ["a", "b"] }, {}, 390],
+    ["a prompt of token ids as one prompt", { max_cost: 100, max_completion_cost: 10 }, { prompt: [1, 2, 3] }, {}, 300],
+    ["every picture at its top price", { image_output: 50 }, { n: 2 }, { architecture: { output_modalities: ["image"] } }, 300],
+  ])("counts %s", (_, pricing, body, extra, expected) => {
+    expect(ceiling(pricing, body, extra)).toBeCloseTo(expected);
+  });
+
+  it.each([
+    ["a listing without max_cost", ceiling({ prompt: 1 })],
+    ["a pinned route without its own price", ceiling({ max_cost: 100 }, {}, {}, { prompt: 1 })],
+    ["a pinned picture route without its own picture price",
+      ceiling({ image_output: 50 }, {}, { architecture: { output_modalities: ["image"] } }, { prompt: 1 })],
+  ])("cannot bound %s", (_, bound) => {
+    expect(bound).toBeUndefined();
+  });
 });
