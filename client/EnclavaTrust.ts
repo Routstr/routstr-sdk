@@ -2,14 +2,18 @@ export type EnclavaMode = "off" | "auto" | "required";
 
 import type { ProviderFetch } from "./ProviderFetch";
 
-/** Pin lookup, readiness and fetch selection receive canonical URL origins (no path or trailing slash). */
+/** Coverage, readiness and fetch selection receive canonical URL origins (no path or trailing slash). */
 export interface EnclavaTransport {
-  /** Origins this transport covers: configured pins, or every origin that publishes an enclave claim. */
+  /**
+   * Origins this transport covers: an explicit pin list if one was given, or
+   * every origin that publishes an enclave claim. Pins are optional narrowing,
+   * never the source of a node's identity.
+   */
   pinnedOrigins(): readonly string[];
   /**
    * Whether this origin may be appraised at all. Never "is it in a config
-   * list": a node's identity is the listing it signs, so an unpinned transport
-   * answers from the discovered claim.
+   * list": a node's identity is the listing it signs, so a transport with no
+   * pin list answers from the discovered claim.
    */
   isPinned(origin: string): boolean;
   /**

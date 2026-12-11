@@ -51,6 +51,41 @@ a breaking change to `EnclavaTrustSpec`; the daemon side follows in
   `imageRepository`, `policyPath` and `policySha256` by name. Silently dropping
   one would change what "approved" means.
 
+### A cold origin primes on the release that can authorize, not on any kind-8428
+
+- **A legacy v1 release no longer suppresses priming.** `assertReady` decided
+  whether to prime from "the signer has *some* kind-8428". A store holding only a
+  `routstr.enclava-image-release.v1` record satisfied that check, the prime that
+  would have fetched the current v2 release never ran, and the first request
+  failed with "No signed kind-8428 release … matches the attested image digest",
+  blaming the image for a stale store. `ModelManager.hasEnclavaReleases` is
+  replaced by `hasAuthorizableEnclavaRelease`, which accepts only an unexpired
+  v2 record with a valid platform profile.
+- **Priming is once per origin per transport.** The first request to an origin
+  primes it, concurrent requests share that prime, and a successful
+  `transport.prime()` counts as the cold prime for every origin it covered. A
+  release published for a newer image is therefore picked up on the first
+  request without trusting the store alone.
+- **The two release failures are distinguishable.** When no stored record from
+  the release signer could authorize any proof, resolution and readiness fail
+  with `ENCLAVA_RELEASE_UNAUTHORIZABLE`. When a valid release exists but names a
+  different image digest or measurement, the failure stays
+  `ENCLAVA_RELEASE_NOT_FOUND`. `EnclavaProviderPrewriteError.code` gains
+  `ENCLAVA_RELEASE_UNAUTHORIZABLE`, and `isEnclavaPolicyError` recognizes it.
+
+### `"not-pinned"` becomes `"no-enclave-claim"`
+
+- **The wire reason is renamed.** `EnclavaNotEligibleReason` no longer contains
+  `"not-pinned"`; an origin refused under `required` because it publishes no
+  enclave claim reports `"no-enclave-claim"`. Provider pins are optional
+  narrowing, so "not pinned" named a configuration that no longer exists.
+  Consumers switching on the string must update.
+- **`isEnclavaPinned()` keeps its name.** It answers "does this transport cover
+  the origin" — true for an explicit pin as well as for a published claim — and
+  renaming a public client method in a patch release would break callers for no
+  semantic gain. The doc comment now says so, and release signer wording
+  replaces "pinned signer" in release errors and docs.
+
 ## 0.6.2
 
 ### A pinned model path reserves against that route's own limits

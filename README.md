@@ -130,8 +130,10 @@ Use `client.getEnclavaMode()` to read the mode and `client.setEnclavaMode(mode)`
 to switch it without network I/O. An operation keeps the mode it starts with
 through dispatch, failover, and any top-ups it has already queued. A switch
 only affects later operations. `client.isEnclavaPinned(baseUrl)` reports whether
-this origin publishes an enclave claim (or is pinned explicitly), not whether
-its appraisal passed.
+this transport covers the origin — it publishes an enclave claim, or is named in
+an explicit pin list — not whether its appraisal passed. The name predates the
+removal of provider pins; a `required` refusal for an uncovered origin carries
+reason `no-enclave-claim` (there is no pin list left to check).
 
 Mode governs routing, not whether money can be recovered. For example, a
 `required` client can still refund existing balances at origins that publish no
@@ -354,14 +356,14 @@ Each relay has a budget of 24 pages and 10 seconds per prime. A partial scan
 retains verified records and is retried from the newest page on the next prime.
 A budget limit, saturated timestamp or relay withholding history can still leave
 an older approval undiscovered. Request-time selection checks all stored releases
-from the pinned signer without a 50-record cutoff and fails closed on a miss.
+from the release signer without a 50-record cutoff and fails closed on a miss.
 
 **Verification.** The bundled v0.1.22 verifier checks the org/app identity and verifies descriptor signatures under the **operator-listed keyring**. Independently, the **team-approved platform signer**, image digest, platform facts, and the SDK’s mandatory checks still have to match. A node cannot authorize a different image, sidecar or platform signer by putting it in a listing. One archived production capture passed all 27 WASM checks when replayed at its capture time. Two-node and transport tests use synthetic signed events; this is not a live attestation of either node.
 
 **Release selection.** Before sending a sensitive request, read the image digest
 from `workload_artifacts_json.descriptor_payload.image_digest` and the 48-byte
 launch measurement from the binary `snp_report`. These are **unverified lookup
-hints**, not trusted expectations. Among the pinned signer's stored, non-expired
+hints**, not trusted expectations. Among the release signer's stored, non-expired
 approvals for that repository and **both** values, select the newest (lowest
 event ID breaks a tie). Two measurements for the same image can have distinct
 approvals. No match means no write; resolution itself never contacts relays.
@@ -383,6 +385,17 @@ when the release is resolved for a request and again immediately before the paid
 write. `policy_sha256` hashes the exact **effective** policy bytes (including
 the lossless u64 mask), not the `8428` content. Retain the listing, release and
 SDK version to reproduce it.
+
+**Cold priming.** A transport with no pin list primes an origin once, on its
+first request, and remembers that it did. Readiness no longer infers "priming
+ran" from the presence of *any* kind-`8428`: only an unexpired
+`routstr.enclava-image-release.v2` can authorize a proof, so a store holding
+just a legacy v1 record primes again instead of skipping the fetch that would
+obtain v2. When nothing the release signer published could authorize a proof,
+readiness fails with code `ENCLAVA_RELEASE_UNAUTHORIZABLE`; a valid release that
+merely names a different image or measurement fails at resolution with
+`ENCLAVA_RELEASE_NOT_FOUND`. The two are deliberately distinguishable: one is
+about the evidence the client holds, the other about the image the node runs.
 
 ## Exponential model cooldowns
 

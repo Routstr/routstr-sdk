@@ -111,8 +111,17 @@ describe("Enclava discovery/client identity", () => {
     const expired = release(digest, releaseSigner, now, { not_after: now });
     const { manager } = await setup([wrongSigner, expired, announce(), review(author)]);
     expect(checkEnclavaPinIdentity(manager, origin, signer)).toEqual({ ok: true, origin, listingId: announce().id });
-    expect(() => resolveEnclavaRelease({ releases: [wrongSigner, expired], releasePubkey: signer,
-      imageDigest: digest, measurement: testPlatform.measurement })).toThrow(/No signed kind-8428 release/);
+    // Neither can be selected, and the failure says *which* failure it is:
+    // nothing stored could authorize a proof, rather than "no release matches
+    // the attested digest" (which would blame the image).
+    const error = (() => {
+      try {
+        resolveEnclavaRelease({ releases: [wrongSigner, expired], releasePubkey: signer,
+          imageDigest: digest, measurement: testPlatform.measurement });
+      } catch (cause) { return cause; }
+    })();
+    expect(error).toMatchObject({ code: "ENCLAVA_RELEASE_UNAUTHORIZABLE" });
+    expect((error as Error).message).toMatch(/cannot authorize a proof/);
     expect(relay.queries).toEqual([]);
   });
 
@@ -140,7 +149,7 @@ describe("Enclava discovery/client identity", () => {
     // only be found that way).
     expect(relay.queries.map(q => q.kinds?.[0]).slice(0, 3)).toEqual([38421, 38425, 8428]);
     expect(relay.queries.filter(q => q.kinds?.[0] === 8428)).toHaveLength(1);
-    // Priming fetches the pinned signer's recent releases, not one referenced id.
+    // Priming fetches the release signer's recent releases, not one referenced id.
     const releaseQuery = relay.queries.find(q => q.kinds?.[0] === 8428)!;
     expect(releaseQuery).toMatchObject({ authors: [signer], limit: 50 });
     expect(releaseQuery).not.toHaveProperty("ids");
@@ -204,7 +213,7 @@ describe("Enclava discovery/client identity", () => {
     const stored = () => manager.readEnclavaIdentity(origin, signer).releases;
     const resolveStored = () => resolveEnclavaRelease({ releases: stored(), releasePubkey: signer,
       imageDigest: digest, measurement: testPlatform.measurement });
-    expect(resolveStored).toThrow(/No signed kind-8428 release/);
+    expect(resolveStored).toThrow(/cannot authorize a proof/);
     const later = release(digest, releaseSigner, now + 1);
     eventStore.add(later);
     expect(resolveStored().event.id).toBe(later.id);
@@ -261,14 +270,14 @@ describe("Enclava discovery/client identity", () => {
     await expect(transport.assertReady(origin, "auto")).rejects.toMatchObject({ code: "ENCLAVA_IDENTITY_UNAVAILABLE" });
   });
 
-  it("a release from an unpinned signer is never selected, even for the pinned digest", async () => {
+  it("a release from a foreign signer is never selected, even for the attested digest", async () => {
     const untrusted = release(digest, other);
     const { transport, manager } = await setup([untrusted, announce(), review(author)]);
     // Readiness knows no digest and does not verify releases.
     await expect(transport.assertReady(origin, "auto")).resolves.toBeUndefined();
     const releases = manager.readEnclavaIdentity(origin, signer).releases;
     expect(() => resolveEnclavaRelease({ releases: [...releases, untrusted], releasePubkey: signer,
-      imageDigest: digest, measurement: testPlatform.measurement })).toThrow(/No signed kind-8428 release/);
+      imageDigest: digest, measurement: testPlatform.measurement })).toThrow(/cannot authorize a proof/);
     expect(relay.queries).toEqual([]);
   });
 
@@ -309,7 +318,7 @@ describe("Enclava discovery/client identity", () => {
     // its own claim and the team-signed release decides whether the live proof
     // is acceptable. A node that publishes no claim is not an enclave at all,
     // which is what keeps `auto` routing plain providers normally.
-    const { manager, discovery } = await setup([announce(), review(author)], false);
+    const { manager, discovery } = await setup([announce(), review(author), release()], false);
     const unpinned = createEnclavaTransport({ pins: [], modelManager: manager, discoveryAdapter: discovery });
     discovery.setBaseUrlsList([`${origin}/`, "https://other.example/"]);
     expect(unpinned.pinnedOrigins()).toEqual([origin]);
@@ -405,7 +414,7 @@ describe("coverage, readiness and dispatch agree", () => {
   it("keeps registration working when the directory also lists an http provider", async () => {
     // `originFor` accepts http, but appraisal is TLS-bound. An unrelated onion
     // or loopback entry used to abort transport construction.
-    const { manager, discovery } = await setup([announce(), review(author)], false);
+    const { manager, discovery } = await setup([announce(), review(author), release()], false);
     discovery.setBaseUrlsList([`${origin}/`, "http://localhost:8080/", "http://abc.onion/"]);
     const unpinned = createEnclavaTransport({ pins: [], modelManager: manager, discoveryAdapter: discovery });
     expect(unpinned.pinnedOrigins()).toEqual([origin]);
@@ -426,5 +435,65 @@ describe("coverage, readiness and dispatch agree", () => {
     expect(relay.queries.map(query => query.kinds?.[0])).toContain(8428);
     expect(manager.readEnclavaIdentity(origin, signer, "attested").releases.map(event => event.id))
       .toContain(signedRelease.id);
+  });
+
+  it("does not let a legacy v1-only release store suppress the prime that fetches v2", async () => {
+    // The live failure: a store holding only a v1 kind-8428 satisfied "the
+    // signer has a release", so readiness skipped its one prime, the v2 release
+    // was never fetched, and the first paid request failed with "no signed
+    // release matches the attested digest" — blaming the image for a stale
+    // store. Readiness must gate on a release that could actually authorize.
+    const legacy = finalizeEvent({ kind: 8428, created_at: now, tags: [],
+      content: enclavaReleaseContent(`${imageRepository}@${digest}`, digest,
+        { schema: "routstr.enclava-image-release.v1", platform: undefined }),
+    }, releaseSigner);
+    const { manager, discovery, eventStore } = await setup([legacy, announce(), review(author)], false);
+    const unpinned = createEnclavaTransport({ pins: [], modelManager: manager, discoveryAdapter: discovery });
+    discovery.setBaseUrlsList([`${origin}/`]);
+    expect(manager.hasAuthorizableEnclavaRelease(signer)).toBe(false);
+    const current = release();
+    relay.events.push(current);
+    await expect(unpinned.assertReady(origin, "required")).resolves.toBeUndefined();
+    expect(relay.queries.map(query => query.kinds?.[0])).toContain(8428);
+    expect(manager.hasAuthorizableEnclavaRelease(signer)).toBe(true);
+    // And the record that was fetched is the one that authorizes this proof.
+    expect(eventStore.getTimeline({ ids: [current.id] })).toHaveLength(1);
+    expect(() => resolveEnclavaRelease({
+      releases: manager.readEnclavaIdentity(origin, signer, "attested").releases, releasePubkey: signer,
+      imageDigest: digest, measurement: testPlatform.measurement,
+    })).not.toThrow();
+  });
+
+  it("primes a cold origin once, then answers the next request from the store", async () => {
+    // One prime per origin per transport is the contract: a warm store must not
+    // re-query relays on every request, and a cold one must query exactly once.
+    const { manager, discovery } = await setup([announce(), review(author)], false);
+    const unpinned = createEnclavaTransport({ pins: [], modelManager: manager, discoveryAdapter: discovery });
+    discovery.setBaseUrlsList([`${origin}/`]);
+    relay.events.push(release());
+    await expect(unpinned.assertReady(origin, "required")).resolves.toBeUndefined();
+    const coldQueries = relay.queries.length;
+    expect(coldQueries).toBeGreaterThan(0);
+    const releaseQueries = () => relay.queries.filter(query => query.kinds?.includes(8428)).length;
+    const afterCold = releaseQueries();
+    expect(afterCold).toBeGreaterThan(0);
+    await expect(unpinned.assertReady(origin, "required")).resolves.toBeUndefined();
+    expect(relay.queries.filter(query => query.kinds?.includes(8428))).toHaveLength(afterCold);
+    expect(relay.queries).toHaveLength(coldQueries);
+  });
+
+  it("names an unusable release store instead of the attested digest", async () => {
+    // Nothing the signer published can authorize a proof. Saying "no release
+    // matches this digest" would send an operator chasing an image build.
+    const legacy = finalizeEvent({ kind: 8428, created_at: now, tags: [],
+      content: enclavaReleaseContent(`${imageRepository}@${digest}`, digest,
+        { schema: "routstr.enclava-image-release.v1", platform: undefined }),
+    }, releaseSigner);
+    const { manager, discovery } = await setup([legacy, announce(), review(author)], false);
+    const unpinned = createEnclavaTransport({ pins: [], modelManager: manager, discoveryAdapter: discovery });
+    discovery.setBaseUrlsList([`${origin}/`]);
+    await expect(unpinned.assertReady(origin, "required")).rejects.toMatchObject({
+      code: "ENCLAVA_RELEASE_UNAUTHORIZABLE", message: expect.stringMatching(/cannot authorize a proof/),
+    });
   });
 });

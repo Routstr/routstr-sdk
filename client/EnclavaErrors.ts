@@ -6,7 +6,7 @@ import type { EnclavaMode } from "./EnclavaTrust";
 export class EnclavaProviderPrewriteError extends ProviderPrewriteError {
   constructor(
     readonly code: "ENCLAVA_IDENTITY_UNAVAILABLE" | "ENCLAVA_IDENTITY_MISMATCH" |
-      "ENCLAVA_POLICY_MISMATCH" | "ENCLAVA_CHANNEL_UNVERIFIED",
+      "ENCLAVA_POLICY_MISMATCH" | "ENCLAVA_CHANNEL_UNVERIFIED" | "ENCLAVA_RELEASE_UNAUTHORIZABLE",
     message: string,
     cause?: unknown,
   ) {

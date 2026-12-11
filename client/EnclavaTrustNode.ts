@@ -71,7 +71,10 @@ export function checkEnclavaPinListing(
   try {
     return { ok: true, origin, listingId: readListing(modelManager, origin, releasePubkey, policy).announcementId };
   } catch (error) {
-    const code = isEnclavaPrewriteError(error) && error.code !== "ENCLAVA_CHANNEL_UNVERIFIED"
+    // Listing checks never raise the release-authorization code; the identity
+    // vocabulary here is the narrower one callers switch on.
+    const code = isEnclavaPrewriteError(error) && error.code !== "ENCLAVA_CHANNEL_UNVERIFIED" &&
+        error.code !== "ENCLAVA_RELEASE_UNAUTHORIZABLE"
       ? error.code : "ENCLAVA_IDENTITY_UNAVAILABLE";
     return { ok: false, origin, code, reason: error instanceof Error ? error.message : String(error) };
   }
@@ -149,6 +152,23 @@ export function createEnclavaTransport({ pins = [], modelManager, discoveryAdapt
    */
   const providers = new Map<string, Map<EnclavaAdmissionPolicy, EnclavaEntry>>();
   const overrides = new Map<string, EnclavaProviderPin>();
+  // Cold priming is once per origin per transport, tracked here rather than
+  // inferred from the store. Inferring it from "the signer has some release"
+  // is what let a legacy v1-only store skip the one prime that would fetch the
+  // v2 release. Origin, not policy: both policies load the same evidence.
+  const primedOrigins = new Set<string>();
+  const primingOrigins = new Map<string, Promise<void>>();
+  const primeOnce = (origin: string, entry: EnclavaEntry): Promise<void> => {
+    // Concurrent requests to a cold origin share one prime. Without this, the
+    // first burst would issue the same relay queries several times over.
+    const inFlight = primingOrigins.get(origin);
+    if (inFlight) return inFlight;
+    const attempt = entry.prime(false)
+      .then(() => { primedOrigins.add(origin); })
+      .finally(() => { primingOrigins.delete(origin); });
+    primingOrigins.set(origin, attempt);
+    return attempt;
+  };
   const isRegistered = (origin: string) => discoveryAdapter.getBaseUrlsList().some(base => originFor(base) === origin);
   for (const pin of pins) {
     const { origin } = pin;
@@ -297,29 +317,33 @@ export function createEnclavaTransport({ pins = [], modelManager, discoveryAdapt
         throw new ProviderPrewriteError("No TEE provider discovered for this request");
       }
       // Readiness is the admitted listing; release resolution stays a request
-      // time decision (readiness knows no digest). What must not happen is an
-      // unpinned cold start that never loads the signer's releases: bootstrap
-      // can populate listings and reviews without any kind-8428, and a listing
-      // alone then fails appraisal for want of a matching release. So a missing
-      // listing *or* a missing release store triggers the one-off prime. A
-      // pinned origin keeps its startup priming, which covers both.
-      const missingEvidence = (): boolean => {
-        let hasListing = true;
-        try { entry.readListing(); } catch { hasListing = false; }
-        return !hasListing || !modelManager.hasEnclavaReleases(signer);
-      };
+      // time decision (readiness knows no digest). What must not happen is a
+      // cold start that never loads the signer's releases: bootstrap can
+      // populate listings and reviews without any kind-8428, and a listing
+      // alone then fails appraisal for want of a matching release. So every
+      // origin is primed once, on its first request. A store that already
+      // holds *a* release is not evidence that priming ran: only a v2 record
+      // can authorize a proof, and a v1-only store used to satisfy that check
+      // and suppress the prime for good.
       if (overrides.size > 0) {
         entry.readListing();
         return;
       }
-      if (!missingEvidence()) return;
-      // Nothing is primed at startup, so the first request to an origin loads
-      // that origin's own evidence once, under this attempt's admission policy
-      // so a cold `required` attempt sees the same candidates a warm one would.
-      signal?.throwIfAborted();
-      await entry.prime(false);
-      signal?.throwIfAborted();
+      if (!primedOrigins.has(origin)) {
+        signal?.throwIfAborted();
+        await primeOnce(origin, entry);
+        signal?.throwIfAborted();
+      }
       entry.readListing();
+      // One prime is all this transport does. If the store still holds no
+      // release that could authorize any proof, name that here, before a
+      // byte is written, instead of letting the proof fail later with "no
+      // signed release matches the attested digest", which blames the image.
+      if (!modelManager.hasAuthorizableEnclavaRelease(signer)) {
+        throw new EnclavaProviderPrewriteError("ENCLAVA_RELEASE_UNAUTHORIZABLE",
+          `No routstr.enclava-image-release.v2 signed by ${signer} could be loaded; ` +
+          "legacy, expired or malformed kind-8428 records cannot authorize a proof");
+      }
     },
     async prime(forceRefresh) {
       // Unpinned priming is per origin, on demand (`assertReady`); sweeping
@@ -331,6 +355,11 @@ export function createEnclavaTransport({ pins = [], modelManager, discoveryAdapt
       // the map is keyed by origin and reports the first entry's outcome.
       const results = await Promise.allSettled(entries.map(([, byPolicy]) =>
         [...byPolicy.values()][0]!.prime(forceRefresh)));
+      // A successful prime here *is* the cold prime for that origin, so the
+      // first request after it must not repeat the relay work.
+      results.forEach((result, index) => {
+        if (result.status === "fulfilled") primedOrigins.add(entries[index]![0]);
+      });
       return new Map(entries.map(([origin], index) => [origin, results[index]]));
     },
   };
