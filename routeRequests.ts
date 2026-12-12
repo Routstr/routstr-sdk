@@ -308,6 +308,7 @@ export async function routeRequests(
             selector: modelPath.selector,
             satsPricing: modelPath.satsPricing,
             limits: modelPath.limits,
+            ...(modelPath.fallback === "none" ? { fallback: "none" as const } : {}),
           }
         : undefined,
     }, operation);

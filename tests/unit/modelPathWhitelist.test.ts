@@ -142,3 +142,57 @@ describe("per-model opt-out document", () => {
     ))).toThrow(/too many models/);
   });
 });
+
+describe("exhaustion policy on a policy entry", () => {
+  const withFallback = (fallback: unknown) => parse({ x: { routes: [route], fallback } });
+
+  it("defaults to unpinned and stores only an explicit opt-out from the fallback", () => {
+    // Absent, and the explicit default, must stay byte-identical: a policy
+    // that does not ask for the fence must not grow a field readers act on.
+    expect(parse({ x: { routes: [route] } }).x).toEqual({ routes: [route] });
+    expect(withFallback("unpinned").x).toEqual({ routes: [route] });
+  });
+
+  it("keeps fallback: none on the policy and through the projection", () => {
+    const policy = withFallback("none");
+    expect(policy.x).toEqual({ routes: [route], fallback: "none" });
+    // The effective view is what routing reads; the flag must survive it.
+    expect(projectModelPathDocument({ x: policy.x })).toEqual(policy);
+  });
+
+  it("survives the local write path's parse/serialise round trip", () => {
+    // setModelPathWhitelistFromIdentity re-parses and re-serialises, so a flag
+    // lost here would silently revert the operator's fence to the default.
+    const document = parseModelPathDocument(
+      JSON.stringify({ version: 1, models: { x: { routes: [route], fallback: "none" } } }),
+      {},
+    );
+    expect(document.x).toEqual({ routes: [route], fallback: "none" });
+    const again = parseModelPathDocument(JSON.stringify({ version: 1, models: document }), {});
+    expect(again.x).toEqual({ routes: [route], fallback: "none" });
+  });
+
+  it.each([null, true, "true", "strict", "", 1, ["none"], {}])(
+    "rejects %j rather than ignoring it", fallback => {
+      // A typo must not look applied: silently ignoring it would leave the
+      // unpinned fallback the operator was trying to remove.
+      expect(() => withFallback(fallback)).toThrow(/invalid fallback/);
+    },
+  );
+
+  it("rejects fallback beside an opt-out entry", () => {
+    // `unpinned` means "route on price with no pin", so a fence on it is a
+    // contradiction, and the exact-keys rule already refuses the shape.
+    expect(() => parse({ x: { unpinned: true, fallback: "none" } }))
+      .toThrow(/invalid unpinned entry/);
+  });
+
+  it("is forward compatible: an older reader ignores the field", () => {
+    // The document an advertiser signs with the flag still parses as a plain
+    // policy when only routes/nodes are consulted, which is what a 0.6.3
+    // reader does.
+    const policy = withFallback("none");
+    expect(policy.x.routes).toEqual([route]);
+    expect(policy.x.nodes).toBeUndefined();
+  });
+});

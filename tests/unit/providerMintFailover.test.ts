@@ -9,7 +9,8 @@ import { createMemoryRequestLifecycleDriver } from "../../storage/requestLifecyc
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { RoutstrClient } from "../../client/RoutstrClient";
-import { ProviderMintBalanceError } from "../../core/errors";
+import { ProviderMintBalanceError, isModelPathExhaustedError } from "../../core/errors";
+import { ProviderTopUpUnresolvedError } from "../../wallet/BalanceManager";
 import { ambientProviderFetch } from "../../client/ProviderFetch";
 import type { DiscoveryAdapter } from "../../discovery/interfaces";
 import type { Model } from "../../core/types";
@@ -317,6 +318,51 @@ describe("RoutstrClient initial-deposit provider-mint failover", () => {
     expect(headerNames).not.toContain("x-routstr-model-path");
   });
 
+  it("refuses the unpinned hop when the policy forbids the fallback", async () => {
+    // Site 2 of four: preflight funding. A model whose only route cannot be
+    // funded must fail here under `fallback: "none"` rather than begin the
+    // request on a node its whitelist never listed.
+    const { client, providerManager } = createClient(() => NEXT_URL);
+    providerManager.getModelPathProviderRanking = vi.fn(async () => []);
+    vi.spyOn(client as any, "_spendToken").mockRejectedValue(
+      new ProviderMintBalanceError(100, 500, BASE_URL, [MINT_A])
+    );
+    const request = vi.spyOn(client as any, "_makeRequest");
+
+    const outcome = await client.routeRequest({
+      ...routeParams,
+      headers: { "X-Routstr-Model-Path": "old-selector" },
+      autoModelPath: { selector: "old-selector", fallback: "none" },
+    } as any).catch((error: unknown) => error);
+
+    expect(isModelPathExhaustedError(outcome)).toBe(true);
+    expect(outcome).toMatchObject({ phase: "preflight_funding" });
+    expect(providerManager.findNextBestProvider).not.toHaveBeenCalled();
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it("keeps a stranded deposit above the fence when the policy forbids the fallback", async () => {
+    // The fence answers "where may this request go", not "what happened".
+    // A deposit already in doubt outranks every deferred failure, including a
+    // strict policy's refusal to move: the request still does not hop, but the
+    // operator keeps the pointer to the money.
+    const blocked = new ProviderTopUpUnresolvedError(BASE_URL, "node-req-1", undefined, "dispatched");
+    const { client, providerManager } = createClient(() => NEXT_URL);
+    providerManager.getModelPathProviderRanking = vi.fn(async () => []);
+    vi.spyOn(client as any, "_spendToken").mockRejectedValue(blocked);
+    const request = vi.spyOn(client as any, "_makeRequest");
+
+    const outcome = await client.routeRequest({
+      ...routeParams,
+      headers: { "X-Routstr-Model-Path": "old-selector" },
+      autoModelPath: { selector: "old-selector", fallback: "none" },
+    } as any).catch((error: unknown) => error);
+
+    expect(outcome).toBe(blocked);
+    expect(providerManager.findNextBestProvider).not.toHaveBeenCalled();
+    expect(request).not.toHaveBeenCalled();
+  });
+
   it("still surfaces the shortfall when neither paths nor ordinary providers remain", async () => {
     const { client, providerManager } = createClient(() => null);
     providerManager.getModelPathProviderRanking = vi.fn(async () => []);
@@ -441,7 +487,7 @@ describe("spend-retry selections forward the scoped re-admission", () => {
     error: { type: "insufficient_quota", code: "insufficient_balance", message: "Insufficient balance." },
   });
 
-  async function driveSpendRetry(autoModelPath: boolean) {
+  async function driveSpendRetry(autoModelPath: boolean, fallback?: "none") {
     const { client, providerManager } = createClient(() => null, undefined, undefined, "required");
     const reAdmitProvider = (baseUrl: string) => baseUrl === third;
     const seen: any[] = [];
@@ -479,7 +525,7 @@ describe("spend-retry selections forward the scoped re-admission", () => {
     } as any);
     vi.spyOn(client.getBalanceManager() as any, "_topUpImpl").mockResolvedValue({ success: false, message: "no" });
 
-    await (client as any)._handleErrorResponse(
+    const outcome = await (client as any)._handleErrorResponse(
       {
         ...routeParams,
         mode: "required",
@@ -490,15 +536,17 @@ describe("spend-retry selections forward the scoped re-admission", () => {
         headers: {},
         baseHeaders: {},
         tinfoilEnabled: false,
-        ...(autoModelPath ? { autoModelPath: { selector: "s" } } : {}),
+        ...(autoModelPath
+          ? { autoModelPath: { selector: "s", ...(fallback ? { fallback } : {}) } }
+          : {}),
       },
       "sk-working",
       402,
       "req-402",
       shortfallBody,
       0,
-    ).catch(() => undefined);
-    return { seen };
+    ).catch((error: unknown) => error);
+    return { seen, outcome, findNextCalls: providerManager.findNextBestProvider.mock.calls.length };
   }
 
   it("forwards it on the non-model-path selection", async () => {
@@ -508,6 +556,21 @@ describe("spend-retry selections forward the scoped re-admission", () => {
       expect(options?.reAdmitProvider?.(third)).toBe(true);
       expect(options?.reAdmitProvider?.("https://elsewhere.example/")).toBe(false);
     }
+  });
+
+  it("refuses that third-hop selection when the pin forbids the fallback", async () => {
+    // Site 4 of four: the spend-retry loop makes the request's third provider
+    // selection. Under `fallback: "none"` an empty model-path ranking is the
+    // fence holding, so no unpinned candidate is computed at all.
+    const strict = await driveSpendRetry(true, "none");
+    expect(isModelPathExhaustedError(strict.outcome)).toBe(true);
+    expect(strict.outcome).toMatchObject({ phase: "mint_balance" });
+    // Only the initial selection asked for a provider. The contrast case
+    // (same driver, no flag) adds the third-hop unpinned selection, so this
+    // count is what tells the fence apart from the fallback.
+    expect(strict.findNextCalls).toBe(1);
+    const unpinned = await driveSpendRetry(true);
+    expect(unpinned.findNextCalls).toBe(2);
   });
 
   it("forwards it on the model-path degradation selection", async () => {

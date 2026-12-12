@@ -507,9 +507,29 @@ An entry may also be `{"unpinned": true}`: that model gets no whitelist entry at
 all and routes on the ordinary price ranking, as if it were never curated. It
 matters in the local tier, where omitting a model means "the advertiser decides".
 
-This is a **routing preference, not an egress control**: when no listed node or route
-is usable, the request degrades to the ordinary price ranking and the node picks its own
-upstream. The policy shapes which routes the SDK prefers; it does not fence traffic.
+An entry may carry `"fallback": "none"` (the alternative, `"unpinned"`, is the
+default and may be omitted):
+
+```json
+{"version":1,"models":{"canonical-model-id":{"routes":[{"url":"https://upstream.example/v1"}],"fallback":"none"}}}
+```
+
+**By default this is a routing preference, not an egress control**: when no listed node
+or route is usable, the request degrades to the ordinary price ranking and the node picks
+its own upstream. `"fallback": "none"` opts that model out of the degradation: the policy
+becomes an egress fence, no route outside it is ever tried, and exhaustion fails the
+request with `ModelPathExhaustedError` (HTTP 503 `model_path_exhausted` from `routstrd`).
+The flag applies to all four places a request could otherwise leave the list — initial
+selection, preflight funding (mint balance or an unresolved top-up), an upstream error,
+and the Cashu spend — and it travels with the pin across failover hops, so a hop cannot
+quietly re-open the fallback. A caller-supplied `x-routstr-model-path` header is already
+strict in the same sense: it never fails over to another node.
+
+Strictness costs availability, and that is the trade: cooldown, mint acceptance and TEE
+admission can empty the ranking while the model is still served elsewhere. A strict model
+fails such a request instead of routing it unpinned. Set the flag only where the egress
+restriction is the point — a host that must be paid through, a jurisdiction constraint, a
+provider whose upstream may not see the prompt.
 
 Ranking is **route-major**: each advertised whitelisted route is a candidate, ordered by
 its own warm-basket cost, so a cheaper route on another node outranks an expensive route
@@ -520,7 +540,8 @@ and ties fall back to URL order. Only the target node's verbatim advertised sele
 sent. Forcing a provider keeps requests on that provider, whether auto-pinning succeeds
 or not. Automatic pins require usable route-specific prompt and completion prices
 (zero is valid). Routes with missing or invalid pricing are skipped; model-level
-pricing is never substituted. If none remain, selection falls back unpinned.
+pricing is never substituted. If none remain, selection falls back unpinned, unless the
+entry sets `"fallback": "none"`.
 
 `{"models":{}}` is a persistent kill switch. A missing/null policy also means no
 automatic route preferences: there is no built-in policy, including on fresh offline

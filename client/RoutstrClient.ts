@@ -62,7 +62,9 @@ import {
   CashuRedemptionError,
   TokenConsumedError,
   CoreInternalError,
+  ModelPathExhaustedError,
 } from "../core/errors";
+import type { ModelPathFallback } from "../core/modelPathWhitelist";
 import type { UpstreamEnvelope } from "../core/errors";
 import {
   parseCoreError,
@@ -405,6 +407,14 @@ export interface ModelPathPin {
   selector: string;
   satsPricing?: ModelPathSatsPricing;
   limits?: ModelPathLimits;
+  /**
+   * Exhaustion policy from the whitelist entry this pin was resolved from.
+   * Absent means `unpinned`: on exhaustion the request may leave the policy
+   * and continue on the ordinary price ranking. `none` makes the policy an
+   * egress fence and exhaustion a request failure
+   * ({@link ModelPathExhaustedError}).
+   */
+  fallback?: ModelPathFallback;
 }
 
 export interface RoutstrResponse extends Response {
@@ -1270,7 +1280,23 @@ export class RoutstrClient {
           );
           if (!next || !nextSelector) {
             // No fundable model-path route left: degrade to the ordinary
-            // price ranking unpinned rather than failing the request.
+            // price ranking unpinned rather than failing the request — unless
+            // the policy set `fallback: "none"`, where leaving the whitelist
+            // is exactly what must not happen.
+            if (current.autoModelPath.fallback === "none") {
+              // The fence decides where the request may go; a deposit already
+              // in doubt decides what it reports. Same precedence as a
+              // caller-pinned request (which throws this error above), and as
+              // the final exhaustion block: a stranded deposit is the one
+              // failure an operator must act on, and the only one carrying a
+              // pointer.
+              if (unresolvedTopUp) throw unresolvedTopUp;
+              throw new ModelPathExhaustedError(
+                current.modelId,
+                "preflight_funding",
+                { cause: error }
+              );
+            }
             const fallback = this._findNextBestProvider(
               current.modelId,
               current.baseUrl,
@@ -1300,6 +1326,9 @@ export class RoutstrClient {
               selector: nextSelector,
               satsPricing: next.satsPricing ?? undefined,
               limits: next.limits,
+              ...(current.autoModelPath.fallback === "none"
+                ? { fallback: "none" as const }
+                : {}),
             },
           };
           continue;
@@ -3340,7 +3369,16 @@ export class RoutstrClient {
           // ordinary price ranking UNPINNED — the same fallback initial
           // selection uses. Without this, one failed route on a node with a
           // single whitelisted route surfaced as "All providers failed"
-          // while several healthy providers served the model.
+          // while several healthy providers served the model. A policy with
+          // `fallback: "none"` refuses that move instead: the request fails
+          // on the fence rather than silently leaving the whitelist.
+          if (params.autoModelPath.fallback === "none") {
+            // Money in doubt outranks the fence, as it outranks every other
+            // deferred failure at final exhaustion. The request still does
+            // not hop; only the error it reports changes.
+            if (failures.topUpUnresolved) throw failures.topUpUnresolved;
+            throw new ModelPathExhaustedError(failoverModelId, "upstream_failure");
+          }
           nextProvider = this._findNextBestProvider(
             failoverModelId,
             baseUrl,
@@ -3505,7 +3543,16 @@ export class RoutstrClient {
               nextTriedModelPaths = [...tried];
               if (!nextProvider) {
                 // Same degradation as above: no fundable model-path route
-                // left, so try the ordinary ranking unpinned.
+                // left, so try the ordinary ranking unpinned — unless the
+                // policy forbids it, in which case the fence holds here too.
+                if (params.autoModelPath.fallback === "none") {
+                  if (failures.topUpUnresolved) throw failures.topUpUnresolved;
+                  throw new ModelPathExhaustedError(
+                    failoverModelId,
+                    "mint_balance",
+                    { cause: error }
+                  );
+                }
                 nextProvider = this._findNextBestProvider(
                   failoverModelId,
                   baseUrl,
@@ -3628,6 +3675,13 @@ export class RoutstrClient {
                   selector: nextModelPathSelector,
                   satsPricing: nextModelPathPricing,
                   limits: nextModelPathLimits,
+                  // The pin's exhaustion policy follows the request across
+                  // hops. Dropping it here would re-open the unpinned
+                  // fallback after the first failure, which is precisely
+                  // when a strict policy matters.
+                  ...(params.autoModelPath?.fallback === "none"
+                    ? { fallback: "none" as const }
+                    : {}),
                 }
               : undefined,
           headers: this._withAuthAndTinfoilHeaders(

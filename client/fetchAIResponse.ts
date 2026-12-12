@@ -328,7 +328,12 @@ export async function fetchAIResponse(
       signal: options.abortSignal,
       pinnedProvider,
       autoModelPath: modelPath
-        ? { selector: modelPath.selector, satsPricing: modelPath.satsPricing, limits: modelPath.limits }
+        ? {
+            selector: modelPath.selector,
+            satsPricing: modelPath.satsPricing,
+            limits: modelPath.limits,
+            ...(modelPath.fallback === "none" ? { fallback: "none" as const } : {}),
+          }
         : undefined,
     }, operation);
 

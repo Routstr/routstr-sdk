@@ -2,11 +2,27 @@ import { canonicalizeModelId, modelIdVariants, type ModelIdMappings } from "./mo
 import { normalizeProviderUrl } from "../utils/torUtils";
 
 export interface ModelPathRoute { url: string; endpoint?: string }
+
+/**
+ * What a request may do when the policy has no usable route left.
+ *
+ * - `unpinned` (default): degrade to the ordinary price ranking, exactly as if
+ *   no policy applied. This is the documented historical behaviour.
+ * - `none`: fail the request. The policy is an egress fence: no route outside
+ *   it is ever tried, and exhaustion is an error rather than a silent hop.
+ */
+export type ModelPathFallback = "unpinned" | "none";
+
 export interface ModelPathPolicy {
   /** Preference order; never sorted. */
   routes: readonly ModelPathRoute[];
   /** Absent/empty means all eligible discovered nodes. */
   nodes?: readonly string[];
+  /**
+   * Exhaustion policy; absent means `unpinned`. `none` turns the list into a
+   * hard fence (see {@link ModelPathExhaustedError}).
+   */
+  fallback?: ModelPathFallback;
 }
 /** JSON-safe policy projection. Empty is an explicit kill switch, not a cache miss. */
 export type ModelPathWhitelist = Record<string, ModelPathPolicy>;
@@ -143,9 +159,25 @@ export function parseModelPathDocument(content: string, mappings: ModelIdMapping
       });
       nodes = [...new Set(nodes)];
     }
+    // Exhaustion policy. Unknown values are rejected rather than ignored: a
+    // typo would otherwise look applied and silently keep the unpinned
+    // fallback this field exists to remove.
+    let fallback: ModelPathFallback | undefined;
+    if (Object.hasOwn(entry, 'fallback')) {
+      if (entry.fallback !== 'none' && entry.fallback !== 'unpinned') {
+        throw new Error("invalid fallback");
+      }
+      // `unpinned` is the default; storing it would add nothing a reader acts
+      // on. `none` is the only value with meaning to preserve.
+      if (entry.fallback === 'none') fallback = 'none';
+    }
     // Retain variant keys: resolution follows the current mapping snapshot, not a
     // canonical key frozen at the time this event was first accepted.
-    result[normalizedKey] = { routes, ...(nodes === undefined ? {} : { nodes }) };
+    result[normalizedKey] = {
+      routes,
+      ...(nodes === undefined ? {} : { nodes }),
+      ...(fallback === undefined ? {} : { fallback }),
+    };
   }
   return result;
 }

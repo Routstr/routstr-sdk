@@ -37,6 +37,7 @@ const DIAGNOSTICS = new Set<string>([
   "ModelNotFoundError",
   "ProviderBootstrapError",
   "NoProvidersAvailableError",
+  "ModelPathExhaustedError",
   "TokenAlreadySpentError",
   "InvalidTokenError",
   "UntrustedMintError",

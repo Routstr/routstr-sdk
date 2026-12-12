@@ -9,6 +9,7 @@ import {
 } from "../../utils/modelPaths";
 import { ProviderManager } from "../../client/ProviderManager";
 import { type ModelPathWhitelist } from "../../core/modelPathWhitelist";
+import { isModelPathExhaustedError } from "../../core/errors";
 import { resolveRequestContext } from "../../client/resolveRequestContext";
 import type { DiscoveryAdapter } from "../../discovery/interfaces";
 import type { Model } from "../../core/types";
@@ -348,6 +349,81 @@ describe("resolveRequestContext model-path selection", () => {
 
     expect(ctx.baseUrl).toBe("https://cheap.example/");
     expect(ctx.modelPath).toBeUndefined();
+  });
+
+  it("fails instead of starting unpinned when the policy forbids the fallback", async () => {
+    // The policy gate must be checked before the fallback ranking is built:
+    // otherwise a strict model would begin its request on a node its own
+    // whitelist had already excluded, which is the whole thing the flag
+    // exists to prevent. Sites 2-4 use the same rule on failover.
+    stubPathsFetch({
+      [NODE_A]: new Error("offline"),
+      [NODE_B]: new Error("offline"),
+    });
+    const deps = makeDeps({
+      [`${NODE_A}/`]: [makeModel()],
+      [`${NODE_B}/`]: [makeModel()],
+      "https://cheap.example/": [makeModel(0.5)],
+    });
+    deps.discoveryAdapter.getModelPathWhitelist = () => ({
+      [DEEPSEEK_AUTO_MODEL_ID]: {
+        ...TEST_MODEL_PATH_POLICY[DEEPSEEK_AUTO_MODEL_ID],
+        fallback: "none" as const,
+      },
+    });
+
+    const outcome = await resolveRequestContext({
+      modelId: DEEPSEEK_AUTO_MODEL_ID,
+      autoModelPath: true,
+      ...deps,
+    }).catch((error: unknown) => error);
+
+    expect(isModelPathExhaustedError(outcome)).toBe(true);
+    expect(outcome).toMatchObject({
+      modelId: DEEPSEEK_AUTO_MODEL_ID,
+      phase: "initial_selection",
+    });
+  });
+
+  it("carries the fallback policy on the resolved pin", async () => {
+    stubPathsFetch({
+      [NODE_A]: pathsPayload([{ path: DEEPSEEK_SELECTOR, completion: 0.0004 }]),
+    });
+    const deps = makeDeps({ [`${NODE_A}/`]: [makeModel()] });
+    // The pin, not the whitelist, is what failover reads: the request must
+    // keep the policy snapshot it started under even if the whitelist is
+    // replaced mid-flight.
+    deps.discoveryAdapter.getModelPathWhitelist = () => ({
+      [DEEPSEEK_AUTO_MODEL_ID]: {
+        ...TEST_MODEL_PATH_POLICY[DEEPSEEK_AUTO_MODEL_ID],
+        fallback: "none" as const,
+      },
+    });
+
+    const ctx = await resolveRequestContext({
+      modelId: DEEPSEEK_AUTO_MODEL_ID,
+      autoModelPath: true,
+      ...deps,
+    });
+
+    expect(ctx.modelPath).toMatchObject({ fallback: "none" });
+  });
+
+  it("leaves the pin without a fallback field for the default policy", async () => {
+    stubPathsFetch({
+      [NODE_A]: pathsPayload([{ path: DEEPSEEK_SELECTOR, completion: 0.0004 }]),
+    });
+    const deps = makeDeps({ [`${NODE_A}/`]: [makeModel()] });
+
+    const ctx = await resolveRequestContext({
+      modelId: DEEPSEEK_AUTO_MODEL_ID,
+      autoModelPath: true,
+      ...deps,
+    });
+
+    // Absent means unpinned. Writing `fallback: "unpinned"` would be a second
+    // way to spell the default and show up in every existing pin test.
+    expect(ctx.modelPath).not.toHaveProperty("fallback");
   });
 
   it("keeps Tor-mode requests on the onion-only price ranking, unpinned", async () => {

@@ -8,7 +8,8 @@ import { EnclavaNotEligibleError } from "./EnclavaErrors";
  * and build a RoutstrClient without duplicating the pipeline.
  */
 
-import { modelPathPolicyFor } from "../core/modelPathWhitelist";
+import { modelPathPolicyFor, type ModelPathFallback } from "../core/modelPathWhitelist";
+import { ModelPathExhaustedError } from "../core/errors";
 import type { Model, SdkLogger } from "../core/types";
 import type { DiscoveryAdapter } from "../discovery/interfaces";
 import type {
@@ -124,6 +125,14 @@ export interface ResolvedContext {
     satsPricing?: ModelPathSatsPricing;
     limits?: ModelPathLimits;
     autoPinned: true;
+    /**
+     * Exhaustion policy from the policy entry this pin came from. Carried on
+     * the pin because the client's failover decisions happen far from the
+     * whitelist read, and they must not re-derive it: a failure mid-request
+     * must follow the snapshot the request started under. Absent means
+     * `unpinned`.
+     */
+    fallback?: ModelPathFallback;
   };
   /**
    * True when the caller forced a provider (see `forcedProvider`). A forced
@@ -365,6 +374,7 @@ export async function resolveRequestContext(
           satsPricing: resolved.satsPricing[index] ?? undefined,
           limits: resolved.limits[index] ?? undefined,
           autoPinned: true,
+          ...(policy.fallback === "none" ? { fallback: "none" as const } : {}),
         };
       }
     }
@@ -379,7 +389,9 @@ export async function resolveRequestContext(
     // route-major, so a cheaper route on another node outranks an expensive
     // route on the node that happened to win the node-level ordering. An
     // empty ranking (nodes down, cooled, or not advertising any route)
-    // degrades to the normal price ranking unpinned.
+    // degrades to the normal price ranking unpinned, unless the policy sets
+    // `fallback: "none"`, in which case this is the fence holding and the
+    // request fails here rather than starting outside the whitelist.
     const ranking = await providerManager.getModelPathProviderRanking(
       modelId,
       { torMode, ...(providerEligible ? { providerEligible } : {}), ...reAdmission() }
@@ -394,8 +406,16 @@ export async function resolveRequestContext(
         satsPricing: best.satsPricing ?? undefined,
         limits: best.limits,
         autoPinned: true,
+        ...(policy.fallback === "none" ? { fallback: "none" as const } : {}),
       };
     } else {
+      // Checked before the fallback ranking is even built: the point of the
+      // flag is that this request never sees an unpinned candidate, so
+      // computing one only to discard it would invite a later refactor to
+      // use it.
+      if (policy.fallback === "none") {
+        throw new ModelPathExhaustedError(modelId, "initial_selection");
+      }
       const fallback = providerManager.getProviderPriceRankingForModel(
         modelId,
         { torMode, includeDisabled: false, basket: WARM_COST_BASKET,

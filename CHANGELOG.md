@@ -2,6 +2,41 @@
 
 ## 0.6.3
 
+### A model-path policy can be an egress fence
+
+- **New optional `fallback` on a kind-38427 entry**, `"unpinned"` (default) or
+  `"none"`. Absent keeps the documented behaviour: exhaustion degrades to the
+  ordinary price ranking and the node picks its own upstream.
+  `"fallback": "none"` makes the list a hard fence — no route outside it is
+  tried, and exhaustion throws `ModelPathExhaustedError` instead of hopping
+  unpinned.
+- **All four degradation sites honour it**: initial selection in
+  `resolveRequestContext` (so a strict request cannot *start* outside the
+  list), the preflight-funding failover, the upstream-error failover, and the
+  Cashu/mint-balance failover. The flag rides on `ModelPathPin`, including
+  across failover hops, so a mid-request hop cannot silently re-open the
+  fallback. It is exactly the semantics a caller-pinned
+  `x-routstr-model-path` header already has, now available to SDK-chosen pins.
+- **`ModelPathExhaustedError(modelId, phase)`**, with `phase` one of
+  `initial_selection`, `preflight_funding`, `upstream_failure`,
+  `mint_balance`. Distinguished from `NoProvidersAvailableError`: there was a
+  provider, the policy forbade using it. Branded like the other errors, so
+  `isModelPathExhaustedError` works across entrypoints.
+- **Forward compatible on the wire.** Older readers ignore an unknown entry
+  field, so a policy carrying the flag still routes as before for them; the
+  parser rejects an *invalid* value (`"strict"`, `true`) rather than ignoring
+  it, because a typo would otherwise look applied and keep the fallback the
+  operator meant to remove.
+- **Money in doubt outranks the fence.** If a deposit to a whitelisted node
+  is unresolved, the request still refuses to hop, but it throws
+  `ProviderTopUpUnresolvedError` rather than `ModelPathExhaustedError`. The
+  fence decides where a request may go; the cheapest failure that carries a
+  pointer to stranded funds decides what it reports, exactly as at final
+  exhaustion.
+- The availability cost is the point, not a defect: cooldown, mint acceptance
+  and TEE admission can empty the ranking while the model is served elsewhere,
+  and a strict model fails that request. Documented in the README.
+
 ### `required` means "prove it"; `exclude` is gone
 
 - **An unreviewed node can serve in `required`.** A valid signed claim now

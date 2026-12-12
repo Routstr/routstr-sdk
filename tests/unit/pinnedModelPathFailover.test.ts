@@ -11,6 +11,7 @@ import { TEST_MODEL_PATH_POLICY } from "./modelPathPolicyFixture";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RoutstrClient } from "../../client/RoutstrClient";
+import { isModelPathExhaustedError } from "../../core/errors";
 import {
   clearModelPathsCache,
   DEEPSEEK_AUTO_NODE_URLS,
@@ -284,6 +285,89 @@ describe("RoutstrClient pinned model-path failover", () => {
     expect(
       new Headers(retry.headers).get("x-routstr-model-path")
     ).toBe(NEXT_SELECTOR);
+  });
+
+  it("fails on exhaustion instead of hopping unpinned when the policy forbids it", async () => {
+    // Fourth-and-final consistency point for `fallback: "none"`: initial
+    // selection, preflight funding, this upstream-error path and the
+    // mint-balance path must all refuse the unpinned hop. This one used to
+    // degrade to the generic price ranking.
+    const client = makeClient();
+    vi.spyOn(
+      (client as any).providerManager,
+      "getModelPathProviderRanking"
+    ).mockResolvedValue([]);
+    const findNext = vi.spyOn(
+      (client as any).providerManager,
+      "findNextBestProvider"
+    );
+
+    const outcome = await (client as any)
+      ._handleErrorResponse(
+        {
+          ...errorParams({ "x-routstr-model-path": SELECTOR }),
+          autoModelPath: { selector: SELECTOR, fallback: "none" },
+        },
+        TOKEN,
+        404,
+        "req-1",
+        INVALID_MODEL_PATH_BODY
+      )
+      .catch((error: unknown) => error);
+
+    expect(isModelPathExhaustedError(outcome)).toBe(true);
+    expect(outcome).toMatchObject({
+      modelId: "deepseek-v4.1-flash",
+      phase: "upstream_failure",
+    });
+    // No unpinned candidate may even be computed.
+    expect(findNext).not.toHaveBeenCalled();
+  });
+
+  it("keeps the exhaustion policy across a model-path hop", async () => {
+    // The flag must travel with the pin. Dropping it on the first failover
+    // would re-open the unpinned fallback exactly when a strict policy is
+    // most likely to be exercised.
+    const NEXT_SELECTOR =
+      "url=https%3A%2F%2Fopenrouter.ai%2Fapi%2Fv1&model-id=deepseek-v4.1-flash&endpoint=deepseek";
+    const client = makeClient();
+    vi.spyOn(
+      (client as any).providerManager,
+      "getModelPathProviderRanking"
+    ).mockResolvedValue([
+      {
+        baseUrl: "https://routstr.otrta.me/",
+        selector: NEXT_SELECTOR,
+        satsPricing: null,
+        model: makeModel(),
+      },
+    ]);
+    vi.spyOn(client as any, "_spendToken").mockResolvedValue({
+      token: "fresh_token",
+      selectedMintUrl: MINT_URL,
+      tokenBalance: 100,
+      tokenBalanceUnit: "sat",
+      tokenBalanceUnknown: false,
+    });
+    const makeRequest = vi
+      .spyOn(client as any, "_makeRequest")
+      .mockResolvedValue(new Response("ok"));
+
+    await (client as any)._handleErrorResponse(
+      {
+        ...errorParams({ "x-routstr-model-path": SELECTOR }),
+        autoModelPath: { selector: SELECTOR, fallback: "none" },
+      },
+      TOKEN,
+      404,
+      "req-1",
+      INVALID_MODEL_PATH_BODY
+    );
+
+    expect(makeRequest.mock.calls[0][0].autoModelPath).toMatchObject({
+      selector: NEXT_SELECTOR,
+      fallback: "none",
+    });
   });
 
   it("does not revisit a node whose transport failed earlier in the same request", async () => {

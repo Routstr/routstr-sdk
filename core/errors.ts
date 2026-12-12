@@ -204,6 +204,57 @@ export class NoProvidersAvailableError extends Error {
 }
 
 /**
+ * Which selection step found the policy exhausted.
+ *
+ * Named rather than numbered because each one is a different reason a request
+ * died: the initial pick never tried it, a funding guard forced a move, the
+ * upstream refused, or the mint split failed. Operators reading logs and the
+ * PR body need to tell them apart.
+ */
+export type ModelPathExhaustedPhase =
+  /** Initial selection: the ranking was empty before any request was sent. */
+  | "initial_selection"
+  /** Preflight funding (mint balance / unresolved top-up) ruled out the route. */
+  | "preflight_funding"
+  /** The upstream returned an error for the route. */
+  | "upstream_failure"
+  /** The Cashu spender or mint-balance check ruled out the route. */
+  | "mint_balance";
+
+/**
+ * Error thrown when a model-path policy with `fallback: "none"` has no usable
+ * route left.
+ *
+ * The policy is normally a preference: exhaustion degrades to the ordinary
+ * price ranking, unpinned. `fallback: "none"` turns it into an egress fence,
+ * and this is how the fence reports that it held — the request failed rather
+ * than leaving the whitelist. Distinguish it from `NoProvidersAvailableError`:
+ * that one means there was nobody to talk to, this one means there was somebody
+ * and the operator forbade talking to them.
+ */
+export class ModelPathExhaustedError extends Error {
+  constructor(
+    public modelId: string,
+    /** The selection step that found no route; see {@link ModelPathExhaustedPhase}. */
+    public phase: ModelPathExhaustedPhase,
+    options?: { cause?: unknown }
+  ) {
+    super(
+      `Model-path policy exhausted for '${modelId}': no whitelisted route is usable ` +
+        `and the policy forbids an unpinned fallback (fallback: "none", phase: ${phase})`,
+      options
+    );
+    markError(this, "ModelPathExhaustedError");
+    this.name = "ModelPathExhaustedError";
+  }
+}
+
+/** True for any copy of {@link ModelPathExhaustedError}, including a bundled one. */
+export function isModelPathExhaustedError(e: unknown): e is ModelPathExhaustedError {
+  return matchesError(e, "ModelPathExhaustedError");
+}
+
+/**
  * Error thrown when a Cashu token has already been spent/redeemed.
  *
  * Corresponds to routstr-core's `token_already_spent` error type (HTTP 400).
