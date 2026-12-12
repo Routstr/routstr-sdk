@@ -176,6 +176,26 @@ export interface Model {
 }
 
 /**
+ * Why the wallet could not assemble a Cashu deposit for a provider, when the
+ * cause is not wallet exhaustion.
+ *
+ * Both cases mean the same thing to a caller: sending a Cashu token cannot work
+ * here, but the provider will still fund a key if it is paid over Lightning.
+ *
+ * - `no-compatible-mint`: the wallet is funded, but not on a mint this provider
+ *   advertises. Sending a token would require a mint swap the provider has no
+ *   route for.
+ * - `rate-limited-mint`: the only mints that could cover the amount are being
+ *   rate-limited upstream. The limit is on the provider's requests, not ours,
+ *   so a Lightning invoice sidesteps it entirely.
+ *
+ * Absent means genuine wallet exhaustion: nothing was funded enough to try.
+ */
+export type FundingUnavailableReason =
+  | "no-compatible-mint"
+  | "rate-limited-mint";
+
+/**
  * Result from spending cashu tokens
  */
 export interface SpendResult {
@@ -201,6 +221,11 @@ export interface SpendResult {
     providerBaseUrl?: string;
     /** Mints the provider advertises as accepted. */
     acceptedMints?: string[];
+    /**
+     * Set when Cashu funding cannot be assembled for a reason Lightning can
+     * solve. See `FundingUnavailableReason`.
+     */
+    fundingUnavailable?: FundingUnavailableReason;
   };
 }
 
@@ -239,6 +264,12 @@ export interface TopUpResult {
   toppedUpAmount?: number;
   message?: string;
   requestId?: string;
+  /**
+   * Set when Cashu funding cannot be assembled for a reason Lightning can
+   * solve. Distinct from `providerMintsShort`, which stays true only for the
+   * incompatible-mint case. See `FundingUnavailableReason`.
+   */
+  fundingUnavailable?: FundingUnavailableReason;
   /** True only when the failed top-up token was actually received back. */
   recoveredToken?: boolean;
   /**

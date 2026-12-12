@@ -156,6 +156,7 @@ describe("BalanceManager request-scoped mint selection", () => {
       baseUrl: PROVIDER,
       amount: 10,
       excludeMints: [],
+      rateLimitedMints: [],
     }, true);
     expect(createTokenSpy).toHaveBeenNthCalledWith(2, {
       mode: "off",
@@ -164,6 +165,7 @@ describe("BalanceManager request-scoped mint selection", () => {
       baseUrl: PROVIDER,
       amount: 10,
       excludeMints: [MINT_A],
+      rateLimitedMints: [],
     }, true);
   });
 
@@ -211,6 +213,7 @@ describe("BalanceManager request-scoped mint selection", () => {
       baseUrl: PROVIDER,
       amount: 10,
       excludeMints: [MINT_A],
+      rateLimitedMints: [],
     }, true);
   });
 
@@ -260,11 +263,14 @@ describe("BalanceManager request-scoped mint selection", () => {
       baseUrl: PROVIDER,
       amount: 10,
       excludeMints: [MINT_A],
+      rateLimitedMints: [],
     }, true);
 
     createTokenSpy.mockResolvedValueOnce({ success: true, token: "token-b2", selectedMintUrl: MINT_B });
     postSpy.mockResolvedValueOnce({ success: true });
     await manager.topUp({ mintUrl: MINT_A, baseUrl: PROVIDER, amount: 10, token: "api-key" });
+    // A fresh top-up still carries the recorded throttle, which is what lets
+    // the funding path tell a throttled mint from wallet exhaustion.
     expect(createTokenSpy).toHaveBeenNthCalledWith(3, {
       mode: "off",
       signal: expect.any(AbortSignal),
@@ -272,6 +278,7 @@ describe("BalanceManager request-scoped mint selection", () => {
       baseUrl: PROVIDER,
       amount: 10,
       excludeMints: [MINT_A],
+      rateLimitedMints: [MINT_A],
     }, true);
   });
 });

@@ -30,7 +30,7 @@ import {
   type ProviderFetch,
 } from "../client/ProviderFetch";
 import type { EnclavaMode } from "../client/EnclavaTrust";
-import type { RefundResult, TopUpResult, SdkLogger } from "../core/types";
+import type { RefundResult, TopUpResult, SdkLogger, FundingUnavailableReason } from "../core/types";
 import { consoleLogger } from "../core/types";
 import { InsufficientBalanceError, ProviderMintBalanceError } from "../core/errors";
 import { markError, matchesError } from "../core/errorBrand";
@@ -134,6 +134,13 @@ export interface CreateProviderTokenOptions {
   amount: number;
   p2pkPubkey?: string;
   excludeMints?: string[];
+  /**
+   * Mints skipped only because they are being rate-limited upstream, kept
+   * apart from `excludeMints` so an empty candidate set can say why. Mixing
+   * them into `excludeMints` made a throttled mint look like wallet
+   * exhaustion.
+   */
+  rateLimitedMints?: string[];
   retryCount?: number;
   /** Transport policy for this token request; defaults to the manager's current mode. Host-only; never derive from request data. */
   mode?: EnclavaMode;
@@ -277,6 +284,13 @@ export interface ProviderTokenResult {
   maxMintBalance?: number;
   /** Mint URL of `maxMintBalance`. */
   maxMintUrl?: string;
+  /**
+   * Why no Cashu deposit could be assembled, when the cause is not wallet
+   * exhaustion. `providerMintsShort` keeps its old meaning; this adds the
+   * rate-limited case that used to collapse into an insufficient-balance
+   * result with `maxMintBalance: 0`.
+   */
+  fundingUnavailable?: FundingUnavailableReason;
 }
 
 export interface BalanceState {
@@ -1416,6 +1430,7 @@ export class BalanceManager {
         baseUrl,
         amount,
         excludeMints: [...excludeMints, ...rateLimited],
+        rateLimitedMints: rateLimited,
         signal: options.signal,
         mode: options.mode,
       }, true);
@@ -1425,6 +1440,7 @@ export class BalanceManager {
           success: false,
           message: tokenResult.error || "Unable to create top up token",
           providerMintsShort: tokenResult.providerMintsShort,
+          fundingUnavailable: tokenResult.fundingUnavailable,
           providerBaseUrl: tokenResult.providerBaseUrl,
           acceptedMints: tokenResult.acceptedMints,
           required: tokenResult.requiredAmount,
@@ -1566,6 +1582,7 @@ export class BalanceManager {
       amount,
       retryCount = 0,
       excludeMints = [],
+      rateLimitedMints = [],
       p2pkPubkey,
     } = options;
 
@@ -1673,6 +1690,12 @@ export class BalanceManager {
       let acceptableMaxBalance = 0;
       let acceptableMaxMintUrl = "";
       let fundedOutsideBalance = 0;
+      // Largest accepted mint we skipped. With `rateLimitedMints` alongside it
+      // this separates "throttled upstream" from "nothing funded enough":
+      // the value exists, it was excluded, and the exclusion was a rate limit.
+      let skippedAcceptableMaxBalance = 0;
+      let skippedAcceptableMaxMintUrl = "";
+      let skippedRateLimited = false;
       for (const url in balances) {
         const balanceInSats = getBalanceInSats(balances[url], units[url]);
         const accepted = !supportedMintsOnly || providerMints.includes(url);
@@ -1684,6 +1707,14 @@ export class BalanceManager {
           if (balanceInSats > acceptableMaxBalance) {
             acceptableMaxBalance = balanceInSats;
             acceptableMaxMintUrl = url;
+          }
+          if (
+            excludeMints.includes(url) &&
+            balanceInSats > skippedAcceptableMaxBalance
+          ) {
+            skippedAcceptableMaxBalance = balanceInSats;
+            skippedAcceptableMaxMintUrl = url;
+            skippedRateLimited = rateLimitedMints.includes(url);
           }
         } else if (balanceInSats > fundedOutsideBalance) {
           fundedOutsideBalance = balanceInSats;
@@ -1712,12 +1743,34 @@ export class BalanceManager {
           success: false,
           error: error.message,
           providerMintsShort: true,
+          fundingUnavailable: "no-compatible-mint",
           providerBaseUrl: baseUrl,
           acceptedMints: providerMints,
           requiredAmount,
           availableBalance: totalMintBalance,
           maxMintBalance: acceptableMaxBalance,
           maxMintUrl: acceptableMaxMintUrl,
+        };
+      }
+
+      // The mint that could cover this is funded and accepted, but it was
+      // skipped because it is throttled upstream. Reporting exhaustion here
+      // sent callers looking for balance they already had, so say what
+      // actually happened instead.
+      if (skippedRateLimited && skippedAcceptableMaxBalance >= requiredAmount) {
+        this.logger.warn(
+          `createProviderToken: only accepted mints are rate-limited required=${requiredAmount} baseUrl=${baseUrl} mint=${skippedAcceptableMaxMintUrl}`
+        );
+        return {
+          success: false,
+          error: `Mint ${skippedAcceptableMaxMintUrl} is rate-limiting requests; retry later`,
+          fundingUnavailable: "rate-limited-mint",
+          providerBaseUrl: baseUrl,
+          acceptedMints: providerMints,
+          requiredAmount,
+          availableBalance: totalMintBalance,
+          maxMintBalance: skippedAcceptableMaxBalance,
+          maxMintUrl: skippedAcceptableMaxMintUrl,
         };
       }
 
