@@ -215,7 +215,9 @@ describe("Enclava attested fetch over loopback TLS", () => {
       replyProof = res => { res.writeHead(503); res.end("proof unavailable"); };
       await expect(createEnclavaProviderFetch({
         ...config, resolveIdentities: () => [candidateA(), config.resolveIdentity()],
-      })(`${origin}/`, paid)).rejects.toBeInstanceOf(ProviderPrewriteError);
+      })(`${origin}/`, paid)).rejects.toMatchObject({
+        code: "ENCLAVA_PROOF_HTTP_TRANSIENT", message: "Enclava proof endpoint returned HTTP 503",
+      });
       expect(proofs).toHaveLength(1);
       expect(requests).toHaveLength(0);
     });
@@ -783,6 +785,27 @@ describe("Enclava attested fetch over loopback TLS", () => {
     expect(requests).toHaveLength(0);
     expect(proofs).toHaveLength(1);
     expect(connections).toHaveLength(2);
+  });
+
+  it("reports a reset on the proof socket without sending inference", async () => {
+    replyProof = res => res.destroy();
+    await expect(createEnclavaProviderFetch(options())(`${origin}/`, paid))
+      .rejects.toMatchObject({ code: "ENCLAVA_PROOF_NETWORK", message: expect.stringContaining("ECONNRESET") });
+    expect(requests).toHaveLength(0);
+  });
+
+  it("keeps proof timeout distinct from an appraisal rejection", async () => {
+    replyProof = () => {};
+    await expect(createEnclavaProviderFetch({ ...options(), proofTimeoutMs: 100 })(`${origin}/`, paid))
+      .rejects.toMatchObject({ code: "ENCLAVA_PROOF_TIMEOUT", message: expect.stringContaining("100 ms") });
+    expect(requests).toHaveLength(0);
+  });
+
+  it("does not log malformed proof data or remote headers", async () => {
+    replyProof = res => res.writeHead(200, { "content-type": "text/secret" }).end("secret");
+    await expect(createEnclavaProviderFetch(options())(`${origin}/`, paid))
+      .rejects.toMatchObject({ code: "ENCLAVA_PROOF_MALFORMED", message: expect.not.stringContaining("secret") });
+    expect(requests).toHaveLength(0);
   });
 
   it("retries a rate-limited proof fetch before writing the paid request", async () => {

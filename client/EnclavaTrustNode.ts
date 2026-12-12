@@ -73,8 +73,8 @@ export function checkEnclavaPinListing(
   } catch (error) {
     // Listing checks never raise the release-authorization code; the identity
     // vocabulary here is the narrower one callers switch on.
-    const code = isEnclavaPrewriteError(error) && error.code !== "ENCLAVA_CHANNEL_UNVERIFIED" &&
-        error.code !== "ENCLAVA_RELEASE_UNAUTHORIZABLE"
+    const code = isEnclavaPrewriteError(error) &&
+        (error.code === "ENCLAVA_IDENTITY_MISMATCH" || error.code === "ENCLAVA_POLICY_MISMATCH")
       ? error.code : "ENCLAVA_IDENTITY_UNAVAILABLE";
     return { ok: false, origin, code, reason: error instanceof Error ? error.message : String(error) };
   }

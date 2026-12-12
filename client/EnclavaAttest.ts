@@ -137,6 +137,8 @@ export type EnclavaAttestationErrorCode =
   | "ENCLAVA_TLS_CHANNEL_UNVERIFIED";
 
 export interface EnclavaAttestationErrorDetails {
+  httpStatus?: number;
+  timedOut?: boolean;
   origin?: string;
   reasonCodes?: string[];
   checks?: EnclavaAppraisalCheck[];
@@ -151,6 +153,8 @@ export interface EnclavaAttestationErrorDetails {
  */
 export class EnclavaAttestationError extends Error {
   readonly code: EnclavaAttestationErrorCode;
+  readonly httpStatus?: number;
+  readonly timedOut?: boolean;
   readonly origin?: string;
   readonly reasonCodes: string[];
   readonly checks?: EnclavaAppraisalCheck[];
@@ -166,6 +170,8 @@ export class EnclavaAttestationError extends Error {
     super(message);
     this.name = "EnclavaAttestationError";
     this.code = code;
+    this.httpStatus = details.httpStatus;
+    this.timedOut = details.timedOut;
     this.origin = details.origin;
     this.reasonCodes = details.reasonCodes ?? [];
     this.checks = details.checks;
@@ -559,7 +565,7 @@ export async function fetchEnclavaProofBundle(
       reject(new EnclavaAttestationError(
         "ENCLAVA_BUNDLE_UNAVAILABLE",
         `Proof bundle request to ${target} timed out after ${timeoutMs} ms`,
-        { origin: target }
+        { origin: target, timedOut: true }
       ));
       controller.abort();
     }, timeoutMs);
@@ -616,7 +622,7 @@ async function readProofBody(
       throw new EnclavaAttestationError(
         "ENCLAVA_BUNDLE_UNAVAILABLE",
         `Proof bundle request to ${origin} returned HTTP ${response.status}`,
-        { origin }
+        { origin, httpStatus: response.status }
       );
     }
     const contentType = response.headers.get("content-type") ?? "";

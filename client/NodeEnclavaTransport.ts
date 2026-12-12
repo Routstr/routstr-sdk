@@ -24,6 +24,7 @@ import {
   isEnclavaReleaseUnauthorizableError, resolveEnclavaRelease, verifyEnclavaRelease,
 } from "./EnclavaRelease";
 import { setAttestationMetadata } from "./attestationMetadata";
+import { isNetworkErrorCode, isTransientSocketErrorCode } from "../wallet/tokenUtils";
 import { EnclavaProviderPrewriteError } from "./EnclavaErrors";
 export { EnclavaProviderPrewriteError } from "./EnclavaErrors";
 import { ProviderDeadlineError, isProviderDeadlineError, isProviderPrewriteError, type ProviderFetch } from "./ProviderFetch";
@@ -462,6 +463,27 @@ export function createEnclavaProviderFetch(config: EnclavaProviderConfig): Provi
     return currentPolicy;
   };
 
+  // Never interpolate remote bodies, content types, URLs or arbitrary exception messages.
+  function proofFailure(error: unknown, expired: boolean, downloaded: boolean) {
+    const detail = error instanceof EnclavaAttestationError ? error : undefined;
+    if (expired || detail?.timedOut) return new EnclavaProviderPrewriteError("ENCLAVA_PROOF_TIMEOUT",
+      `Enclava proof retrieval timed out (shared budget: ${proofTimeoutMs} ms)`, error);
+    const status = detail?.httpStatus;
+    if (status !== undefined && Number.isInteger(status)) {
+      const transient = status === 408 || status === 429 || status >= 500;
+      return new EnclavaProviderPrewriteError(transient ? "ENCLAVA_PROOF_HTTP_TRANSIENT" : "ENCLAVA_PROOF_HTTP",
+        `Enclava proof endpoint returned HTTP ${status}`, error);
+    }
+    if (downloaded || detail?.code === "ENCLAVA_BUNDLE_MALFORMED" || detail?.code === "ENCLAVA_BUNDLE_TOO_LARGE") {
+      return new EnclavaProviderPrewriteError("ENCLAVA_PROOF_MALFORMED", "Enclava proof bundle is malformed or too large", error);
+    }
+    const code = (detail?.cause as { code?: unknown } | undefined)?.code;
+    if (isNetworkErrorCode(code) || isTransientSocketErrorCode(code)) {
+      return new EnclavaProviderPrewriteError("ENCLAVA_PROOF_NETWORK", `Enclava proof connection failed (${code})`, error);
+    }
+    return new EnclavaProviderPrewriteError("ENCLAVA_PROOF_UNAVAILABLE", "Enclava proof retrieval failed before appraisal", error);
+  }
+
   const fetchProof: typeof fetch = async (input, init) => {
     const url = sameOriginUrl(input, origin);
     const signal = init?.signal ?? AbortSignal.timeout(proofTimeoutMs);
@@ -661,9 +683,8 @@ export function createEnclavaProviderFetch(config: EnclavaProviderConfig): Provi
               budget.guard("after retrieving the proof bundle");
               selector = readEnclavaReleaseSelector(proof.bundle);
             } catch (error) {
-              if (isProviderPrewriteError(error)) throw error;
-              throw new EnclavaProviderPrewriteError("ENCLAVA_CHANNEL_UNVERIFIED",
-                "Enclava proof bundle for this origin could not be obtained", error);
+              signal.throwIfAborted();
+              throw proofFailure(error, budget.signal.aborted || budget.exhausted(), proof !== undefined);
             }
           }
           // Per candidate: a different node tuple is a different verifier policy.
@@ -708,8 +729,9 @@ export function createEnclavaProviderFetch(config: EnclavaProviderConfig): Provi
           signal.throwIfAborted();
           // Budget exhaustion is a request-level stop, not this candidate's
           // verdict: it must not be recorded as a reason to try the next one.
+          if (error instanceof EnclavaProviderPrewriteError &&
+              (error.code.startsWith("ENCLAVA_PROOF_") || error.code === "ENCLAVA_CHANNEL_UNVERIFIED")) throw error;
           budget.guard("while appraising");
-          if (error instanceof EnclavaProviderPrewriteError && error.code === "ENCLAVA_CHANNEL_UNVERIFIED") throw error;
           rejected.push(error);
         }
       }

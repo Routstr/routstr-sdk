@@ -1,6 +1,6 @@
 import { eligibleForMode } from "./EnclavaTrust";
 import type { EnclavaMode, EnclavaOptions, EnclavaTransport } from "./EnclavaTrust";
-import { EnclavaNotEligibleError } from "./EnclavaErrors";
+import { EnclavaNotEligibleError, isEnclavaPrewriteError, isTransientProofFailure } from "./EnclavaErrors";
 import {
   guardedProviderFetch,
   ambientProviderFetch,
@@ -1226,7 +1226,7 @@ export class RoutstrClient {
         // does rule it out for funding, so it earns a provider-wide strike and
         // a skip for the rest of this request.
         if (isProviderPrewriteError(error) || isProviderTopUpUnresolvedError(error)) {
-          this.providerManager.markFailed(current.baseUrl, error.name);
+          if (!isTransientProofFailure(error)) this.providerManager.markFailed(current.baseUrl, error.name);
         }
         const reason = isProviderPrewriteError(error) ? "provider_prewrite"
           : isProviderTopUpUnresolvedError(error) ? "provider_topup_unresolved"
@@ -2119,7 +2119,9 @@ export class RoutstrClient {
       releaseHold();
       if (attempt && !headersReceived) await params.lifecycle?.updateAttempt(attempt.attemptId, {
         endedAt: Date.now(), outcome: signal?.aborted || error?.name === "AbortError" ? "aborted" : "failed",
-        failurePhase: "network", errorType: error?.name,
+        ...(isEnclavaPrewriteError(error)
+          ? { failurePhase: "attestation" as const, errorType: error.name, errorCode: error.code }
+          : { failurePhase: "network" as const, errorType: error?.name }),
       });
       // Handle network errors with failover. Classified by message *and* by
       // the system error code the runtime attaches (Bun: `error.code`, undici:
@@ -2478,6 +2480,7 @@ export class RoutstrClient {
       }
     }
 
+    const enclave = isEnclavaPrewriteError(prewriteError) ? prewriteError : undefined;
     const errorMessage = responseBody;
 
     // ── Parse structured error from routstr-core ────────────────────────
@@ -2505,7 +2508,7 @@ export class RoutstrClient {
 
     this._log(params.logger,
       "DEBUG",
-      `[RoutstrClient] _handleErrorResponse: status=${status}, baseUrl=${baseUrl}, token=${REDACTED_CREDENTIAL}, requestId=${resolvedRequestId}, errorType=${parsedError.type ?? "unknown"}, errorCode=${parsedError.code ?? "unknown"}, errorMessage=${errorMessage}`
+      `[RoutstrClient] _handleErrorResponse: status=${status}, baseUrl=${baseUrl}, token=${REDACTED_CREDENTIAL}, requestId=${resolvedRequestId}, errorType=${enclave?.name ?? parsedError.type ?? "unknown"}, errorCode=${enclave?.code ?? parsedError.code ?? "unknown"}, errorMessage=${enclave?.code.startsWith("ENCLAVA_PROOF_") ? enclave.message : errorMessage}`
     );
 
     // Missing metadata also takes this protective fallback. This is a heuristic:
@@ -3183,6 +3186,7 @@ export class RoutstrClient {
       !upstreamRequestError &&
       !requestPayloadTooLarge &&
       !unknownPathError &&
+      !isTransientProofFailure(prewriteError) &&
       !localWalletShortfall
     ) {
       if (status === -1 && !prewriteError) {
@@ -3459,7 +3463,7 @@ export class RoutstrClient {
               if (isProviderPrewriteError(error)) prewriteError ??= error;
               // A funded but blocked node is not a transport failure; strike it
               // provider-wide so routing stops offering it while it is stuck.
-              this.providerManager.markFailed(nextProvider, error.name);
+              if (!isTransientProofFailure(error)) this.providerManager.markFailed(nextProvider, error.name);
             }
             if (isProviderTopUpUnresolvedError(error)) {
               failures.topUpUnresolved = keepUnresolvedTopUp(failures.topUpUnresolved, error);
