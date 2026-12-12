@@ -10,7 +10,7 @@ import { finalizeEvent, getPublicKey } from "applesauce-core/helpers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createBundledEnclavaAppraiser, ENCLAVA_PROOF_BUNDLE_MEDIA_TYPE, enclavaSha256Hex, spkiSha256FromPeerCertificate,
   type EnclavaAppraiseInput } from "../../client/EnclavaAttest";
-import { createEnclavaProviderFetch, type EnclavaProviderConfig } from "../../client/NodeEnclavaTransport";
+import { createEnclavaProviderFetch, createOriginFetch, type EnclavaProviderConfig, type ProofHolds } from "../../client/NodeEnclavaTransport";
 import { getAttestationMetadata } from "../../client/attestationMetadata";
 import { createDeadlineHandle } from "../../client/deadlines";
 import { ProviderDeadlineError, ProviderPrewriteError } from "../../client/ProviderFetch";
@@ -215,7 +215,9 @@ describe("Enclava attested fetch over loopback TLS", () => {
       replyProof = res => { res.writeHead(503); res.end("proof unavailable"); };
       await expect(createEnclavaProviderFetch({
         ...config, resolveIdentities: () => [candidateA(), config.resolveIdentity()],
-      })(`${origin}/`, paid)).rejects.toBeInstanceOf(ProviderPrewriteError);
+      })(`${origin}/`, paid)).rejects.toMatchObject({
+        code: "ENCLAVA_PROOF_HTTP_TRANSIENT", message: "Enclava proof endpoint returned HTTP 503",
+      });
       expect(proofs).toHaveLength(1);
       expect(requests).toHaveLength(0);
     });
@@ -783,6 +785,83 @@ describe("Enclava attested fetch over loopback TLS", () => {
     expect(requests).toHaveLength(0);
     expect(proofs).toHaveLength(1);
     expect(connections).toHaveLength(2);
+  });
+
+  it.each([[503, undefined, 15_000], [429, "25", 25_000], [429, "999", 60_000]] as const)(
+    "shares HTTP %s backoff (Retry-After %s) without renewing it", async (status, retryAfter, duration) => {
+      const holds: ProofHolds = new Map();
+      const first = createOriginFetch(options(), holds);
+      const otherPolicy = createOriginFetch(options(), holds);
+      const ok = replyProof;
+      replyProof = res => res.writeHead(status, retryAfter ? { "retry-after": retryAfter } : {}).end();
+      const clock = vi.spyOn(performance, "now").mockReturnValue(100);
+      try {
+        await expect(first(`${origin}/`, paid)).rejects.toMatchObject({ code: "ENCLAVA_PROOF_HTTP_TRANSIENT" });
+        replyProof = ok;
+        clock.mockReturnValue(100 + duration - 1);
+        await expect(otherPolicy(`${origin}/`, paid)).rejects.toThrow("backoff");
+        expect(proofs).toHaveLength(1);
+        expect(requests).toHaveLength(0);
+        clock.mockReturnValue(100 + duration);
+        await (await otherPolicy(`${origin}/`, paid)).text();
+        expect(proofs).toHaveLength(2);
+        expect(requests).toHaveLength(1);
+      } finally { clock.mockRestore(); }
+    });
+
+  it("classifies a budget exhausted just as the proof arrives as a timeout", async () => {
+    const clock = vi.spyOn(performance, "now").mockReturnValue(0);
+    const ok = replyProof;
+    replyProof = res => { clock.mockReturnValue(15_001); ok(res); };
+    const providerFetch = createEnclavaProviderFetch(options());
+    try {
+      await expect(providerFetch(`${origin}/`, paid)).rejects.toMatchObject({ code: "ENCLAVA_PROOF_TIMEOUT" });
+      await expect(providerFetch(`${origin}/`, paid)).rejects.toThrow("backoff");
+      expect(requests).toHaveLength(0);
+      expect(proofs).toHaveLength(1);
+    } finally { clock.mockRestore(); }
+  });
+
+  it("does not back off a 404 as a temporary outage", async () => {
+    const providerFetch = createEnclavaProviderFetch(options());
+    replyProof = res => res.writeHead(404).end("secret");
+    for (let i = 0; i < 2; i++) {
+      await expect(providerFetch(`${origin}/`, paid)).rejects.toMatchObject({
+        code: "ENCLAVA_PROOF_HTTP", message: "Enclava proof endpoint returned HTTP 404", cause: undefined,
+      });
+    }
+    expect(proofs).toHaveLength(2);
+    expect(requests).toHaveLength(0);
+  });
+
+  it("reports a reset on the proof socket without sending inference", async () => {
+    replyProof = res => res.destroy();
+    const providerFetch = createEnclavaProviderFetch(options());
+    const clock = vi.spyOn(performance, "now").mockReturnValue(0);
+    try {
+      await expect(providerFetch(`${origin}/`, paid))
+        .rejects.toMatchObject({ code: "ENCLAVA_PROOF_NETWORK", message: expect.stringContaining("ECONNRESET") });
+      clock.mockReturnValue(9_999);
+      await expect(providerFetch(`${origin}/`, paid)).rejects.toThrow("backoff");
+      clock.mockReturnValue(10_000);
+      await expect(providerFetch(`${origin}/`, paid)).rejects.toMatchObject({ code: "ENCLAVA_PROOF_NETWORK" });
+      expect(proofs).toHaveLength(2);
+      expect(requests).toHaveLength(0);
+    } finally { clock.mockRestore(); }
+  });
+
+  it("keeps proof timeout distinct from an appraisal rejection", async () => {
+    replyProof = () => {};
+    await expect(createEnclavaProviderFetch({ ...options(), proofTimeoutMs: 100 })(`${origin}/`, paid))
+      .rejects.toMatchObject({ code: "ENCLAVA_PROOF_TIMEOUT", message: expect.stringContaining("100 ms") });
+    expect(requests).toHaveLength(0);
+  });
+
+  it("does not log malformed proof data or remote headers", async () => {
+    replyProof = res => res.writeHead(200, { "content-type": "text/secret" }).end("secret");
+    await expect(createEnclavaProviderFetch(options())(`${origin}/`, paid))
+      .rejects.toMatchObject({ code: "ENCLAVA_PROOF_MALFORMED", cause: undefined, message: expect.not.stringContaining("secret") });
+    expect(requests).toHaveLength(0);
   });
 
   it("retries a rate-limited proof fetch before writing the paid request", async () => {

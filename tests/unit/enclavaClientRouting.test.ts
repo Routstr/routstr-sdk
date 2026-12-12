@@ -1,8 +1,10 @@
+import { createMemoryRequestLifecycleDriver } from "../../storage/requestLifecycle";
+import { safeEventData, sanitizeFields } from "../../storage/requestLifecycle/privacy";
 import { createMemoryUsageTrackingDriver } from "../../storage/usageTracking/memory";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { RoutstrClient, type EnclavaOperation, type RoutstrClientConfig, type RouteRequestParams } from "../../client/RoutstrClient";
 import { ambientProviderFetch, ProviderDeadlineError, ProviderPrewriteError, type ProviderFetch } from "../../client/ProviderFetch";
-import { isEnclavaNotEligibleError } from "../../client/EnclavaErrors";
+import { EnclavaProviderPrewriteError, isEnclavaNotEligibleError } from "../../client/EnclavaErrors";
 import type { EnclavaTransport } from "../../client/EnclavaTrust";
 import { setAttestationMetadata } from "../../client/attestationMetadata";
 import { ProviderTopUpUnresolvedError } from "../../wallet/BalanceManager";
@@ -182,6 +184,35 @@ describe("Enclava client routing on the API-key flow", () => {
   it("rejects exclude: the mode no longer exists", () => {
     const h = harness();
     expect(() => h.client.setEnclavaMode("exclude" as never)).toThrow(/Invalid Enclava mode/);
+  });
+
+  it.each(["ENCLAVA_PROOF_TIMEOUT", "ENCLAVA_PROOF_NETWORK", "ENCLAVA_PROOF_HTTP_TRANSIENT",
+    "ENCLAVA_PROOF_HTTP", "ENCLAVA_PROOF_UNAVAILABLE", "ENCLAVA_PROOF_MALFORMED", "ENCLAVA_CHANNEL_UNVERIFIED"] as const)("fails over with appropriate cooldown for %s", async code => {
+    const h = harness();
+    const strike = vi.spyOn(h.client.getProviderManager(), "markFailed");
+    h.wire.mockRejectedValueOnce(new EnclavaProviderPrewriteError(code, "failed before write"));
+    const response = await h.routedRequest();
+    await response.finalize?.();
+    expect(h.names().slice(0, 2)).toEqual([`${A}v1/responses`, `${B}v1/responses`]);
+    const transient = ["ENCLAVA_PROOF_TIMEOUT", "ENCLAVA_PROOF_NETWORK", "ENCLAVA_PROOF_HTTP_TRANSIENT"].includes(code);
+    expect(strike).toHaveBeenCalledTimes(transient ? 0 : 1);
+    if (!transient) expect(strike.mock.calls[0]?.[1]).toContain(`code=${code}`);
+  });
+
+  it.each(["ENCLAVA_PROOF_TIMEOUT", "ENCLAVA_PROOF_NETWORK", "ENCLAVA_PROOF_HTTP_TRANSIENT",
+    "ENCLAVA_PROOF_HTTP", "ENCLAVA_PROOF_UNAVAILABLE", "ENCLAVA_PROOF_MALFORMED"] as const)("persists %s but not remote text", async code => {
+    const h = harness();
+    const driver = createMemoryRequestLifecycleDriver();
+    const error = new EnclavaProviderPrewriteError(code, "private upstream text");
+    h.wire.mockRejectedValueOnce(error);
+    await expect(h.request({ trackLifecycle: true, requestLifecycleDriver: driver, pinnedProvider: true })).rejects.toBe(error);
+    const [request] = await driver.list();
+    const trace = await driver.getTrace(request.requestId);
+    const fields = { failurePhase: "attestation", errorType: error.name, errorCode: code };
+    expect(trace?.attempts[0]).toMatchObject(fields);
+    expect(JSON.stringify(trace)).not.toContain(error.message);
+    expect(sanitizeFields(fields)).toEqual(fields);
+    expect(safeEventData(fields)).toEqual(fields);
   });
 
   it("selects a TEE node instead of the cheapest ambient node; fails over prewrite to another pin", async () => {

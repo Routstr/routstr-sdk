@@ -5,7 +5,7 @@ import { EnclavaProviderPrewriteError, isEnclavaPrewriteError } from "./EnclavaE
 import { verifyEnclavaListingClaim } from "./EnclavaIdentityPolicy";
 import { isEnclavaPolicyError, validatePinIdentity } from "./EnclavaRelease";
 import type { EnclavaMode, EnclavaTransport } from "./EnclavaTrust";
-import { createEnclavaProviderFetch, type EnclavaProviderConfig } from "./NodeEnclavaTransport";
+import { createOriginFetch, type ProofHolds, type EnclavaProviderConfig } from "./NodeEnclavaTransport";
 import { createBundledEnclavaAppraiser } from "./EnclavaAttest";
 import { ambientProviderFetch, ProviderPrewriteError, type ProviderFetch } from "./ProviderFetch";
 
@@ -73,8 +73,8 @@ export function checkEnclavaPinListing(
   } catch (error) {
     // Listing checks never raise the release-authorization code; the identity
     // vocabulary here is the narrower one callers switch on.
-    const code = isEnclavaPrewriteError(error) && error.code !== "ENCLAVA_CHANNEL_UNVERIFIED" &&
-        error.code !== "ENCLAVA_RELEASE_UNAUTHORIZABLE"
+    const code = isEnclavaPrewriteError(error) &&
+        (error.code === "ENCLAVA_IDENTITY_MISMATCH" || error.code === "ENCLAVA_POLICY_MISMATCH")
       ? error.code : "ENCLAVA_IDENTITY_UNAVAILABLE";
     return { ok: false, origin, code, reason: error instanceof Error ? error.message : String(error) };
   }
@@ -144,6 +144,7 @@ export function createEnclavaTransport({ pins = [], modelManager, discoveryAdapt
     throw new TypeError("Enclava configuration requires the shared ModelManager with this client's discovery adapter");
   }
   const signer = releasePubkey ?? modelManager.getReleasePubkey();
+  const proofHolds: ProofHolds = new Map();
   const defaultAppraiser = appraiser ?? createBundledEnclavaAppraiser();
   /**
    * Entries are per origin *and* admission policy: the same origin is read
@@ -191,7 +192,7 @@ export function createEnclavaTransport({ pins = [], modelManager, discoveryAdapt
     const readListingForOrigin = () => readListing(modelManager, origin, signer, policy);
     const override = overrides.get(origin);
     return {
-      fetch: createEnclavaProviderFetch({
+      fetch: createOriginFetch({
         ...(override ?? (ca === undefined ? {} : { ca })),
         origin,
         releasePubkey: signer,
@@ -205,7 +206,7 @@ export function createEnclavaTransport({ pins = [], modelManager, discoveryAdapt
         resolveIdentity: () => modelManager.readEnclavaIdentity(origin, signer, policy),
         resolveIdentities: () => modelManager.readEnclavaCandidates(origin, signer, policy)
           .map(candidate => ({ announcement: candidate.announcement, releases: candidate.releases })),
-      }),
+      }, proofHolds),
       async prime(forceRefresh) {
         try {
           await modelManager.primeEnclavaIdentity(origin, signer, forceRefresh, policy);
