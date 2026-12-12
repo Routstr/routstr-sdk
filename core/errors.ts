@@ -6,7 +6,7 @@ import { markError, matchesError } from "./errorBrand";
  */
 
 import type { ParsedCoreError } from "./errorTypes";
-import type { AttestationMetadata } from "./types";
+import type { AttestationMetadata, FundingUnavailableReason } from "./types";
 
 /**
  * Error thrown when balance is insufficient for an operation
@@ -14,6 +14,12 @@ import type { AttestationMetadata } from "./types";
 export class InsufficientBalanceError extends Error {
   /** Node payment context, including msat amounts and the pricing audit trail. */
   parsedError?: ParsedCoreError;
+  /**
+   * Set when the shortfall is not exhaustion: the wallet holds the funds but
+   * cannot hand them to this provider as a Cashu token. See
+   * `FundingUnavailableReason`.
+   */
+  fundingUnavailable?: FundingUnavailableReason;
   constructor(
     public required: number,
     public available: number,
@@ -78,6 +84,7 @@ export class ProviderMintBalanceError extends InsufficientBalanceError {
           ? ` (largest accepted mint balance: ${maxMintBalance} sats from ${maxMintUrl})`
           : "")
     );
+    this.fundingUnavailable = "no-compatible-mint";
     markError(this, "ProviderMintBalanceError");
     this.name = "ProviderMintBalanceError";
   }

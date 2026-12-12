@@ -53,6 +53,7 @@ import {
   FailoverError,
   InsufficientBalanceError,
   toInsufficientBalanceError,
+  isInsufficientBalanceError,
   ProviderMintBalanceError,
   isProviderMintBalanceError,
   TokenAlreadySpentError,
@@ -196,10 +197,14 @@ export function isRefundPendingKeyError(e: unknown): e is RefundPendingKeyError 
   return matchesError(e, "RefundPendingKeyError");
 }
 
+function isThrottledFunding(error: unknown): error is InsufficientBalanceError {
+  return isInsufficientBalanceError(error) && error.fundingUnavailable === "rate-limited-mint";
+}
+
 // Only the preflight funding block may hand these failures to its failover
 // loop. A typed error from exhausted inference failover must not restart it.
 class PreflightFundingError extends Error {
-  constructor(readonly failure: ProviderPrewriteError | ProviderMintBalanceError | RefundPendingKeyError | ProviderTopUpUnresolvedError) {
+  constructor(readonly failure: ProviderPrewriteError | InsufficientBalanceError | RefundPendingKeyError | ProviderTopUpUnresolvedError) {
     super("Provider funding failed before inference", { cause: failure });
   }
 }
@@ -1534,7 +1539,7 @@ export class RoutstrClient {
         });
         return spendResult;
       } catch (error) {
-        if (isProviderPrewriteError(error) || isProviderMintBalanceError(error) || isRefundPendingKeyError(error) || isProviderTopUpUnresolvedError(error)) {
+        if (isProviderPrewriteError(error) || isProviderMintBalanceError(error) || isThrottledFunding(error) || isRefundPendingKeyError(error) || isProviderTopUpUnresolvedError(error)) {
           throw new PreflightFundingError(error);
         }
         throw error;
@@ -2627,6 +2632,11 @@ export class RoutstrClient {
       retryCount < MAX_RETRIES_PER_PROVIDER
     ) {
       const failedMintUrl = params.selectedMintUrl || mintUrl;
+      if (parsedError.type === CoreErrorType.MINT_RATE_LIMITED) {
+        this.balanceManager.recordMintRateLimit(
+          baseUrl, failedMintUrl, retryAfterDeadline(upstream?.headers["retry-after"])
+        );
+      }
       const excludeMints = Array.from(
         new Set([...(params.excludeMints || []), failedMintUrl])
       );
@@ -2650,6 +2660,7 @@ export class RoutstrClient {
           signal: params.signal,
         });
       } catch (error) {
+        if (isThrottledFunding(error)) insufficientBalance = error;
         this._log(params.logger,
           "WARN",
           `[RoutstrClient] _handleErrorResponse: no compatible alternative mint for ${baseUrl}; trying provider failover`,
@@ -2850,7 +2861,18 @@ export class RoutstrClient {
               ? toInsufficientBalanceError(topupResult.parsedError) : undefined;
             const legacyInsufficient = !topupResult.parsedError?.details &&
               message.includes("Insufficient balance");
-            if (topupResult.providerMintsShort) {
+            if (topupResult.fundingUnavailable === "rate-limited-mint") {
+              insufficientBalance = new InsufficientBalanceError(
+                topupResult.required ?? params.requiredSats,
+                topupResult.available ?? 0,
+                topupResult.maxMintBalance,
+                topupResult.maxMintUrl,
+                message
+              );
+              insufficientBalance.fundingUnavailable = topupResult.fundingUnavailable;
+              insufficientBalance.parsedError = parsedError;
+              tryNextProvider = true;
+            } else if (topupResult.providerMintsShort) {
               // The wallet is funded, but not on a mint this provider
               // accepts. Fail over to a provider that does; only surface
               // this (as a 402) if every provider is exhausted.
@@ -3454,7 +3476,7 @@ export class RoutstrClient {
           break;
         } catch (error) {
           throwIfFundingAborted(params.signal);
-          if (isProviderMintBalanceError(error) || isRefundPendingKeyError(error) || isProviderPrewriteError(error) || isProviderTopUpUnresolvedError(error)) {
+          if (isProviderMintBalanceError(error) || isThrottledFunding(error) || isRefundPendingKeyError(error) || isProviderPrewriteError(error) || isProviderTopUpUnresolvedError(error)) {
             if (isProviderPrewriteError(error) || isProviderTopUpUnresolvedError(error)) {
               if (isProviderPrewriteError(error)) prewriteError ??= error;
               // A funded but blocked node is not a transport failure; strike it
@@ -3477,6 +3499,7 @@ export class RoutstrClient {
               `[RoutstrClient] _handleErrorResponse: ${error.name} on ${nextProvider}; trying another provider`
             );
             if (isProviderMintBalanceError(error)) providerMintBalance ??= error;
+            if (isThrottledFunding(error)) insufficientBalance ??= error;
             attemptedForSpend.add(nextProvider);
             failures.attemptedProviders.add(nextProvider);
             failures.providerWideExclusions.add(nextProvider);
@@ -4378,12 +4401,14 @@ export class RoutstrClient {
         `[RoutstrClient] _spendToken: No existing API key for ${baseUrl}, creating new one via Cashu`
       );
       const initialAmount = this._bootstrapDepositAmount(amount);
+      const rateLimitedMints = this.balanceManager.getRateLimitedMints(baseUrl);
       const spendResult = await this.cashuSpender.spend({
         enclavaMode: params.mode,
         mintUrl: mintUrl,
         amount: initialAmount,
         baseUrl,
-        excludeMints,
+        excludeMints: [...new Set([...excludeMints, ...rateLimitedMints])],
+        rateLimitedMints,
         signal: params.signal,
       });
 

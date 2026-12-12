@@ -264,6 +264,23 @@ describe("RoutstrClient 402 top-up validation", () => {
     expect(retry).toHaveBeenCalledOnce();
   });
 
+  it("retains throttled wallet amounts and node pricing after failover exhaustion", async () => {
+    const { client } = createClient();
+    const manager = client.getBalanceManager();
+    vi.spyOn(manager, "getTokenBalance").mockResolvedValue({
+      amount: 0, reserved: 0, unit: "msat", apiKey: API_KEY,
+    });
+    vi.spyOn(manager as any, "_topUpImpl").mockResolvedValue({
+      success: false, message: "Mint is throttled", fundingUnavailable: "rate-limited-mint",
+      required: 41, available: 500, maxMintBalance: 300, maxMintUrl: "https://mint.example",
+    });
+    await expect(handle402(client, JSON.stringify({ error: structuredError }))).rejects.toMatchObject({
+      name: "InsufficientBalanceError", fundingUnavailable: "rate-limited-mint",
+      required: 41, available: 500, maxMintBalance: 300, maxMintUrl: "https://mint.example",
+      parsedError: { pricing: structuredDetails.pricing },
+    });
+  });
+
   it("maps structured top-up shortfalls to sats and exposes pricing after failover exhaustion", async () => {
     const { parseCoreError } = await import("../../core/errorTypes");
     const { client } = createClient();

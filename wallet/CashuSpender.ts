@@ -49,6 +49,13 @@ export interface SpendOptions {
   /** Array of mint URLs to exclude (for retry logic) */
   excludeMints?: string[];
 
+  /**
+   * Subset of `excludeMints` skipped only because the mint is throttling the
+   * provider. Kept separate so a failed spend can report a rate limit rather
+   * than wallet exhaustion.
+   */
+  rateLimitedMints?: string[];
+
   /** Current retry count (for internal recursion) */
   retryCount?: number;
 
@@ -335,6 +342,7 @@ export class CashuSpender {
       baseUrl,
       p2pkPubkey,
       excludeMints = [],
+      rateLimitedMints = [],
       retryCount = 0,
       signal,
     } = options;
@@ -349,6 +357,7 @@ export class CashuSpender {
         baseUrl,
         p2pkPubkey,
         excludeMints,
+        rateLimitedMints,
         retryCount,
         signal,
       });
@@ -374,12 +383,18 @@ export class CashuSpender {
               result.errorDetails.maxMintUrl
             );
           }
-          throw new InsufficientBalanceError(
+          const insufficient = new InsufficientBalanceError(
             result.errorDetails.required,
             result.errorDetails.available,
             result.errorDetails.maxMintBalance,
-            result.errorDetails.maxMintUrl
+            result.errorDetails.maxMintUrl,
+            result.errorDetails.fundingUnavailable ? errorMsg : undefined
           );
+          // Carry the reason past the throw: the caller can fund this key over
+          // Lightning, and "insufficient balance" would send it looking for
+          // funds that are already there.
+          insufficient.fundingUnavailable = result.errorDetails.fundingUnavailable;
+          throw insufficient;
         }
 
         throw new Error(errorMsg);
@@ -470,6 +485,7 @@ export class CashuSpender {
         amount: adjustedAmount,
         p2pkPubkey,
         excludeMints,
+        rateLimitedMints: options.rateLimitedMints,
         retryCount,
         signal,
       });
@@ -492,6 +508,28 @@ export class CashuSpender {
               maxMintBalance: tokenResult.maxMintBalance ?? 0,
               maxMintUrl: tokenResult.maxMintUrl ?? "",
               providerMintsShort: true,
+              fundingUnavailable: "no-compatible-mint",
+              providerBaseUrl: tokenResult.providerBaseUrl,
+              acceptedMints: tokenResult.acceptedMints,
+            },
+          };
+        }
+
+        if (tokenResult.fundingUnavailable === "rate-limited-mint") {
+          // The funded mint the provider accepts is throttled upstream. Do not
+          // report exhaustion: the balance is there, the provider will not take
+          // it as a Cashu token right now.
+          return {
+            token: null,
+            status: "failed",
+            balance: 0,
+            error: tokenResult.error || "Accepted mint is rate-limiting requests",
+            errorDetails: {
+              required: adjustedAmount,
+              available: totalAvailableBalance,
+              maxMintBalance: tokenResult.maxMintBalance ?? 0,
+              maxMintUrl: tokenResult.maxMintUrl ?? "",
+              fundingUnavailable: "rate-limited-mint",
               providerBaseUrl: tokenResult.providerBaseUrl,
               acceptedMints: tokenResult.acceptedMints,
             },
