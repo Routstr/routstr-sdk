@@ -72,6 +72,7 @@ export class StreamProcessor {
     let citations: string[] | undefined;
     let annotations: AnnotationData[] | undefined;
     let responseId: string | undefined;
+    let error: string | undefined;
 
     try {
       while (true) {
@@ -126,6 +127,9 @@ export class StreamProcessor {
           if (parsed.responseId) {
             responseId = parsed.responseId;
           }
+          if (parsed.error) {
+            error = parsed.error;
+          }
           if (parsed.citations) {
             citations = parsed.citations;
           }
@@ -153,6 +157,7 @@ export class StreamProcessor {
       finish_reason,
       citations,
       annotations,
+      ...(error && { error }),
     };
   }
 
@@ -169,16 +174,16 @@ export class StreamProcessor {
     annotations?: AnnotationData[];
     images?: ImageData[];
     responseId?: string;
+    error?: string;
   } | null {
     if (!line.trim()) return null;
 
-    // SSE data lines start with "data: "
-    if (!line.startsWith("data: ")) {
-      // Show "Generating..." for non-data lines if no content yet
+    // SSE data lines start with "data:"; the space after the colon is optional
+    if (!line.startsWith("data:")) {
       return null;
     }
 
-    const jsonData = line.slice(6);
+    const jsonData = line.slice(line.startsWith("data: ") ? 6 : 5);
 
     if (jsonData === "[DONE]") {
       return null;
@@ -232,6 +237,12 @@ export class StreamProcessor {
       // Extract annotations
       if (parsed.annotations) {
         result.annotations = parsed.annotations;
+      }
+
+      if (parsed.error) {
+        const message = typeof parsed.error === "string" ? parsed.error : parsed.error.message;
+        result.error =
+          typeof message === "string" && message.trim() ? message : "The provider stopped with an error.";
       }
 
       // Extract finish reason
