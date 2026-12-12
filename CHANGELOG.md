@@ -86,6 +86,39 @@ a breaking change to `EnclavaTrustSpec`; the daemon side follows in
   semantic gain. The doc comment now says so, and release signer wording
   replaces "pinned signer" in release errors and docs.
 
+### Provider Lightning lifecycle: fund, recover and refund by BOLT11
+
+`LightningPayments` gives an application explicit control over a provider key's
+balance. It never pays an invoice, never retries a POST and never logs a
+credential: the caller pays the BOLT11 outside the SDK and hands it back. It
+needs a node serving the `/v2/lightning` endpoints (`routstr-rs` 0.5.0 or
+later); on a node without them the invoice calls fail explicitly with the
+node's own status rather than being retried.
+
+- **`createInvoice({ baseUrl, purpose, amountSats, apiKey? })`** posts to
+  `v2/lightning/invoice`. `purpose: "create"` opens a key and sends no
+  authorization, `"topup"` adds to an existing one and sends the `sk-` key.
+  `amountSats` must be an integer between 1 and 1,000,000.
+- **`getInvoiceStatus(baseUrl, invoiceId)`** and **`recoverInvoice(baseUrl,
+  bolt11)`** read settlement. `recoverInvoice` is the way back from a lost
+  response: an unpaid invoice stays recoverable by its BOLT11, so a timeout is
+  not a reason to pay again.
+- **`acceptPaidInvoice(baseUrl, status, storage)`** stores the `api_key` a paid
+  invoice carries, then re-reads the balance through `v1/wallet/info` rather
+  than trusting the amount. It refuses to replace a key already stored for that
+  provider — a second key is a second balance, and the paid invoice has to stay
+  recoverable instead.
+- **`refundToLightning(baseUrl, apiKey, lightningAddress)`** posts to
+  `v1/wallet/refund` and is the only call that moves sats out. Results carry the
+  provider's `refund_id` and status, plus `fee_msats` and `remaining_msats`: the
+  provider holds back a fee reserve on the key, and a repeat refund replays the
+  same claim instead of paying a second time.
+- **A failure keeps the credential.** `LightningPaymentError` carries the HTTP
+  status and the provider's structured `detail`, and an ambiguous payout is
+  indistinguishable from a successful one — recover by BOLT11 or by the refund
+  id rather than deleting the key or re-sending the payment.
+- **The refund amount is the gross debited balance**, not necessarily the net
+  Lightning proceeds.
 ## 0.6.2
 
 ### A pinned model path reserves against that route's own limits
