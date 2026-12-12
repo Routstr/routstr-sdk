@@ -153,7 +153,9 @@ export interface EnclavaAttestationErrorDetails {
  */
 export class EnclavaAttestationError extends Error {
   readonly code: EnclavaAttestationErrorCode;
+  /** Proof endpoint status, not an inference response. */
   readonly httpStatus?: number;
+  /** Set when the proof fetch deadline expires, not when a caller cancels. */
   readonly timedOut?: boolean;
   readonly origin?: string;
   readonly reasonCodes: string[];

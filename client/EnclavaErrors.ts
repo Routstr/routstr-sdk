@@ -18,12 +18,6 @@ export class EnclavaProviderPrewriteError extends ProviderPrewriteError {
   }
 }
 
-/** Only a temporary proof-service outage can skip the provider-wide strike. */
-export function isTransientProofFailure(error: unknown): boolean {
-  return isEnclavaPrewriteError(error) && (error.code === "ENCLAVA_PROOF_TIMEOUT" ||
-    error.code === "ENCLAVA_PROOF_NETWORK" || error.code === "ENCLAVA_PROOF_HTTP_TRANSIENT");
-}
-
 export type EnclavaNotEligibleReason = "no-eligible-provider" | "no-enclave-claim";
 
 export class EnclavaNotEligibleError extends Error {

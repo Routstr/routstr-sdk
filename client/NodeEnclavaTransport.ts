@@ -25,6 +25,7 @@ import {
 } from "./EnclavaRelease";
 import { setAttestationMetadata } from "./attestationMetadata";
 import { isNetworkErrorCode, isTransientSocketErrorCode } from "../wallet/tokenUtils";
+import { proofBackoffMs } from "./enclavaProofBackoff";
 import { EnclavaProviderPrewriteError } from "./EnclavaErrors";
 export { EnclavaProviderPrewriteError } from "./EnclavaErrors";
 import { ProviderDeadlineError, isProviderDeadlineError, isProviderPrewriteError, type ProviderFetch } from "./ProviderFetch";
@@ -85,7 +86,7 @@ export interface EnclavaProviderConfig {
    * Default 30 s, capped at 300 s; `0` appraises every request.
    */
   ttlMs?: number;
-  /** Backoff for a rejected/inconclusive appraisal. Proof and HTTP 429 failures are never cached. `0` disables it. */
+  /** Backoff for a rejected/inconclusive appraisal. Independent of transient proof backoff. `0` disables it. */
   failureTtlMs?: number;
 }
 
@@ -321,6 +322,13 @@ function assertTlsBindingRuntime(): void {
 
 /** One TLS socket per sensitive request. Never hand bytes to HTTP before appraisal. */
 export function createEnclavaProviderFetch(config: EnclavaProviderConfig): ProviderFetch {
+  return createOriginFetch(config, new Map());
+}
+
+// One map per transport, shared by both admission policies. Never share a PASS or
+// a rejection across policies: only the availability of the proof endpoint.
+export type ProofHolds = Map<string, { until: number; code: EnclavaProviderPrewriteError["code"] }>;
+export function createOriginFetch(config: EnclavaProviderConfig, proofHolds: ProofHolds): ProviderFetch {
   assertTlsBindingRuntime();
   const { origin, releasePubkey, ca, appraiser } = config;
   const resolveIdentity = config.resolveIdentity.bind(config);
@@ -463,28 +471,29 @@ export function createEnclavaProviderFetch(config: EnclavaProviderConfig): Provi
     return currentPolicy;
   };
 
-  // Never interpolate remote bodies, content types, URLs or arbitrary exception messages.
-  function proofFailure(error: unknown, expired: boolean, downloaded: boolean) {
+  // Do not attach the original cause: even its message may contain remote headers.
+  function proofFailure(error: unknown, expired: boolean, bundleReceived: boolean): EnclavaProviderPrewriteError {
     const detail = error instanceof EnclavaAttestationError ? error : undefined;
     if (expired || detail?.timedOut) return new EnclavaProviderPrewriteError("ENCLAVA_PROOF_TIMEOUT",
-      `Enclava proof retrieval timed out (shared budget: ${proofTimeoutMs} ms)`, error);
+      `Enclava proof retrieval timed out (shared budget: ${proofTimeoutMs} ms)`);
     const status = detail?.httpStatus;
     if (status !== undefined && Number.isInteger(status)) {
       const transient = status === 408 || status === 429 || status >= 500;
       return new EnclavaProviderPrewriteError(transient ? "ENCLAVA_PROOF_HTTP_TRANSIENT" : "ENCLAVA_PROOF_HTTP",
-        `Enclava proof endpoint returned HTTP ${status}`, error);
+        `Enclava proof endpoint returned HTTP ${status}`);
     }
-    if (downloaded || detail?.code === "ENCLAVA_BUNDLE_MALFORMED" || detail?.code === "ENCLAVA_BUNDLE_TOO_LARGE") {
-      return new EnclavaProviderPrewriteError("ENCLAVA_PROOF_MALFORMED", "Enclava proof bundle is malformed or too large", error);
+    if (bundleReceived || detail?.code === "ENCLAVA_BUNDLE_MALFORMED" || detail?.code === "ENCLAVA_BUNDLE_TOO_LARGE") {
+      return new EnclavaProviderPrewriteError("ENCLAVA_PROOF_MALFORMED", "Enclava proof bundle is malformed or too large");
     }
     const code = (detail?.cause as { code?: unknown } | undefined)?.code;
     if (isNetworkErrorCode(code) || isTransientSocketErrorCode(code)) {
-      return new EnclavaProviderPrewriteError("ENCLAVA_PROOF_NETWORK", `Enclava proof connection failed (${code})`, error);
+      return new EnclavaProviderPrewriteError("ENCLAVA_PROOF_NETWORK", `Enclava proof connection failed (${code})`);
     }
-    return new EnclavaProviderPrewriteError("ENCLAVA_PROOF_UNAVAILABLE", "Enclava proof retrieval failed before appraisal", error);
+    return new EnclavaProviderPrewriteError("ENCLAVA_PROOF_UNAVAILABLE", "Enclava proof retrieval failed before appraisal");
   }
 
-  const fetchProof: typeof fetch = async (input, init) => {
+  const fetchProof = async (input: Parameters<typeof fetch>[0], init: RequestInit | undefined,
+    onRateLimit: (delay?: number) => void): Promise<Response> => {
     const url = sameOriginUrl(input, origin);
     const signal = init?.signal ?? AbortSignal.timeout(proofTimeoutMs);
     const deadline = performance.now() + proofTimeoutMs;
@@ -495,14 +504,16 @@ export function createEnclavaProviderFetch(config: EnclavaProviderConfig): Provi
         limit: MAX_ENCLAVA_PROOF_BUNDLE_BYTES, rejectRedirect: true }, signal);
       if (response.status !== 429) return response;
       void response.body?.cancel().catch(() => {});
-      if (attempt >= 3) return response;
       const header = response.headers.get("retry-after");
       const seconds = header === null ? NaN : Number(header);
       const at = header !== null && Number.isFinite(seconds) ? Date.now() + seconds * 1000 : header === null ? NaN : Date.parse(header);
       const retryAfter = Number.isFinite(at) ? Math.max(0, at - Date.now()) : undefined;
       const delay = retryAfter ?? Math.min(5_000, 500 * 2 ** (attempt - 1)) + Math.floor(Math.random() * 250);
       // Never sleep past the proof budget; surface the 429 instead of hanging.
-      if (performance.now() + delay >= deadline) return response;
+      if (attempt >= 3 || performance.now() + delay >= deadline) {
+        onRateLimit(retryAfter);
+        return response;
+      }
       await inTime(new Promise(resolve => setTimeout(resolve, delay)), signal);
     }
   };
@@ -675,16 +686,30 @@ export function createEnclavaProviderFetch(config: EnclavaProviderConfig): Provi
             // endpoint answers for every claim. It is therefore terminal for the
             // request — letting it become a candidate verdict would retry the
             // network once per claim, and a client may hold many.
+            const hold = proofHolds.get(origin);
+            if (hold && hold.until > performance.now()) {
+              throw new EnclavaProviderPrewriteError(hold.code, `Enclava proof retrieval in backoff (${hold.code})`);
+            }
+            if (hold) proofHolds.delete(origin);
+            let retryAfterMs: number | undefined;
             try {
               proof = await inTime(fetchEnclavaProofBundle(origin, {
-                fetchImpl: fetchProof, timeoutMs: budget.remainingMs(), signal: budget.signal,
+                fetchImpl: (input, init) => fetchProof(input, init, delay => { retryAfterMs = delay; }),
+                timeoutMs: budget.remainingMs(), signal: budget.signal,
               }), budget.signal);
               checkBudget();
               budget.guard("after retrieving the proof bundle");
               selector = readEnclavaReleaseSelector(proof.bundle);
             } catch (error) {
               signal.throwIfAborted();
-              throw proofFailure(error, budget.signal.aborted || budget.exhausted(), proof !== undefined);
+              const failure = proofFailure(error, budget.signal.aborted || budget.exhausted(), proof !== undefined);
+              const duration = proofBackoffMs(failure, retryAfterMs);
+              const until = performance.now() + duration;
+              // Concurrent probes must not shorten a Retry-After already observed.
+              if (duration && until > (proofHolds.get(origin)?.until ?? 0)) {
+                proofHolds.set(origin, { until, code: failure.code });
+              }
+              throw failure;
             }
           }
           // Per candidate: a different node tuple is a different verifier policy.
@@ -715,7 +740,7 @@ export function createEnclavaProviderFetch(config: EnclavaProviderConfig): Provi
         } catch (error) {
           // Back off a rejected/inconclusive verdict for this channel. Proof
           // fetch and HTTP 429 failures are not appraisal results and are never
-          // cached here: retrying must reach the network again. Only an
+          // cached here: origin-wide holds are separate. Only an
           // appraisal that actually ran arms the window, and it is armed from
           // that appraisal's own verdict, so reporting a cached failure on a
           // later request cannot extend it.

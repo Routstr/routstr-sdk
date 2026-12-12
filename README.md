@@ -223,9 +223,11 @@ response metadata records the cached appraisal's `bundle_sha256` and
 re-resolved from the store before every write on both paths, so a release that
 expires, is withdrawn or is superseded inside the window still refuses the
 write. `failureTtlMs` (default 5 s, `0` disables) backs off a rejected or
-inconclusive verdict without fetching again; proof-fetch and HTTP 429 failures
-are never cached that way. Proof-endpoint 429s are retried with bounded
-backoff. A synchronous WASM appraisal can block the Node event loop even when
+inconclusive verdict without fetching again. A separate hold applies only when
+a fresh proof is needed: 10 s for connection failures, 15 s for timeouts or
+HTTP 408/5xx. After bounded retries, a 429 honors `Retry-After` (1–60 s,
+default 15 s). The hold is per origin within a transport, shared across modes.
+It neither marks the provider down nor permits unverified inference. A synchronous WASM appraisal can block the Node event loop even when
 over budget.
 
 **Residual risk of the reuse window.** Within `ttlMs`, a deployment that changes

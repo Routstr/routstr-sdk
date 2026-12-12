@@ -1,6 +1,7 @@
 import { eligibleForMode } from "./EnclavaTrust";
 import type { EnclavaMode, EnclavaOptions, EnclavaTransport } from "./EnclavaTrust";
-import { EnclavaNotEligibleError, isEnclavaPrewriteError, isTransientProofFailure } from "./EnclavaErrors";
+import { EnclavaNotEligibleError, isEnclavaPrewriteError } from "./EnclavaErrors";
+import { proofBackoffMs } from "./enclavaProofBackoff";
 import {
   guardedProviderFetch,
   ambientProviderFetch,
@@ -1226,7 +1227,9 @@ export class RoutstrClient {
         // does rule it out for funding, so it earns a provider-wide strike and
         // a skip for the rest of this request.
         if (isProviderPrewriteError(error) || isProviderTopUpUnresolvedError(error)) {
-          if (!isTransientProofFailure(error)) this.providerManager.markFailed(current.baseUrl, error.name);
+          if (proofBackoffMs(error) === 0) {
+            this.providerManager.markFailed(current.baseUrl, isEnclavaPrewriteError(error) ? error.code : error.name);
+          }
         }
         const reason = isProviderPrewriteError(error) ? "provider_prewrite"
           : isProviderTopUpUnresolvedError(error) ? "provider_topup_unresolved"
@@ -3161,6 +3164,7 @@ export class RoutstrClient {
 
     const failReason = [
       `status=${status}`,
+      enclave ? `code=${enclave.code}` : null,
       resolvedRequestId ? `requestId=${resolvedRequestId}` : null,
       parsedError.type ? `type=${parsedError.type}` : null,
       parsedError.code ? `code=${parsedError.code}` : null,
@@ -3186,7 +3190,7 @@ export class RoutstrClient {
       !upstreamRequestError &&
       !requestPayloadTooLarge &&
       !unknownPathError &&
-      !isTransientProofFailure(prewriteError) &&
+      proofBackoffMs(prewriteError) === 0 &&
       !localWalletShortfall
     ) {
       if (status === -1 && !prewriteError) {
@@ -3463,7 +3467,9 @@ export class RoutstrClient {
               if (isProviderPrewriteError(error)) prewriteError ??= error;
               // A funded but blocked node is not a transport failure; strike it
               // provider-wide so routing stops offering it while it is stuck.
-              if (!isTransientProofFailure(error)) this.providerManager.markFailed(nextProvider, error.name);
+              if (proofBackoffMs(error) === 0) {
+                this.providerManager.markFailed(nextProvider, isEnclavaPrewriteError(error) ? error.code : error.name);
+              }
             }
             if (isProviderTopUpUnresolvedError(error)) {
               failures.topUpUnresolved = keepUnresolvedTopUp(failures.topUpUnresolved, error);
