@@ -132,8 +132,8 @@ describe("CashuSpender provider-mint shortfall", () => {
     );
 
     // spend() wraps _spendInternal; drive it through the real BalanceManager.
-    await expect(
-      spender.spend({ mintUrl: MINIBITS, amount: 105, baseUrl: PROVIDER })
-    ).rejects.toBeInstanceOf(ProviderMintBalanceError);
+    const spend = spender.spend({ mintUrl: MINIBITS, amount: 105, baseUrl: PROVIDER });
+    await expect(spend).rejects.toBeInstanceOf(ProviderMintBalanceError);
+    await expect(spend).rejects.toMatchObject({ fundingUnavailable: "no-compatible-mint" });
   });
 });

@@ -176,6 +176,21 @@ export interface Model {
 }
 
 /**
+ * Why the wallet could not assemble a Cashu deposit for a provider, when the
+ * cause is not wallet exhaustion.
+ *
+ * - `rate-limited-mint`: an accepted mint could cover the deposit but is
+ *   throttled. This takes precedence over funds on an incompatible mint.
+ * - `no-compatible-mint`: a mint outside the provider's advertised set
+ *   could cover the deposit but no usable accepted mint could.
+ *
+ * Neither reason implies that the provider supports Lightning payments.
+ */
+export type FundingUnavailableReason =
+  | "no-compatible-mint"
+  | "rate-limited-mint";
+
+/**
  * Result from spending cashu tokens
  */
 export interface SpendResult {
@@ -201,6 +216,11 @@ export interface SpendResult {
     providerBaseUrl?: string;
     /** Mints the provider advertises as accepted. */
     acceptedMints?: string[];
+    /**
+     * Set when Cashu funding cannot be assembled for a reason Lightning can
+     * solve. See `FundingUnavailableReason`.
+     */
+    fundingUnavailable?: FundingUnavailableReason;
   };
 }
 
@@ -239,6 +259,12 @@ export interface TopUpResult {
   toppedUpAmount?: number;
   message?: string;
   requestId?: string;
+  /**
+   * Set when Cashu funding cannot be assembled for a reason Lightning can
+   * solve. Distinct from `providerMintsShort`, which stays true only for the
+   * incompatible-mint case. See `FundingUnavailableReason`.
+   */
+  fundingUnavailable?: FundingUnavailableReason;
   /** True only when the failed top-up token was actually received back. */
   recoveredToken?: boolean;
   /**
@@ -255,15 +281,15 @@ export interface TopUpResult {
    * exhaustion: the caller should try a provider that accepts a funded mint.
    */
   providerMintsShort?: boolean;
-  /** Provider the top-up was aimed at (when providerMintsShort). */
+  /** Provider the top-up was aimed at (when fundingUnavailable is set). */
   providerBaseUrl?: string;
-  /** Mints the target provider accepts (when providerMintsShort). */
+  /** Mints the target provider accepts (when fundingUnavailable is set). */
   acceptedMints?: string[];
-  /** Amount the provider-mint shortfall needed (when providerMintsShort). */
+  /** Amount the provider-mint shortfall needed (when fundingUnavailable is set). */
   required?: number;
-  /** Total wallet balance available (when providerMintsShort). */
+  /** Total wallet balance available (when fundingUnavailable is set). */
   available?: number;
-  /** Largest balance among the provider's accepted mints. */
+  /** Largest accepted balance, restricted to throttled mints for a rate limit. */
   maxMintBalance?: number;
   /** Mint URL of `maxMintBalance`. */
   maxMintUrl?: string;

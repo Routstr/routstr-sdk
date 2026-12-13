@@ -324,15 +324,17 @@ describe("RoutstrClient._handleErrorResponse — 503 cashu_mint_rate_limited", (
     for (let attempt = 0; attempt < 2; attempt++) {
       const token = `${BOOTSTRAP_TOKEN}_${attempt}`;
       storage.setApiKey(BASE_URL, token);
-      const response = await (client as any)._handleErrorResponse(
+      await expect((client as any)._handleErrorResponse(
         { ...errorParams(token), pinnedProvider: true },
         token,
         503,
         "req-expensive",
         RATE_LIMITED_BODY,
         0
-      );
-      expect(response.status).toBeGreaterThanOrEqual(500);
+      )).rejects.toMatchObject({
+        name: "InsufficientBalanceError", fundingUnavailable: "rate-limited-mint",
+        required: 140, available: 1020, maxMintUrl: MINT_URL, maxMintBalance: 1000,
+      });
       expect(storage.getApiKey(BASE_URL)).toBeNull();
     }
     expect(receiveSpy).toHaveBeenCalledTimes(2);
@@ -352,6 +354,8 @@ describe("RoutstrClient._handleErrorResponse — 503 cashu_mint_rate_limited", (
       expect.objectContaining({ baseUrl: BASE_URL, model: cheapModel }),
     ]);
 
+    // A fresh creation without explicit exclusions must honor the cooldown.
+    expect(client.getBalanceManager().getRateLimitedMints(SECOND_BASE_URL)).toEqual([]);
     // Prove the remaining route is fundable, not just visible in ranking:
     // the cheap request's minimum 7-sat deposit can be issued from mint B.
     vi.spyOn(client.getBalanceManager(), "getTokenBalance").mockResolvedValue({
@@ -364,7 +368,6 @@ describe("RoutstrClient._handleErrorResponse — 503 cashu_mint_rate_limited", (
       mintUrl: MINT_URL,
       amount: 1,
       baseUrl: BASE_URL,
-      excludeMints: [MINT_URL],
     });
     expect(cheapSpend.selectedMintUrl).toBe(FALLBACK_MINT_URL);
     expect(cheapSpend.token).toBe("cashu_cheap_bootstrap_token");
@@ -375,5 +378,7 @@ describe("RoutstrClient._handleErrorResponse — 503 cashu_mint_rate_limited", (
       expect.any(Function),
       undefined
     );
+    vi.mocked(Date.now).mockReturnValue(1_800_000_060_001);
+    expect(client.getBalanceManager().getRateLimitedMints(BASE_URL)).toEqual([]);
   });
 });
