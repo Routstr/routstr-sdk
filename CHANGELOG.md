@@ -119,6 +119,28 @@ node's own status rather than being retried.
   id rather than deleting the key or re-sending the payment.
 - **The refund amount is the gross debited balance**, not necessarily the net
   Lightning proceeds.
+
+### A wallet adapter can pay a BOLT11
+
+`WalletAdapter` gains an optional `sendBolt11(invoice, mintUrl?)` so a provider
+key can be funded over Lightning when no Cashu token reaches the node. It melts
+from the wallet's active mint — one attempt, no retries, no automatic top-up —
+and the cost is the invoice amount plus the mint's NUT-05 `fee_reserve`. When
+there is no active mint the call throws `"No trusted mint available for
+Lightning payment"` instead of choosing one silently.
+
+- **`paid` is not `pending`.** The result is a discriminated union,
+  `{ state: "paid", feePaidMsats?, operationId? } | { state: "pending",
+  operationId? }`. `pending` means the mint accepted the melt without proving
+  settlement — including a timeout — so the caller confirms with
+  `getInvoiceStatus` / `recoverInvoice` and must never re-pay. A flat "payment
+  sent" string, which cannot tell a settled melt from one still in flight, is
+  exactly the shape this type rules out.
+- **The member is optional**, so an adapter with no Lightning capability still
+  satisfies the interface; absence means the funding fallback does not exist
+  there. Nothing in the SDK calls it yet, so current Cashu routing and top-up
+  behavior is unchanged.
+
 ## 0.6.2
 
 ### A pinned model path reserves against that route's own limits
