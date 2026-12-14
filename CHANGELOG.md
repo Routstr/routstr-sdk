@@ -1,5 +1,41 @@
 # Changelog
 
+## Unreleased
+
+### A wallet adapter can pay a BOLT11
+
+`WalletAdapter` gains an optional `sendBolt11(invoice, options?)` so a provider
+key can be funded over Lightning when no Cashu token reaches the node. It melts
+from the wallet's active mint — one attempt, no retries, no automatic top-up —
+and the cost is at least the invoice amount plus the mint's NUT-05 `fee_reserve`
+plus the input fees of the proofs it spends; `options.maxFee` refuses a quote
+whose reserve is higher before anything is melted. When there is no active mint
+the call throws `"No trusted mint available for Lightning payment"` instead of
+choosing one silently.
+
+- **Settlement is the quote state, not the preimage.** `state: "paid"` means
+the mint reported the melt quote `PAID`. NUT-05 makes `payment_preimage`
+nullable and some Lightning backends never expose one, so `preimage` is optional
+and its absence is not evidence that the payment failed. The settled branch
+carries `mintUrl`, `quoteId`, `amount` and `unit`, plus the effective `feePaid`
+and `changeAmount` in that unit, so a paid melt can be reconciled with the mint
+and with provider history without guessing.
+- **Three outcomes.** `pending` covers a `PENDING` quote and an unknown outcome
+(timeout, lost response): confirm with `getInvoiceStatus` / `recoverInvoice` and
+never re-pay. `failed` means the quote ended `UNPAID` and the wallet reclaimed
+the proofs, so no sats moved and another mint or funding path is safe. Only a
+refusal that never produced a quote throws: invalid invoice, insufficient
+balance, untrusted or unconfigured mint, or `maxFee` exceeded.
+- **The signature is `(invoice, options?)`**, so a fee or cancellation option can
+follow without another break. An adapter written against the earlier
+`(invoice, mintUrl?)` shape must move the mint into `options.mintUrl`;
+method-parameter bivariance can otherwise let it type-check while receiving an
+object where a string is expected at runtime.
+- **The member is optional**, so an adapter with no Lightning capability still
+satisfies the interface; absence means the funding fallback does not exist
+there. Nothing in the SDK calls it yet, so current Cashu routing and top-up
+behavior is unchanged.
+
 ## 0.6.3
 
 ### `required` means "prove it"; `exclude` is gone
@@ -119,27 +155,6 @@ node's own status rather than being retried.
   id rather than deleting the key or re-sending the payment.
 - **The refund amount is the gross debited balance**, not necessarily the net
   Lightning proceeds.
-
-### A wallet adapter can pay a BOLT11
-
-`WalletAdapter` gains an optional `sendBolt11(invoice, mintUrl?)` so a provider
-key can be funded over Lightning when no Cashu token reaches the node. It melts
-from the wallet's active mint — one attempt, no retries, no automatic top-up —
-and the cost is the invoice amount plus the mint's NUT-05 `fee_reserve`. When
-there is no active mint the call throws `"No trusted mint available for
-Lightning payment"` instead of choosing one silently.
-
-- **`paid` is not `pending`.** The result is a discriminated union,
-  `{ state: "paid", feePaidMsats?, operationId? } | { state: "pending",
-  operationId? }`. `pending` means the mint accepted the melt without proving
-  settlement — including a timeout — so the caller confirms with
-  `getInvoiceStatus` / `recoverInvoice` and must never re-pay. A flat "payment
-  sent" string, which cannot tell a settled melt from one still in flight, is
-  exactly the shape this type rules out.
-- **The member is optional**, so an adapter with no Lightning capability still
-  satisfies the interface; absence means the funding fallback does not exist
-  there. Nothing in the SDK calls it yet, so current Cashu routing and top-up
-  behavior is unchanged.
 
 ## 0.6.2
 

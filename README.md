@@ -696,11 +696,19 @@ preserves the HTTP status and structured detail for reconciliation. The returned
 refund amount is gross debited balance, not necessarily net Lightning proceeds.
 
 A `WalletAdapter` may also implement the optional `sendBolt11(invoice,
-mintUrl?)` to pay a BOLT11 as a Cashu melt (NUT-05) from its active mint. It is
+options?)` to pay a BOLT11 as a Cashu melt (NUT-05) from its active mint. It is
 how a provider key can be funded over Lightning when no Cashu token reaches the
 node; the SDK does not call it on its own yet, and an adapter without Lightning
-capability simply leaves it out. One call is one attempt: a melt debits the
-invoice amount plus the mint's NUT-05 fee reserve, so the wallet needs more than
-the invoice, and `state: "pending"` means the mint accepted the melt without
-proving it settled. Confirm pending payments with `getInvoiceStatus` or
-`recoverInvoice` and never re-pay them.
+capability simply leaves it out. One call is one attempt: a melt needs inputs
+covering the invoice amount plus the mint's NUT-05 fee reserve plus input fees,
+so the wallet needs more than the invoice, and `options.maxFee` refuses a quote
+whose reserve is higher before anything is melted.
+
+A melt is settled when the mint reports the quote `PAID`, so `state: "paid"`
+carries the `mintUrl`, `quoteId`, `amount` and `unit` the payment is reconciled
+by, plus the effective `feePaid` and any NUT-08 change. A preimage is included
+when the mint supplies one; many do not, and its absence is not evidence that
+the payment failed. `state: "pending"` means a `PENDING` quote or an unknown
+outcome: confirm with `getInvoiceStatus` or `recoverInvoice` and never re-pay.
+`state: "failed"` means the quote ended `UNPAID` and the wallet reclaimed the
+proofs, so another mint or funding path is safe.

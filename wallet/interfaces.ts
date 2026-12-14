@@ -9,32 +9,54 @@ import type { DiscoveryAdapter } from "../discovery/interfaces";
 export { ProviderInfo };
 
 /**
- * Outcome of a BOLT11 melt.
- *
- * `state` is the only success signal: `"pending"` means the mint accepted the
- * melt but did not prove settlement, so the invoice may or may not be paid.
- * The union keeps a caller from reading a fee off a payment that may not have
- * happened, and forces a branch on `state` before treating the invoice as
- * settled.
+ * Outcome of a BOLT11 melt (NUT-05). Settlement is the quote's `PAID` state,
+ * not the preimage: NUT-05 makes `payment_preimage` nullable, so an absent
+ * preimage is a missing receipt, not evidence the invoice went unpaid.
+ * `pending` covers a `PENDING` quote and an unknown outcome; neither may be
+ * read as success or retried.
  */
 export type Bolt11PaymentResult =
   | {
-      /** Settled: the mint proved the payment with a preimage. Never re-pay. */
+      /** The mint reported the quote `PAID`. Settled; never re-pay. */
       state: "paid";
-      /** Melt fee the mint charged, in millisats, when it reports one. */
-      feePaidMsats?: number;
-      /** Mint-side operation id, for reconciliation. */
+      /** The mint actually charged, even when the call did not pin one. */
+      mintUrl: string;
+      /** NUT-05 melt quote id. */
+      quoteId: string;
+      /** Melted amount, in `unit`. */
+      amount: number;
+      /** Unit of `amount`, `feePaid` and `changeAmount`. */
+      unit: "sat" | "msat";
+      /** Effective fee in `unit`: inputs spent minus amount minus change. */
+      feePaid?: number;
+      /** NUT-08 change returned, in `unit`. */
+      changeAmount?: number;
+      /** Payment preimage when the mint supplies one; absence is not failure. */
+      preimage?: string;
+      /** Wallet-side operation id, for polling. */
       operationId?: string;
     }
   | {
-      /**
-       * Accepted but unsettled from our side, or the outcome is unknown
-       * (timeout, lost response). The caller must confirm with the provider
-       * and must never re-pay.
-       */
+      /** Quote `PENDING`, or outcome unknown (timeout, lost response). */
       state: "pending";
-      /** Mint-side operation id, for reconciliation. */
+      /** The mint the sats left from. */
+      mintUrl: string;
+      /** Melt quote id, if one arrived before the response was lost. */
+      quoteId?: string;
+      /** Wallet-side operation id, for polling. */
       operationId?: string;
+    }
+  | {
+      /** Quote ended `UNPAID` and proofs were reclaimed; no sats moved. */
+      state: "failed";
+      /** The mint that refused or expired the quote. */
+      mintUrl?: string;
+      /** Melt quote id, when one was created. */
+      quoteId?: string;
+      /** Wallet-side operation id, for logs. */
+      operationId?: string;
+      /** Mint- or wallet-reported reason, for logs. */
+      reason?: string;
     };
 
 /**
@@ -94,40 +116,29 @@ export interface WalletAdapter {
 
   /**
    * Pay a BOLT11 invoice from this wallet's mint as a Cashu melt (NUT-05).
-   * Used to fund a provider key over Lightning when a Cashu token cannot reach
-   * the node; it is not used for ordinary spending.
+   * Funds a provider key over Lightning; not used for ordinary spending.
    *
-   * **One attempt.** No retries and no automatic top-up: a melt moves sats
-   * once it is accepted, and a second attempt is a second payment.
+   * One attempt: no retries, no automatic top-up. Cost is at least the invoice
+   * amount plus `fee_reserve` plus input fees; NUT-08 change returns the unused
+   * reserve, so report the effective fee as `feePaid` in the quote's unit.
+   * `maxFee` refuses a quote whose reserve exceeds it, before anything melts.
    *
-   * **Cost is more than the invoice.** A melt debits the invoice amount plus
-   * the mint's NUT-05 `fee_reserve`, so the wallet needs a balance above the
-   * invoice to succeed. Report the mint's charge in `feePaidMsats`.
+   * Melt from `options.mintUrl` or `getActiveMintUrl()`, and throw
+   * `"No trusted mint available for Lightning payment"` when neither exists.
+   * The invoice's own mint is irrelevant: the node may settle from any of its
+   * mints or its own Lightning node.
    *
-   * **Pay from the active mint.** Default to `getActiveMintUrl()`; `mintUrl`
-   * exists to pin a known mint, not to shop for lower fees. When there is no
-   * active mint, throw `"No trusted mint available for Lightning payment"`
-   * rather than silently choosing one — the caller can then report that
-   * Lightning funding is unavailable instead of funding from a mint the user
-   * never approved.
+   * Return `paid` when the mint reports the quote `PAID` (`preimage` only when
+   * supplied), `pending` for a `PENDING` quote or unknown outcome, and
+   * `failed` when the quote ends `UNPAID` and the proofs are reclaimed. Throw
+   * only for refusals that never produced a quote.
    *
-   * **The invoice's mint is irrelevant.** The node may settle it from any of
-   * its own mints or its own Lightning node. Never try to match the invoice
-   * against our mints or wait for one to line up.
-   *
-   * **`"paid"` is not `"pending"`.** Return `"pending"` when the mint
-   * accepted the melt without reporting a preimage, and also when the outcome
-   * is simply unknown (timeout, lost response) — collapsing that into success
-   * is the mistake that pays twice. The caller confirms with the provider
-   * (`getInvoiceStatus` / `recoverInvoice`) and never re-pays. Throw only for a
-   * refusal that definitely moved no sats: invalid invoice, insufficient
-   * balance, untrusted mint.
-   *
-   * Optional on purpose: a browser wallet or any adapter without Lightning
-   * capability omits it, and the SDK must then treat Lightning funding as
-   * unavailable rather than assume it exists.
+   * Optional: absence means Lightning funding is unavailable to this adapter.
    */
-  sendBolt11?(invoice: string, mintUrl?: string): Promise<Bolt11PaymentResult>;
+  sendBolt11?(
+    invoice: string,
+    options?: { mintUrl?: string; maxFee?: number },
+  ): Promise<Bolt11PaymentResult>;
 }
 
 /**
