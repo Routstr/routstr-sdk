@@ -9,32 +9,69 @@ import type { DiscoveryAdapter } from "../discovery/interfaces";
 export { ProviderInfo };
 
 /**
- * Outcome of a BOLT11 melt.
+ * Outcome of a BOLT11 melt (NUT-05).
  *
- * `state` is the only success signal: `"pending"` means the mint accepted the
- * melt but did not prove settlement, so the invoice may or may not be paid.
- * The union keeps a caller from reading a fee off a payment that may not have
- * happened, and forces a branch on `state` before treating the invoice as
- * settled.
+ * A melt is settled when the mint reports the melt quote `PAID`. That quote
+ * state, not the preimage, is the success signal: NUT-05 makes
+ * `payment_preimage` nullable, and some mints' Lightning backends never expose
+ * one, so an absent preimage is a missing receipt rather than evidence that
+ * the payment did not happen.
+ *
+ * `pending` covers both a quote the mint reports `PENDING` and an unknown
+ * outcome (timeout, lost response). Neither proves the invoice was paid or
+ * unpaid, so neither may be read as success and neither may be retried.
  */
 export type Bolt11PaymentResult =
   | {
-      /** Settled: the mint proved the payment with a preimage. Never re-pay. */
+      /** The mint reported the melt quote `PAID`. Settled; never re-pay. */
       state: "paid";
-      /** Melt fee the mint charged, in millisats, when it reports one. */
-      feePaidMsats?: number;
-      /** Mint-side operation id, for reconciliation. */
+      /** The mint the sats left from, even when the call did not pin one. */
+      mintUrl: string;
+      /** NUT-05 melt quote id, the handle a mint query needs. */
+      quoteId: string;
+      /** Melted amount, in `unit`. */
+      amount: number;
+      /** Unit of `amount`, `feePaid` and `changeAmount`. */
+      unit: "sat" | "msat";
+      /** Effective fee in `unit`: inputs spent minus amount minus change. */
+      feePaid?: number;
+      /** NUT-08 change the mint returned, in `unit`. */
+      changeAmount?: number;
+      /**
+       * Payment preimage when the mint supplies one. Absence is a mint
+       * limitation, never a reason to treat a `PAID` melt as unsettled.
+       */
+      preimage?: string;
+      /** Wallet-side operation id, for polling the outcome. */
       operationId?: string;
     }
   | {
       /**
-       * Accepted but unsettled from our side, or the outcome is unknown
-       * (timeout, lost response). The caller must confirm with the provider
-       * and must never re-pay.
+       * Quote `PENDING`, or the outcome is unknown (timeout, lost response).
+       * The caller confirms with the provider and must never re-pay.
        */
       state: "pending";
-      /** Mint-side operation id, for reconciliation. */
+      /** The mint the sats left from. */
+      mintUrl: string;
+      /** Melt quote id, when the adapter got one before losing the response. */
+      quoteId?: string;
+      /** Wallet-side operation id, for polling the outcome. */
       operationId?: string;
+    }
+  | {
+      /**
+       * The quote ended `UNPAID` (refused or expired) and the wallet reclaimed
+       * the proofs. No sats moved, so another mint or funding path is safe.
+       */
+      state: "failed";
+      /** The mint that refused or expired the quote. */
+      mintUrl?: string;
+      /** Melt quote id, when one was created. */
+      quoteId?: string;
+      /** Wallet-side operation id, for logs. */
+      operationId?: string;
+      /** Mint- or wallet-reported reason, for logs. */
+      reason?: string;
     };
 
 /**
@@ -100,34 +137,47 @@ export interface WalletAdapter {
    * **One attempt.** No retries and no automatic top-up: a melt moves sats
    * once it is accepted, and a second attempt is a second payment.
    *
-   * **Cost is more than the invoice.** A melt debits the invoice amount plus
-   * the mint's NUT-05 `fee_reserve`, so the wallet needs a balance above the
-   * invoice to succeed. Report the mint's charge in `feePaidMsats`.
+   * **Cost is at least the invoice.** A melt needs inputs covering the invoice
+   * amount plus the mint's NUT-05 `fee_reserve` plus the input fees of the
+   * proofs it spends, and a mint whose proofs need a pre-swap pays that swap's
+   * fee too. The effective cost is usually lower than `fee_reserve`, because
+   * NUT-08 change returns the unused reserve: report it as `feePaid` in the
+   * quote's `unit`, not as the reserve. `maxFee` refuses a quote whose reserve
+   * exceeds that many units; check it after the quote and before melting.
    *
-   * **Pay from the active mint.** Default to `getActiveMintUrl()`; `mintUrl`
-   * exists to pin a known mint, not to shop for lower fees. When there is no
-   * active mint, throw `"No trusted mint available for Lightning payment"`
-   * rather than silently choosing one — the caller can then report that
-   * Lightning funding is unavailable instead of funding from a mint the user
-   * never approved.
+   * **Pay from the active mint.** Default to `getActiveMintUrl()`;
+   * `options.mintUrl` exists to pin a known mint, not to shop for lower fees.
+   * When there is no active mint, throw
+   * `"No trusted mint available for Lightning payment"` rather than silently
+   * choosing one — the caller can then report that Lightning funding is
+   * unavailable instead of funding from a mint the user never approved. Always
+   * report the mint that was actually charged in `mintUrl`.
    *
    * **The invoice's mint is irrelevant.** The node may settle it from any of
    * its own mints or its own Lightning node. Never try to match the invoice
    * against our mints or wait for one to line up.
    *
-   * **`"paid"` is not `"pending"`.** Return `"pending"` when the mint
-   * accepted the melt without reporting a preimage, and also when the outcome
-   * is simply unknown (timeout, lost response) — collapsing that into success
-   * is the mistake that pays twice. The caller confirms with the provider
-   * (`getInvoiceStatus` / `recoverInvoice`) and never re-pays. Throw only for a
-   * refusal that definitely moved no sats: invalid invoice, insufficient
-   * balance, untrusted mint.
+   * **Settlement is the quote state.** Return `"paid"` when the mint reports
+   * the melt quote `PAID`, with `quoteId`, `amount` and `unit`, and with
+   * `preimage` only if the mint supplies one — many do not, and that is not
+   * evidence the payment failed. Return `"pending"` for a `PENDING` quote and
+   * for an unknown outcome (timeout, lost response); the caller confirms with
+   * the provider (`getInvoiceStatus` / `recoverInvoice`) and never re-pays.
+   * Return `"failed"` when the quote ends `UNPAID` and the wallet reclaimed
+   * the proofs: no sats moved, so another mint or funding path is safe.
+   *
+   * Throw only for a refusal that definitely moved no sats and has no quote to
+   * report: invalid invoice, insufficient balance, untrusted or unconfigured
+   * mint, or a `maxFee` the quote exceeds.
    *
    * Optional on purpose: a browser wallet or any adapter without Lightning
    * capability omits it, and the SDK must then treat Lightning funding as
    * unavailable rather than assume it exists.
    */
-  sendBolt11?(invoice: string, mintUrl?: string): Promise<Bolt11PaymentResult>;
+  sendBolt11?(
+    invoice: string,
+    options?: { mintUrl?: string; maxFee?: number },
+  ): Promise<Bolt11PaymentResult>;
 }
 
 /**
