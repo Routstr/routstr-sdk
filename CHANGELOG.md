@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+### The automatic funding paths can now fall back to Lightning
+
+`BalanceManager._topUpImpl` and `RoutstrClient._spendToken` call
+`LightningFunding.fund()` when Cashu funding cannot assemble a deposit
+(`fundingUnavailable` set) and the wallet adapter implements `sendBolt11`. When
+the adapter has no Lightning capability, behavior is unchanged.
+
+- **Top-up**: a funded Lightning top-up returns `TopUpResult.success` with the
+  funded invoice amount; a pending Lightning invoice returns a failure carrying
+  `lightningPending: true` and keeps `fundingUnavailable` (never marked as a
+  cooldown). `unavailable`/`failed` results fall through to the original Cashu
+  failure. One coordinator is cached per `BalanceManager` so its in-flight map
+  is shared.
+- **Create**: a funded Lightning create stores the new key and continues the
+  normal flow; `unavailable`/`failed` propagates the original typed funding
+  error. One coordinator is cached per `RoutstrClient`.
+- **Throttled nodes no longer fail over.** A `rate-limited-mint` funding
+  failure keeps the typed error on that node instead of trying another
+  provider; `no-compatible-mint` / `providerMintsShort` still fails over.
+
 ### A coordinator for funding provider keys over Lightning
 
 `LightningFunding` orchestrates the provider-Lightning funding flow: when the

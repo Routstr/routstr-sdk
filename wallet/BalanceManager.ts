@@ -46,6 +46,7 @@ import {
 } from "../core/errorTypes";
 import { CashuSpender } from "./CashuSpender";
 import { stampBalanceRead } from "./apiKeyBalance";
+import { LightningFunding } from "./LightningFunding";
 import {
   getBalanceInSats,
   getAvailableBalanceInSats,
@@ -400,6 +401,8 @@ export class BalanceManager {
   private readonly storageScope: object;
   private readonly refundMarkers: RefundMarkers;
   private readonly logger: SdkLogger;
+  /** One Lightning coordinator per manager (in-flight map is instance-scoped). */
+  private lightningFundingCoordinator?: LightningFunding;
 
   constructor(
     private walletAdapter: WalletAdapter,
@@ -1417,6 +1420,62 @@ export class BalanceManager {
       .map(([key]) => key.slice(baseUrl.length + 1));
   }
 
+  private getLightningFunding(): LightningFunding {
+    if (!this.lightningFundingCoordinator) {
+      this.lightningFundingCoordinator = new LightningFunding(
+        this.walletAdapter,
+        this.storageAdapter,
+        undefined,
+        this.logger,
+      );
+    }
+    return this.lightningFundingCoordinator;
+  }
+
+  /**
+   * Lightning fallback for a Cashu top-up that could not be assembled.
+   * Returns a replacement TopUpResult only when Lightning funded the key or
+   * left a pending invoice; otherwise `undefined` so the caller returns the
+   * original Cashu failure unchanged.
+   */
+  private async _tryLightningTopUp(
+    baseUrl: string,
+    amountSats: number,
+    fundingUnavailable: FundingUnavailableReason | undefined,
+    failure: TopUpResult,
+    signal?: AbortSignal,
+  ): Promise<TopUpResult | undefined> {
+    if (!fundingUnavailable || !this.walletAdapter.sendBolt11) return undefined;
+    try {
+      const result = await this.getLightningFunding().fund({
+        baseUrl,
+        purpose: "topup",
+        amountSats,
+        signal,
+      });
+      if (result.state === "funded") {
+        this.logger.log(
+          `LightningFunding: topped up ${baseUrl} over Lightning (amount=${result.invoice.amount_sats} sats)`
+        );
+        return { success: true, toppedUpAmount: result.invoice.amount_sats };
+      }
+      if (result.state === "pending") {
+        return {
+          ...failure,
+          success: false,
+          lightningPending: true,
+          message:
+            "A Lightning invoice is open for this provider's top-up, but payment is not confirmed yet",
+        };
+      }
+    } catch (error) {
+      this.logger.warn(
+        `LightningFunding: top-up over Lightning failed for ${baseUrl}: ${error instanceof Error ? error.message : "unknown error"}`
+      );
+    }
+    return undefined;
+  }
+
   private async _topUpImpl(
     options: ResolvedTopUpOptions,
     excludeMints: string[] = []
@@ -1447,7 +1506,7 @@ export class BalanceManager {
       }, true);
 
       if (!tokenResult.success || !tokenResult.token) {
-        return {
+        const failure: TopUpResult = {
           success: false,
           message: tokenResult.error || "Unable to create top up token",
           providerMintsShort: tokenResult.providerMintsShort,
@@ -1459,6 +1518,14 @@ export class BalanceManager {
           maxMintBalance: tokenResult.maxMintBalance,
           maxMintUrl: tokenResult.maxMintUrl,
         };
+        const lightning = await this._tryLightningTopUp(
+          baseUrl,
+          Math.ceil(amount),
+          tokenResult.fundingUnavailable,
+          failure,
+          options.signal,
+        );
+        return lightning ?? failure;
       }
 
       cashuToken = tokenResult.token;

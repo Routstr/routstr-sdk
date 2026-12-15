@@ -293,6 +293,11 @@ export interface TopUpResult {
   maxMintBalance?: number;
   /** Mint URL of `maxMintBalance`. */
   maxMintUrl?: string;
+  /**
+   * True when Cashu funding was unavailable and a Lightning top-up invoice is
+   * open but not confirmed paid yet. The next top-up call can settle it.
+   */
+  lightningPending?: true;
 }
 
 /**
