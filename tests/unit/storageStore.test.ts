@@ -128,6 +128,97 @@ describe("sdk storage store", () => {
     expect(tokens[0]?.createdAt).toBeGreaterThan(0);
     expect(tokens[0]?.tryCount).toBe(0);
   });
+
+  it("stores, updates, removes and rehydrates Lightning funding invoices with normalized baseUrl", async () => {
+    const expiresAt = Math.floor(Date.now() / 1000) + 3_600;
+    const driver = createMemoryDriver({
+      [SDK_STORAGE_KEYS.LIGHTNING_INVOICES]: JSON.stringify({
+        "https://provider.example.com": [
+          {
+            baseUrl: "https://provider.example.com",
+            purpose: "create",
+            invoiceId: "legacy-invoice",
+            bolt11: "lnbc-legacy",
+            amountSats: 100,
+            paymentHash: "hash-legacy",
+            expiresAt,
+            createdAt: 1,
+          },
+        ],
+      }),
+    });
+    const { store, hydrate } = createSdkStore({ driver });
+    await hydrate;
+    const storage = createStorageAdapterFromStore(store);
+
+    expect(storage.getLightningInvoicesForBaseUrl?.("https://provider.example.com/"))
+      .toMatchObject([
+        {
+          invoiceId: "legacy-invoice",
+          baseUrl: "https://provider.example.com/",
+        },
+      ]);
+
+    const entry = {
+      baseUrl: "https://provider.example.com",
+      purpose: "create" as const,
+      invoiceId: "new-invoice",
+      bolt11: "lnbc-new",
+      amountSats: 50,
+      paymentHash: "hash-new",
+      expiresAt,
+      createdAt: Date.now(),
+    };
+    storage.addLightningInvoice?.("https://provider.example.com", entry);
+    // Upsert by invoiceId on the same provider.
+    storage.addLightningInvoice?.("https://provider.example.com/", {
+      ...entry,
+      amountSats: 60,
+    });
+    expect(storage.getLightningInvoices?.()["https://provider.example.com/"])?.toHaveLength(2);
+
+    storage.updateLightningInvoice?.("https://provider.example.com", "new-invoice", {
+      paymentPendingAt: 123,
+      quoteId: "quote-1",
+    });
+    expect(
+      storage.getLightningInvoicesForBaseUrl?.("https://provider.example.com")
+        ?.find((candidate) => candidate.invoiceId === "new-invoice")
+    ).toMatchObject({
+      amountSats: 60,
+      paymentPendingAt: 123,
+      quoteId: "quote-1",
+      baseUrl: "https://provider.example.com/",
+    });
+
+    // Clearing an optional field through a patch removes it.
+    storage.updateLightningInvoice?.("https://provider.example.com", "new-invoice", {
+      paymentPendingAt: undefined,
+    });
+    expect(
+      storage.getLightningInvoicesForBaseUrl?.("https://provider.example.com")
+        ?.find((candidate) => candidate.invoiceId === "new-invoice")
+        ?.paymentPendingAt
+    ).toBeUndefined();
+
+    await storage.flush?.();
+    const { store: reloadedStore, hydrate: rehydrate } = createSdkStore({ driver });
+    await rehydrate;
+    const reloaded = createStorageAdapterFromStore(reloadedStore);
+    expect(reloaded.getLightningInvoicesForBaseUrl?.("https://provider.example.com"))
+      .toHaveLength(2);
+    expect(reloaded.getLightningInvoices?.()["https://provider.example.com/"])?.toMatchObject([
+      { invoiceId: "legacy-invoice", baseUrl: "https://provider.example.com/" },
+      { invoiceId: "new-invoice", baseUrl: "https://provider.example.com/" },
+    ]);
+
+    reloaded.removeLightningInvoice?.("https://provider.example.com", "new-invoice");
+    await reloaded.flush?.();
+    expect(reloaded.getLightningInvoicesForBaseUrl?.("https://provider.example.com"))
+      .toMatchObject([{ invoiceId: "legacy-invoice" }]);
+    reloaded.removeLightningInvoice?.("https://provider.example.com", "legacy-invoice");
+    expect(reloaded.getLightningInvoices?.()).toEqual({});
+  });
 });
 
 it("migrates duplicate recovery owners durably without removing unrelated cached tokens", async () => {

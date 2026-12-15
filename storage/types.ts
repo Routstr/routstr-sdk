@@ -41,6 +41,8 @@ export interface SdkStorageState {
     createdAt: number;
   }>;
   xcashuTokens: Record<string, import("../wallet/interfaces").XCashuTokenEntry[]>;
+  /** Open and recoverable Lightning funding invoices, keyed by provider baseUrl. */
+  lightningInvoices: Record<string, import("../wallet/interfaces").LightningInvoiceEntry[]>;
   modelIdMappingsEvent: import("applesauce-core/helpers").NostrEvent | null;
   modelPathWhitelistEvents: import("../discovery/interfaces").ModelPathWhitelistEvents | null;
   modelPathWhitelistEvent: import("applesauce-core/helpers").NostrEvent | null;

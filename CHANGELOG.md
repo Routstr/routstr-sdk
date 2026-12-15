@@ -2,6 +2,53 @@
 
 ## Unreleased
 
+### A coordinator for funding provider keys over Lightning
+
+`LightningFunding` orchestrates the provider-Lightning funding flow: when the
+wallet adapter can pay a BOLT11, it creates a provider invoice for `create` or
+`topup`, pays it once from the active mint via `WalletAdapter.sendBolt11`,
+confirms settlement with the provider (`getInvoiceStatus`, falling back to
+`recoverInvoice`), then calls `acceptPaidInvoice` or `refreshKeyBalance`. It is
+exported from the wallet and root entrypoints; nothing in the SDK funding paths
+calls it on its own yet.
+
+- **Invoices persist in the SDK store.** `StorageAdapter` gains optional
+  `getLightningInvoices`, `getLightningInvoicesForBaseUrl`,
+  `addLightningInvoice`, `updateLightningInvoice` and `removeLightningInvoice`
+  methods backed by `SdkStorageState.lightningInvoices`
+  (`SDK_STORAGE_KEYS.LIGHTNING_INVOICES`, in `CREDENTIAL_KEYS`). Record `baseUrl`
+  values are normalized on write and hydration; custom adapters without the
+  methods still work, just without cross-restart recovery. `expiresAt` is the
+  provider's `expires_at` in unix seconds.
+- **One open invoice per `(baseUrl, purpose)`, never re-paid.**
+  `paymentPendingAt` is written and flushed before a melt is dispatched.
+  `fund()` returns `funded`, `pending` (same invoice; confirm later), `failed` or
+  `unavailable` (`adapter-cannot-pay`, `no-active-mint`, `insufficient-balance`,
+  `no-stored-key`, `key-already-stored`). A melt that says `paid` is confirmed
+  with the provider before the key is stored or its balance refreshed; a
+  `pending` melt is never re-paid, and a fresh invoice that was never dispatched
+  is paid rather than duplicated. An expired pending melt is cleared and
+  reported `failed`; an expired never-dispatched invoice is replaced. Stale
+  duplicate records for the same purpose are pruned.
+- **Concurrency and stored keys are guarded.** Concurrent `fund()` calls for
+  the same `(baseUrl, purpose)` on one coordinator share one in-flight run
+  (separate instances need call-site serialization). `create` returns
+  `unavailable("key-already-stored")` before creating or paying an invoice when
+  a provider key already exists, so a payment is never burned against a key that
+  cannot be accepted.
+- **Refusals keep recovery possible.** A paid create invoice that conflicts with
+  a different stored provider key returns `failed` and keeps the invoice record
+  for recovery instead of overwriting the key. `maxFee` is passed through to
+  `sendBolt11` unchanged; no default cap is invented. Result objects embed the
+  provider `invoice` (`bolt11`, `payment_hash`); treat them as secrets. No
+  invoice id, BOLT11 or API key is logged.
+- **Paid top-ups do not return an `api_key`.** Both providers return
+  `api_key: null` for a paid top-up because the caller already holds the key.
+  `getInvoiceStatus` / `recoverInvoice` validate `api_key` only when present;
+  top-up settlement refreshes the stored key with `refreshKeyBalance`, while
+  `acceptPaidInvoice` still requires a canonical key and rejects a paid `create`
+  invoice without one.
+
 ### A wallet adapter can pay a BOLT11
 
 `WalletAdapter` gains an optional `sendBolt11(invoice, options?)` so a provider
