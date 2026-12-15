@@ -316,17 +316,17 @@ export class LightningFunding {
     const nowSeconds = Date.now() / 1000;
 
     // A never-dispatched top-up record is only usable for the key that still
-    // owns this provider. A replaced key must never receive this invoice.
+    // owns this provider. A replaced or missing key means the record is stale:
+    // drop it so the caller creates one for the current key (or reports
+    // no-stored-key). Never pay it here.
     if (!hadDispatchedMelt && purpose === "topup") {
       const stored = this.storageAdapter.getApiKey(baseUrl);
       if (!stored?.key) {
-        // No key to credit. Keep the never-dispatched record so a later call
-        // with the original key back can still use it, but never pay it here.
-        return this.unavailable(baseUrl, purpose, "no-stored-key");
+        this.removeEntry(baseUrl, entry.invoiceId);
+        await this.flushStorageQuietly();
+        return null;
       }
       if (!this.matchesTargetKey(entry, stored.key)) {
-        // The stored key is a replacement for the one this invoice credits.
-        // Drop the stale record; let the caller create one for the new key.
         this.removeEntry(baseUrl, entry.invoiceId);
         await this.flushStorageQuietly();
         return null;
@@ -453,6 +453,13 @@ export class LightningFunding {
         this.removeEntry(baseUrl, entry.invoiceId);
         await this.flushStorageQuietly();
         return this.unavailable(baseUrl, purpose, "no-stored-key");
+      }
+      if (!this.matchesTargetKey(entry, stored.key)) {
+        // The key was replaced while the status call was in flight. Drop this
+        // invoice and let the caller mint one for the current key.
+        this.removeEntry(baseUrl, entry.invoiceId);
+        await this.flushStorageQuietly();
+        return null;
       }
       if (stored.refundPendingAt !== undefined) {
         return this.unavailable(baseUrl, purpose, "refund-pending");
