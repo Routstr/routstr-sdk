@@ -712,3 +712,17 @@ the payment failed. `state: "pending"` means a `PENDING` quote or an unknown
 outcome: confirm with `getInvoiceStatus` or `recoverInvoice` and never re-pay.
 `state: "failed"` means the quote ended `UNPAID` and the wallet reclaimed the
 proofs, so another mint or funding path is safe.
+
+`LightningFunding` is the coordinator that combines those pieces: it creates a
+provider invoice (`purpose: "create"` or `"topup"`), pays it once through
+`walletAdapter.sendBolt11` from the active mint, confirms settlement with the
+provider, and stores the new key (`create`) or refreshes the existing key's
+balance (`topup`). Invoice records live in the SDK store
+(`SDK_STORAGE_KEYS.LIGHTNING_INVOICES`, bound to `StorageAdapter`'s optional
+`getLightningInvoices` / `addLightningInvoice` / `updateLightningInvoice` /
+`removeLightningInvoice` methods), and `paymentPendingAt` is persisted before a
+melt is dispatched so an unresolved payment is never re-paid. `fund()` returns
+`funded`, `pending` (same invoice, confirm later, never re-pay), `failed` or
+`unavailable`; a paid create invoice never overwrites a different stored key.
+It is exported from the wallet and root entrypoints, but nothing in the SDK
+funding paths calls it yet.
