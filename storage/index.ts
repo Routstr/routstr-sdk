@@ -17,7 +17,7 @@ import type { DiscoveryAdapter } from "../discovery/interfaces";
 export type { StorageDriver } from "./types";
 export type { SdkStore } from "./store";
 export type { DiscoveryAdapter } from "../discovery/interfaces";
-export type { StorageAdapter, XCashuTokenEntry } from "../wallet/interfaces";
+export type { LightningInvoiceEntry, StorageAdapter, XCashuTokenEntry } from "../wallet/interfaces";
 export type {
   AggregateUsageOptions,
   ListUsageTrackingOptions,

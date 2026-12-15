@@ -113,15 +113,20 @@ export class LightningPayments {
   private validateStatus(status: LightningInvoiceStatus): LightningInvoiceStatus {
     if (typeof status.status !== "string" || !Number.isSafeInteger(status.amount_sats) || status.amount_sats <= 0 ||
         !Number.isFinite(status.created_at) || !Number.isFinite(status.expires_at)) throw new Error("Invalid provider invoice status");
-    if (status.status === "paid") this.validateKey(status.api_key ?? "");
+    // Both providers return api_key: null for a paid top-up (the caller
+    // already holds the key); validate the key only when one is present.
+    if (status.status === "paid" && status.api_key !== undefined && status.api_key !== null) {
+      this.validateKey(status.api_key);
+    }
     return status;
   }
 
-  /** Accept a settled invoice explicitly. Never replace a different stored provider key. */
+  /** Accept a settled create invoice explicitly. Never replace a different stored provider key. */
   async acceptPaidInvoice(baseUrl: string, status: LightningInvoiceStatus, storage: StorageAdapter): Promise<void> {
     this.validateStatus(status);
     if (status.status !== "paid") throw new Error("Invoice is not settled");
-    const key = status.api_key!;
+    if (!status.api_key) throw new Error("Paid create invoice did not include a provider API key");
+    const key = status.api_key;
     const existing = storage.getApiKey(baseUrl);
     if (existing && existing.key !== key) throw new Error("A different provider key is already stored; keep the paid invoice for recovery");
     if (!storage.getApiKey(baseUrl)) storage.setApiKey(baseUrl, key);

@@ -195,6 +195,26 @@ export interface XCashuTokenEntry {
   topUpPending?: true;
 }
 
+export interface LightningInvoiceEntry {
+  baseUrl: string;
+  purpose: "create" | "topup";
+  invoiceId: string;
+  bolt11: string;
+  amountSats: number;
+  paymentHash: string;
+  /** Provider invoice expiry, unix seconds (the provider's `expires_at`). */
+  expiresAt: number;
+  /** Local creation time, milliseconds (`Date.now()`). */
+  createdAt: number;
+  /** Set before a melt is dispatched. While set, this invoice must never be paid again. */
+  paymentPendingAt?: number;
+  /** SHA-256 hex of the canonical `sk-` key a `topup` invoice credits.
+   *  Absent for `create` invoices and legacy records. */
+  targetKeyFingerprint?: string;
+  quoteId?: string;
+  operationId?: string;
+}
+
 export interface RecoveryCredential {
   /** `"xcashu"` only appears in records persisted before that mode was
    *  removed; new credentials are always `"apikeys"`. */
@@ -328,6 +348,28 @@ export interface StorageAdapter {
 
   /** Update try count for a specific token */
   updateXcashuTokenTryCount(token: string, tryCount: number): void;
+
+  // ========== Lightning Funding Invoices (multiple per baseUrl) ==========
+
+  /** Get all stored Lightning funding invoice records grouped by provider. */
+  getLightningInvoices?(): Record<string, LightningInvoiceEntry[]>;
+
+  /** Get Lightning funding invoice records for a provider. */
+  getLightningInvoicesForBaseUrl?(baseUrl: string): LightningInvoiceEntry[];
+
+  /** Add an invoice record, upserting by `invoiceId` for the same provider. */
+  addLightningInvoice?(baseUrl: string, entry: LightningInvoiceEntry): void;
+
+  /** Patch an existing invoice record by id. Used to persist `paymentPendingAt`
+   *  before a melt and `quoteId` / `operationId` afterwards. */
+  updateLightningInvoice?(
+    baseUrl: string,
+    invoiceId: string,
+    patch: Partial<LightningInvoiceEntry>
+  ): void;
+
+  /** Remove an invoice record after settlement, definitive failure or expiry. */
+  removeLightningInvoice?(baseUrl: string, invoiceId: string): void;
 }
 
 /**

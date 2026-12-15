@@ -70,6 +70,21 @@ describe("explicit Lightning payments", () => {
     expect(store.removeApiKey).not.toHaveBeenCalled();
   });
 
+  it("accepts a paid status without api_key but refuses to accept it as a create invoice", async () => {
+    const statusWithoutKey = { ...paid, api_key: null };
+    const { payments, fetcher } = client(statusWithoutKey, statusWithoutKey);
+    await expect(payments.getInvoiceStatus(baseUrl, "invoice-1")).resolves.toEqual(statusWithoutKey);
+    await expect(payments.recoverInvoice(baseUrl, invoice.bolt11)).resolves.toEqual(statusWithoutKey);
+    await expect(payments.acceptPaidInvoice(baseUrl, statusWithoutKey, storage()))
+      .rejects.toThrow("provider API key");
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+
+  it("still rejects an invalid api_key present on a paid status", async () => {
+    const { payments } = client({ ...paid, api_key: "not-sk" });
+    await expect(payments.getInvoiceStatus(baseUrl, "invoice-1")).rejects.toThrow("canonical");
+  });
+
   it("does not overwrite a different stored key", async () => {
     const { payments, fetcher } = client();
     await expect(payments.acceptPaidInvoice(baseUrl, paid, storage("sk-other"))).rejects.toThrow("different provider key");
