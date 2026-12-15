@@ -4,3 +4,4 @@ export * from "./CashuSpender";
 export * from "./BalanceManager";
 
 export * from "./LightningPayments";
+export * from "./LightningFunding";
