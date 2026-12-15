@@ -14,6 +14,7 @@ export const SDK_STORAGE_KEYS = {
   API_KEYS: "api_keys",
   CHILD_KEYS: "child_keys",
   XCASHU_TOKENS: "xcashu_tokens",
+  LIGHTNING_INVOICES: "lightning_invoices",
   MODEL_ID_MAPPINGS_EVENT: "modelIdMappingsEvent",
   MODEL_PATH_WHITELIST_EVENTS: "modelPathWhitelistEvents",
   MODEL_PATH_WHITELIST_EVENT: "modelPathWhitelistEvent",
