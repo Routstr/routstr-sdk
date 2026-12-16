@@ -1,9 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
+import { bolt11Fixture } from "../fixtures/bolt11";
 import { LightningPayments, LightningPaymentError } from "../../wallet/LightningPayments";
 import type { StorageAdapter } from "../../wallet/interfaces";
 
 const baseUrl = "https://provider.example/";
-const invoice = { invoice_id: "invoice-1", bolt11: "lnbc-test", amount_sats: 100, payment_hash: "quote-1", expires_at: 1234 };
+const invoice = { invoice_id: "invoice-1", bolt11: bolt11Fixture("invoice-1"), amount_sats: 100, payment_hash: "quote-1", expires_at: 1234 };
 const paid = { status: "paid", api_key: "sk-test", amount_sats: 100, created_at: 10, expires_at: 1234 };
 function client(...responses: unknown[]) {
   const fetcher = vi.fn(async () => new Response(JSON.stringify(responses.shift()), { status: 200 }));

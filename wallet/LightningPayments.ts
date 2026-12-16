@@ -1,4 +1,5 @@
 import type { StorageAdapter } from "./interfaces";
+import { bolt11MatchesAmount, INVALID_BOLT11_AMOUNT } from "./bolt11Amount";
 
 /** One provider HTTP transport; may be an Enclava attested fetch or guarded provider fetch. */
 export type LightningFetcher = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
@@ -106,6 +107,9 @@ export class LightningPayments {
     if (typeof invoice.invoice_id !== "string" || !invoice.invoice_id || typeof invoice.bolt11 !== "string" || !invoice.bolt11 ||
         invoice.amount_sats !== options.amountSats || !Number.isFinite(invoice.expires_at) || typeof invoice.payment_hash !== "string") {
       throw new Error("Invalid provider invoice response");
+    }
+    if (!bolt11MatchesAmount(invoice.bolt11, options.amountSats)) {
+      throw new Error(INVALID_BOLT11_AMOUNT);
     }
     return invoice;
   }

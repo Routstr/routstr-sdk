@@ -17,6 +17,7 @@ import type {
   WalletAdapter,
 } from "../../wallet/interfaces";
 import type { LightningInvoice, LightningInvoiceStatus } from "../../wallet/LightningPayments";
+import { bolt11Fixture, bolt11WithHrp } from "../fixtures/bolt11";
 
 const baseUrl = "https://provider.example/";
 const fingerprint = (key: string) => bytesToHex(sha256(utf8ToBytes(key)));
@@ -26,7 +27,7 @@ const past = 1;
 
 const invoiceFor = (id: string, overrides: Partial<LightningInvoice> = {}): LightningInvoice => ({
   invoice_id: id,
-  bolt11: `lnbc-${id}`,
+  bolt11: bolt11Fixture(id, overrides.amount_sats ?? 100),
   amount_sats: 100,
   payment_hash: `hash-${id}`,
   expires_at: future,
@@ -181,15 +182,72 @@ describe("LightningFunding coordinator", () => {
     expect(provider.calls[0].headers.has("authorization")).toBe(false);
     expect(provider.calls[2]).toMatchObject({ url: `${baseUrl}v1/wallet/info` });
     expect(provider.calls[2].headers.get("authorization")).toBe("Bearer sk-new");
-    expect(sendBolt11).toHaveBeenCalledWith("lnbc-inv-1", {
+    expect(sendBolt11).toHaveBeenCalledWith(bolt11Fixture("inv-1"), {
       mintUrl,
       maxFee: undefined,
+      expectedAmountSats: 100,
     });
     expect(storage.getApiKey(baseUrl)).toMatchObject({
       key: "sk-new",
       balance: 98.75,
       reserved: 0,
     });
+    expect(storage.getLightningInvoicesForBaseUrl?.(baseUrl)).toEqual([]);
+  });
+
+  it.each([
+    ["larger", bolt11Fixture("oversized", 10_000)],
+    ["amountless", bolt11WithHrp("lnbc")],
+    ["malformed", "lnbc1000n1not-an-invoice"],
+  ])("refuses the %s provider BOLT11 without storing or paying it", async (_label, bolt11) => {
+    const { storage } = await setupStorage();
+    const { wallet, sendBolt11 } = setupWallet();
+    const provider = queueFetch([invoiceFor("invalid-invoice", { bolt11 })]);
+
+    const result = await funding(wallet, storage, provider.fetcher).fund({
+      baseUrl,
+      purpose: "create",
+      amountSats: 100,
+    });
+
+    expect(result).toMatchObject({
+      state: "failed",
+      reason: expect.stringContaining("BOLT11"),
+    });
+    expect(JSON.stringify(result)).not.toContain(bolt11);
+    expect(sendBolt11).not.toHaveBeenCalled();
+    expect(provider.fetcherMock).toHaveBeenCalledOnce();
+    expect(storage.getApiKey(baseUrl)).toBeFalsy();
+    expect(storage.getLightningInvoicesForBaseUrl?.(baseUrl)).toEqual([]);
+  });
+
+  it("retires an oversized, never-dispatched invoice from storage before melting", async () => {
+    const { storage } = await setupStorage();
+    const { wallet, sendBolt11 } = setupWallet();
+    const provider = queueFetch([pendingStatus()]);
+    const bolt11 = bolt11Fixture("legacy-oversized", 10_000);
+    storage.addLightningInvoice!(baseUrl, {
+      baseUrl,
+      purpose: "create",
+      invoiceId: "legacy-oversized",
+      bolt11,
+      amountSats: 100,
+      paymentHash: "hash-legacy-oversized",
+      expiresAt: future,
+      createdAt: 1,
+    });
+    const update = vi.spyOn(storage, "updateLightningInvoice");
+    const coordinator = funding(wallet, storage, provider.fetcher);
+
+    expect(await coordinator.fund({ baseUrl, purpose: "create", amountSats: 100 })).toMatchObject({
+      state: "failed",
+      recoverable: false,
+      reason: expect.stringContaining("BOLT11"),
+    });
+    expect(sendBolt11).not.toHaveBeenCalled();
+    expect(update).not.toHaveBeenCalled();
+    expect(provider.calls.map(({ method }) => method)).toEqual(["GET"]);
+    expect(coordinator.hasOpenPendingInvoice(baseUrl, "create")).toBe(false);
     expect(storage.getLightningInvoicesForBaseUrl?.(baseUrl)).toEqual([]);
   });
 
@@ -487,7 +545,11 @@ describe("LightningFunding coordinator", () => {
       payment: paidMelt(),
     });
     expect(sendBolt11).toHaveBeenCalledTimes(2);
-    expect(sendBolt11.mock.calls[1]?.[0]).toBe("lnbc-inv-throw");
+    expect(sendBolt11).toHaveBeenNthCalledWith(2, bolt11Fixture("inv-throw"), {
+      mintUrl,
+      maxFee: undefined,
+      expectedAmountSats: 100,
+    });
     expect(provider.calls.filter((call) => call.url.endsWith("/v2/lightning/invoice"))).toHaveLength(1);
     expect(storage.getLightningInvoicesForBaseUrl?.(baseUrl)).toEqual([]);
   });
@@ -607,7 +669,9 @@ describe("LightningFunding coordinator", () => {
       baseUrl,
       purpose: "create",
       invoiceId: "inv-late-paid",
-      bolt11: "lnbc-late-paid",
+      // Even an invoice from before amount enforcement must be reconciled
+      // if we might have dispatched it.
+      bolt11: bolt11Fixture("late-paid", 10_000),
       amountSats: 100,
       paymentHash: "hash-late-paid",
       expiresAt: past,
@@ -631,7 +695,7 @@ describe("LightningFunding coordinator", () => {
     expect(provider.calls[1]).toMatchObject({
       url: `${baseUrl}v2/lightning/recover`,
       method: "POST",
-      body: { bolt11: "lnbc-late-paid" },
+      body: { bolt11: bolt11Fixture("late-paid", 10_000) },
     });
     expect(storage.getApiKey(baseUrl)?.key).toBe("sk-late");
     expect(storage.getLightningInvoicesForBaseUrl?.(baseUrl)).toEqual([]);
@@ -733,9 +797,10 @@ describe("LightningFunding coordinator", () => {
         state: "funded",
         invoice: invoiceFor(`inv-replacement-${status}`),
       });
-      expect(sendBolt11).toHaveBeenCalledWith(`lnbc-inv-replacement-${status}`, {
+      expect(sendBolt11).toHaveBeenCalledWith(bolt11Fixture(`inv-replacement-${status}`), {
         mintUrl,
         maxFee: undefined,
+        expectedAmountSats: 100,
       });
       expect(storage.getLightningInvoicesForBaseUrl?.(baseUrl)).toEqual([]);
     },
@@ -1102,9 +1167,10 @@ describe("LightningFunding coordinator", () => {
     });
 
     expect(result).toMatchObject({ state: "funded", invoice: invoiceFor("inv-for-new") });
-    expect(sendBolt11).toHaveBeenCalledWith("lnbc-inv-for-new", {
+    expect(sendBolt11).toHaveBeenCalledWith(bolt11Fixture("inv-for-new"), {
       mintUrl,
       maxFee: undefined,
+      expectedAmountSats: 100,
     });
     expect(storage.getLightningInvoicesForBaseUrl?.(baseUrl)).toEqual([]);
   });
@@ -1136,9 +1202,10 @@ describe("LightningFunding coordinator", () => {
     });
 
     expect(result).toMatchObject({ state: "funded", invoice: invoiceFor("inv-new") });
-    expect(sendBolt11).toHaveBeenCalledWith("lnbc-inv-new", {
+    expect(sendBolt11).toHaveBeenCalledWith(bolt11Fixture("inv-new"), {
       mintUrl,
       maxFee: undefined,
+      expectedAmountSats: 100,
     });
     expect(storage.getLightningInvoicesForBaseUrl?.(baseUrl)).toEqual([]);
   });
@@ -1292,7 +1359,7 @@ describe("LightningFunding coordinator", () => {
     expect(provider.calls.at(-2)).toMatchObject({
       url: `${baseUrl}v2/lightning/recover`,
       method: "POST",
-      body: { bolt11: "lnbc-inv-recover" },
+      body: { bolt11: bolt11Fixture("inv-recover") },
     });
     expect(sendBolt11).toHaveBeenCalledTimes(1);
     expect(storage.getApiKey(baseUrl)?.key).toBe("sk-recovered");
