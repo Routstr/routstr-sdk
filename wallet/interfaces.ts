@@ -198,6 +198,7 @@ export interface XCashuTokenEntry {
   topUpPending?: true;
 }
 
+/** Recovery only. Never dispatch a payment from a stored invoice, even without a marker. */
 export interface LightningInvoiceEntry {
   baseUrl: string;
   purpose: "create" | "topup";
@@ -209,7 +210,7 @@ export interface LightningInvoiceEntry {
   expiresAt: number;
   /** Local creation time, milliseconds (`Date.now()`). */
   createdAt: number;
-  /** Set before a melt is dispatched. While set, this invoice must never be paid again. */
+  /** Set before dispatch or when a legacy invoice is found paid or settling. */
   paymentPendingAt?: number;
   /** SHA-256 hex of the canonical `sk-` key a `topup` invoice credits.
    *  Absent for `create` invoices and legacy records. */
@@ -363,8 +364,7 @@ export interface StorageAdapter {
   /** Add an invoice record, upserting by `invoiceId` for the same provider. */
   addLightningInvoice?(baseUrl: string, entry: LightningInvoiceEntry): void;
 
-  /** Patch an existing invoice record by id. Used to persist `paymentPendingAt`
-   *  before a melt and `quoteId` / `operationId` afterwards. */
+  /** Patch a recovery record, e.g. to attach `quoteId` / `operationId` after dispatch. */
   updateLightningInvoice?(
     baseUrl: string,
     invoiceId: string,

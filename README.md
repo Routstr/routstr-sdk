@@ -729,8 +729,13 @@ provider invoice (`purpose: "create"` or `"topup"`), pays it once through
 provider, and stores the new key (`create`) or refreshes the existing key's
 balance (`topup`). Before marking or dispatching a melt, it rechecks the
 BOLT11 against the authorized amount and passes that amount as
-`expectedAmountSats`. An invalid stored invoice is discarded without paying it;
-already-dispatched melts are still reconciled. Invoice records live in the SDK
+`expectedAmountSats`. Each new payment uses an invoice created for that request,
+even if an earlier request authorized the same amount. An abort before dispatch
+or a definitive pre-melt refusal leaves no invoice to retry. Stored records are
+for recovery only: the coordinator checks legacy records with the provider,
+discards unpaid, never-dispatched invoices and reconciles paid or settling ones
+even past local expiry. An inconclusive lookup blocks a new Lightning payment.
+Recovery records live in the SDK
 store (`SDK_STORAGE_KEYS.LIGHTNING_INVOICES`, bound to `StorageAdapter`'s optional
 `getLightningInvoices` / `addLightningInvoice` / `updateLightningInvoice` /
 `removeLightningInvoice` methods), and `paymentPendingAt` is persisted before a

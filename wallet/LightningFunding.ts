@@ -35,8 +35,7 @@ export interface LightningFundingOptions {
   fetcher?: LightningFetcher;
   /**
    * Checked before creating an invoice and before dispatching a melt. Abort
-   * never interrupts a melt already in flight; it returns a `failed` result
-   * with the stored invoice left intact for a later call.
+   * discards an unsent invoice but never interrupts a melt already in flight.
    */
   signal?: AbortSignal;
 }
@@ -107,8 +106,6 @@ const keyFingerprint = (key: string): string =>
 
 /** Terminal statuses the provider uses for an invoice that will never settle. */
 const TERMINAL_UNPAID_STATUSES = new Set(["expired", "failed", "cancelled"]);
-/** Statuses that mean a payment is in progress or may already have landed. */
-const IN_FLIGHT_STATUSES = new Set(["settlement_pending"]);
 
 /**
  * Coordinates provider-key funding over Lightning when Cashu cannot fund the
@@ -116,7 +113,7 @@ const IN_FLIGHT_STATUSES = new Set(["settlement_pending"]);
  * through the wallet adapter, confirms settlement with the provider, then lets
  * the provider key be stored or its balance refreshed.
  *
- * One open invoice per `(baseUrl, purpose)`. Invoice records live in the SDK
+ * Stored invoices are for recovery only, never for payment. They live in SDK
  * storage adapter so a restart can recover them; `paymentPendingAt` is written
  * (and flushed) before a melt is dispatched, so a recorded melt outcome is
  * never paid a second time. The provider is the settlement authority. A paid
@@ -185,68 +182,21 @@ export class LightningFunding {
       };
     }
 
-    const entries = this.listEntries(baseUrl, purpose);
-    const pendingMelts = entries
-      .filter((entry) => entry.paymentPendingAt !== undefined)
-      .sort((a, b) => a.createdAt - b.createdAt);
-    const freshEntries = entries
-      .filter((entry) => entry.paymentPendingAt === undefined)
-      .sort((a, b) => a.createdAt - b.createdAt);
-
-    // An unresolved melt takes precedence over fresh records: it must only be
-    // confirmed with the provider, never re-paid. Any never-dispatched fresh
-    // duplicate for the same purpose is stale and is pruned so it cannot be
-    // paid later after this melt resolves.
-    if (pendingMelts.length > 0) {
-      if (freshEntries.length > 0) {
-        for (const fresh of freshEntries) {
-          this.removeEntry(baseUrl, fresh.invoiceId);
-        }
-        await this.flushStorageQuietly();
-      }
-      // Additional pending melts, if any exist from an older race, stay queued
-      // and are handled on later calls in creation order.
-      const pendingMelt = pendingMelts[0];
-      return (await this.recoverEntry(baseUrl, purpose, pendingMelt, true, { maxFee, signal, fetcher }))!;
+    // Reconcile dispatched melts first, then legacy records in creation order.
+    // Never prune unchecked duplicates: another invoice may also be settling.
+    const entries = this.listEntries(baseUrl, purpose).sort((a, b) =>
+      Number(a.paymentPendingAt === undefined) - Number(b.paymentPendingAt === undefined) ||
+      a.createdAt - b.createdAt
+    );
+    for (const entry of entries) {
+      const recovered = await this.recoverEntry(baseUrl, purpose, entry, fetcher);
+      if (recovered) return recovered;
+      if (signal?.aborted) return this.aborted(baseUrl, purpose);
     }
 
-    // Confirming an already-dispatched melt only needs provider HTTP, never
-    // another wallet payment. Check capability here so a wallet without
-    // sendBolt11 can still settle/clear a persisted pending invoice instead of
-    // wedging funding forever.
+    // Recovery requires provider HTTP only, even after switching wallets.
     if (!this.walletAdapter.sendBolt11) {
       return this.unavailable(baseUrl, purpose, "adapter-cannot-pay");
-    }
-
-    // Process fresh records in creation order. `null` means a never-dispatched
-    // record was removed (expired or stale); continue to the next one.
-    if (freshEntries.length > 0) {
-      for (let i = 0; i < freshEntries.length; i++) {
-        const freshEntry = freshEntries[i];
-        const recovered = await this.recoverEntry(baseUrl, purpose, freshEntry, false, {
-          maxFee,
-          signal,
-          fetcher,
-        });
-        if (recovered) {
-          // This record is now the single live one for `(baseUrl, purpose)`;
-          // drop remaining never-dispatched duplicates so they cannot be paid
-          // later.
-          let pruned = false;
-          for (const duplicate of freshEntries.slice(i + 1)) {
-            if (duplicate.invoiceId !== freshEntry.invoiceId) {
-              this.removeEntry(baseUrl, duplicate.invoiceId);
-              pruned = true;
-            }
-          }
-          if (pruned) await this.flushStorageQuietly();
-          return recovered;
-        }
-      }
-    }
-
-    if (signal?.aborted) {
-      return this.aborted(baseUrl, purpose);
     }
 
     const stored = this.storageAdapter.getApiKey(baseUrl);
@@ -305,64 +255,19 @@ export class LightningFunding {
         ? { targetKeyFingerprint: keyFingerprint(stored.key) }
         : {}),
     };
-    // Persist before any melt can be dispatched.
-    this.addEntry(baseUrl, entry);
-
-    if (signal?.aborted) {
-      // Keep the stored record for a later call, but make the failure durable.
-      await this.flushStorageQuietly();
-      return {
-        state: "failed",
-        baseUrl,
-        purpose,
-        invoice: entryToInvoice(entry),
-        reason: "Aborted before Lightning payment dispatch",
-        recoverable: true,
-      };
-    }
-
     return this.payEntry(baseUrl, purpose, entry, { mintUrl, maxFee, signal, fetcher });
   }
 
-  /**
-   * Handle an existing record for `(baseUrl, purpose)`.
-   * Returns `null` only for a never-dispatched fresh record that was removed
-   * (expired or stale) so the caller can create a replacement invoice.
-   */
+  /** Only a confirmed unpaid legacy record can be skipped to start new funding. */
   private async recoverEntry(
     baseUrl: string,
     purpose: LightningFundingPurpose,
     entry: LightningInvoiceEntry,
-    hadDispatchedMelt: boolean,
-    options: { maxFee?: number; signal?: AbortSignal; fetcher?: LightningFetcher },
+    fetcher?: LightningFetcher,
   ): Promise<LightningFundingResult | null> {
-    const nowSeconds = Date.now() / 1000;
-
-    // A never-dispatched top-up record is only usable for the key that still
-    // owns this provider. A replaced or missing key means the record is stale:
-    // drop it so the caller creates one for the current key (or reports
-    // no-stored-key). Never pay it here.
-    if (!hadDispatchedMelt && purpose === "topup") {
-      const stored = this.storageAdapter.getApiKey(baseUrl);
-      if (!stored?.key) {
-        this.removeEntry(baseUrl, entry.invoiceId);
-        await this.flushStorageQuietly();
-        return null;
-      }
-      if (!this.matchesTargetKey(entry, stored.key)) {
-        this.removeEntry(baseUrl, entry.invoiceId);
-        await this.flushStorageQuietly();
-        return null;
-      }
-      if (stored.refundPendingAt !== undefined) {
-        return this.unavailable(baseUrl, purpose, "refund-pending");
-      }
-    }
-
-    const lookup = await this.lookupStatus(baseUrl, entry, false, options.fetcher);
-
+    const lookup = await this.lookupStatus(baseUrl, entry, false, fetcher);
     if (!lookup.ok) {
-      if (hadDispatchedMelt) {
+      if (entry.paymentPendingAt !== undefined) {
         // The melt may have settled; keep the record and return pending.
         return {
           state: "pending",
@@ -385,133 +290,55 @@ export class LightningFunding {
     const status = lookup.status;
     const statusName = status.status;
 
-    if (statusName === "paid") {
-      return this.settle(baseUrl, purpose, entry, status, undefined, options.fetcher);
-    }
-
-    if (hadDispatchedMelt) {
-      // The provider is the settlement authority for a dispatched melt. Local
-      // expiry is not evidence the payment failed: providers keep settling for
-      // 24 h past `expires_at`, and `settlement_pending` means it is already
-      // being claimed. Only a terminal unpaid status that the provider itself
-      // reports can retire the record.
-      if (statusName === "pending" && nowSeconds >= entry.expiresAt) {
-        // Ask the mint directly: `recoverInvoice` ignores the grace window
-        // while `getInvoiceStatus` may stop re-checking.
-        const recovered = await this.lookupStatus(baseUrl, entry, true, options.fetcher);
-        if (recovered.ok) {
-          if (recovered.status.status === "paid") {
-            return this.settle(baseUrl, purpose, entry, recovered.status, undefined, options.fetcher);
-          }
-          if (TERMINAL_UNPAID_STATUSES.has(recovered.status.status)) {
-            return this.expireDispatchedEntry(baseUrl, purpose, entry, recovered.status.status);
-          }
-        }
-        return {
-          state: "pending",
-          baseUrl,
-          purpose,
-          invoice: entryToInvoice(entry),
-          reason: "Provider invoice status is still pending after local expiry",
-        };
-      }
-      if (TERMINAL_UNPAID_STATUSES.has(statusName)) {
-        return this.expireDispatchedEntry(baseUrl, purpose, entry, statusName);
-      }
-      return {
-        state: "pending",
-        baseUrl,
-        purpose,
-        invoice: entryToInvoice(entry),
-        reason: `Provider reports invoice status "${statusName}"`,
-      };
-    }
-
-    // Never-dispatched record: terminal statuses and local expiry both mean the
-    // invoice cannot be used, so drop it and let the caller mint a fresh one.
-    if (TERMINAL_UNPAID_STATUSES.has(statusName) || entry.expiresAt <= nowSeconds) {
-      this.removeEntry(baseUrl, entry.invoiceId);
-      await this.flushStorageQuietly();
-      return null;
-    }
-
-    // The provider is already claiming this invoice (paid out of band, or a
-    // crash before the pending marker landed). Never melt into it; mark it as
-    // dispatched/pending so future calls only confirm it.
-    if (IN_FLIGHT_STATUSES.has(statusName)) {
-      this.updateEntry(baseUrl, entry, { paymentPendingAt: Date.now() });
-      await this.flushStorageQuietly();
-      return {
-        state: "pending",
-        baseUrl,
-        purpose,
-        invoice: entryToInvoice(entry),
-        reason: `Provider reports invoice status "${statusName}"`,
-      };
-    }
-
-    if (statusName !== "pending") {
-      return {
-        state: "failed",
-        baseUrl,
-        purpose,
-        invoice: entryToInvoice(entry),
-        reason: `Unknown provider invoice status "${statusName}"`,
-        recoverable: true,
-      };
-    }
-
-    // A fresh record was created but never dispatched. Pay this same invoice
-    // instead of creating another.
-    const stored = this.storageAdapter.getApiKey(baseUrl);
-    if (purpose === "create" && stored) {
-      // Never dispatched: drop the stale invoice rather than paying over an
-      // existing key.
-      this.removeEntry(baseUrl, entry.invoiceId);
-      await this.flushStorageQuietly();
-      return this.unavailable(baseUrl, purpose, "key-already-stored");
-    }
-    if (purpose === "topup") {
-      if (!stored?.key) {
-        this.removeEntry(baseUrl, entry.invoiceId);
-        await this.flushStorageQuietly();
-        return this.unavailable(baseUrl, purpose, "no-stored-key");
-      }
-      if (!this.matchesTargetKey(entry, stored.key)) {
-        // The key was replaced while the status call was in flight. Drop this
-        // invoice and let the caller mint one for the current key.
+    if (entry.paymentPendingAt === undefined) {
+      // Older SDKs also stored invoices before dispatch was even attempted.
+      // Plain pending means unpaid here, unlike pending after a possible melt.
+      if (statusName === "pending" || TERMINAL_UNPAID_STATUSES.has(statusName)) {
         this.removeEntry(baseUrl, entry.invoiceId);
         await this.flushStorageQuietly();
         return null;
       }
-      if (stored.refundPendingAt !== undefined) {
-        return this.unavailable(baseUrl, purpose, "refund-pending");
+      if (statusName !== "paid" && statusName !== "settlement_pending") {
+        return {
+          state: "failed",
+          baseUrl,
+          purpose,
+          invoice: entryToInvoice(entry),
+          reason: `Unknown provider invoice status "${statusName}"`,
+          recoverable: true,
+        };
       }
-    }
-    if (options.signal?.aborted) {
-      return {
-        state: "failed",
-        baseUrl,
-        purpose,
-        invoice: entryToInvoice(entry),
-        reason: "Aborted before Lightning payment dispatch",
-        recoverable: true,
-      };
+      // Preserve evidence of payment even if accepting the key fails or the
+      // provider later reports plain pending. Local expiry cannot undo it.
+      this.updateEntry(baseUrl, entry, { paymentPendingAt: Date.now() });
+      await this.flushStorageQuietly();
     }
 
-    const prepared = await this.preparePayer(
+    if (statusName === "paid") {
+      return this.settle(baseUrl, purpose, entry, status, undefined, fetcher);
+    }
+    if (TERMINAL_UNPAID_STATUSES.has(statusName)) {
+      return this.expireDispatchedEntry(baseUrl, purpose, entry, statusName);
+    }
+    // Beyond local expiry the status endpoint may stop re-checking the mint.
+    if (statusName === "pending" && Date.now() / 1000 >= entry.expiresAt) {
+      const recovered = await this.lookupStatus(baseUrl, entry, true, fetcher);
+      if (recovered.ok) {
+        if (recovered.status.status === "paid") {
+          return this.settle(baseUrl, purpose, entry, recovered.status, undefined, fetcher);
+        }
+        if (TERMINAL_UNPAID_STATUSES.has(recovered.status.status)) {
+          return this.expireDispatchedEntry(baseUrl, purpose, entry, recovered.status.status);
+        }
+      }
+    }
+    return {
+      state: "pending",
       baseUrl,
       purpose,
-      entry.amountSats,
-      options.maxFee,
-    );
-    if ("state" in prepared) return prepared;
-    return this.payEntry(baseUrl, purpose, entry, {
-      mintUrl: prepared.mintUrl,
-      maxFee: options.maxFee,
-      signal: options.signal,
-      fetcher: options.fetcher,
-    });
+      invoice: entryToInvoice(entry),
+      reason: `Provider reports invoice status "${statusName}"`,
+    };
   }
 
   private async expireDispatchedEntry(
@@ -586,16 +413,7 @@ export class LightningFunding {
     if (!this.walletAdapter.sendBolt11) {
       return this.unavailable(baseUrl, purpose, "adapter-cannot-pay");
     }
-    if (options.signal?.aborted) {
-      return {
-        state: "failed",
-        baseUrl,
-        purpose,
-        invoice: entryToInvoice(entry),
-        reason: "Aborted before Lightning payment dispatch",
-        recoverable: true,
-      };
-    }
+    if (options.signal?.aborted) return this.aborted(baseUrl, purpose);
 
     // Re-check the key binding and refund quarantine at the dispatch boundary:
     // a key could have been removed, replaced, or quarantined while this call
@@ -606,8 +424,6 @@ export class LightningFunding {
         return this.unavailable(baseUrl, purpose, "no-stored-key");
       }
       if (!this.matchesTargetKey(entry, stored.key)) {
-        this.removeEntry(baseUrl, entry.invoiceId);
-        await this.flushStorageQuietly();
         return {
           state: "failed",
           baseUrl,
@@ -622,12 +438,9 @@ export class LightningFunding {
       }
     }
 
-    // Older or custom storage can contain unchecked invoices. Only validate
-    // here when about to pay; an already-dispatched melt must still reconcile.
+    // Recheck the new invoice against this request before marking it pending.
     const { bolt11, amountSats } = entry;
     if (!bolt11MatchesAmount(bolt11, amountSats)) {
-      this.removeEntry(baseUrl, entry.invoiceId);
-      await this.flushStorageQuietly();
       return {
         state: "failed",
         baseUrl,
@@ -639,12 +452,12 @@ export class LightningFunding {
 
     // Mark before dispatch and flush it, so a crash mid-melt cannot lead to a
     // second payment of the same invoice.
-    let pendingEntry = this.updateEntry(baseUrl, entry, { paymentPendingAt: Date.now() });
+    const pendingEntry = { ...entry, paymentPendingAt: Date.now() };
+    this.addEntry(baseUrl, pendingEntry);
     try {
       await this.storageAdapter.flush?.();
     } catch (error) {
-      // Nothing has melted yet; clear the marker so a later call can retry.
-      pendingEntry = this.updateEntry(baseUrl, pendingEntry, { paymentPendingAt: undefined });
+      this.removeEntry(baseUrl, entry.invoiceId);
       await this.flushStorageQuietly();
       this.logger.warn("LightningFunding: could not persist the pending-payment marker; refusing to melt");
       return {
@@ -653,24 +466,25 @@ export class LightningFunding {
         purpose,
         invoice: entryToInvoice(entry),
         reason: "Could not persist the pending-payment marker before melting",
-        recoverable: true,
+        recoverable: false,
       };
     }
 
     let result: Bolt11PaymentResult;
     try {
       const sendBolt11 = this.walletAdapter.sendBolt11;
-      result = await runWalletSend(this.walletAdapter, () =>
-        sendBolt11.call(this.walletAdapter, bolt11, {
+      result = await runWalletSend(this.walletAdapter, async () => {
+        // Cancellation can race the marker flush or another queued send.
+        if (options.signal?.aborted) throw new Error("Aborted before Lightning payment dispatch");
+        return sendBolt11.call(this.walletAdapter, bolt11, {
           mintUrl: options.mintUrl,
           maxFee: options.maxFee,
           expectedAmountSats: amountSats,
-        })
-      );
+        });
+      });
     } catch (error) {
       // By contract a throw means the melt did not execute and no proofs remain reserved.
-      // Clear the marker but keep the invoice so a later call can pay it.
-      this.updateEntry(baseUrl, pendingEntry, { paymentPendingAt: undefined });
+      this.removeEntry(baseUrl, entry.invoiceId);
       await this.flushStorageQuietly();
       this.logger.warn("LightningFunding: wallet adapter refused the Lightning payment before melting");
       return {
@@ -679,7 +493,7 @@ export class LightningFunding {
         purpose,
         invoice: entryToInvoice(entry),
         reason: describeError(error),
-        recoverable: true,
+        recoverable: false,
       };
     }
 
