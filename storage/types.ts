@@ -52,6 +52,9 @@ export interface SdkStorageState {
   lastModelPathWhitelistUpdate: number | null;
   routstr21Models: string[];
   lastRoutstr21ModelsUpdate: number | null;
+  /** Curated image-model recommendation list (kind 38423 `routstr-image-models`). */
+  imageModelCuration: import("../discovery/interfaces").ImageModelCuration | null;
+  lastImageModelCurationUpdate: number | null;
   /** Replaceable 38421 addresses (`<author>:<d>`) still followed, per origin. */
   enclavaTrackedAddresses: Record<string, string[]>;
   cachedReceiveTokens: import("../wallet/interfaces").CachedReceiveToken[];

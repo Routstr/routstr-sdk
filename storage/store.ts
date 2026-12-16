@@ -1,6 +1,6 @@
 import { CREDENTIAL_KEYS, isCredentialStorageKey } from "./credentialKeys";
 import { createStore, type StoreApi } from "zustand/vanilla";
-import type { DiscoveryAdapter, ModelPathWhitelistEvents } from "../discovery/interfaces";
+import type { DiscoveryAdapter, ImageModelCuration, ModelPathWhitelistEvents } from "../discovery/interfaces";
 import type { CachedReceiveTokenWrite, LightningInvoiceEntry, StorageAdapter, XCashuTokenEntry } from "../wallet/interfaces";
 import { bindStorageIdentity } from "../wallet/storageIdentity";
 import type { ProviderInfo, Model } from "../core";
@@ -101,6 +101,8 @@ export interface SdkStorageStore extends SdkStorageState {
   setModelPathWhitelistLastUpdate: (value: number | null) => void;
   setRoutstr21Models: (value: string[]) => void;
   setRoutstr21ModelsLastUpdate: (value: number | null) => void;
+  setImageModelCuration: (value: ImageModelCuration | null) => void;
+  setImageModelCurationLastUpdate: (value: number | null) => void;
   /**
    * Persist the followed Enclava listing addresses. Resolves when the write
    * has landed, so a caller can confirm durability before relying on it to
@@ -189,6 +191,8 @@ const createEmptyStore = (
     lastModelPathWhitelistUpdate: null,
     routstr21Models: [],
     lastRoutstr21ModelsUpdate: null,
+    imageModelCuration: null,
+    lastImageModelCurationUpdate: null,
     enclavaTrackedAddresses: {},
     cachedReceiveTokens: [],
     clientIds: [],
@@ -390,6 +394,14 @@ const createEmptyStore = (
       void driver.setItem(SDK_STORAGE_KEYS.LAST_ROUTSTR21_MODELS_UPDATE, value);
       set({ lastRoutstr21ModelsUpdate: value });
     },
+    setImageModelCuration: (value) => {
+      void driver.setItem(SDK_STORAGE_KEYS.IMAGE_MODEL_CURATION, value);
+      set({ imageModelCuration: value });
+    },
+    setImageModelCurationLastUpdate: (value) => {
+      void driver.setItem(SDK_STORAGE_KEYS.LAST_IMAGE_MODEL_CURATION_UPDATE, value);
+      set({ lastImageModelCurationUpdate: value });
+    },
     setEnclavaTrackedAddresses: (value) => {
       set({ enclavaTrackedAddresses: value });
       const write = driver.setItem(
@@ -555,6 +567,8 @@ const hydrateStoreFromDriver = async (
     rawLastModelPathWhitelistUpdate,
     rawRoutstr21Models,
     rawLastRoutstr21ModelsUpdate,
+    rawImageModelCuration,
+    rawLastImageModelCurationUpdate,
     rawEnclavaTrackedAddresses,
     rawCachedReceiveTokens,
     rawClientIds,
@@ -618,6 +632,14 @@ const hydrateStoreFromDriver = async (
     driver.getItem<string[]>(SDK_STORAGE_KEYS.ROUTSTR21_MODELS, []),
     driver.getItem<number | null>(
       SDK_STORAGE_KEYS.LAST_ROUTSTR21_MODELS_UPDATE,
+      null
+    ),
+    driver.getItem<ImageModelCuration | null>(
+      SDK_STORAGE_KEYS.IMAGE_MODEL_CURATION,
+      null
+    ),
+    driver.getItem<number | null>(
+      SDK_STORAGE_KEYS.LAST_IMAGE_MODEL_CURATION_UPDATE,
       null
     ),
     driver.getItem<Record<string, string[]>>(SDK_STORAGE_KEYS.ENCLAVA_TRACKED_ADDRESSES, {}),
@@ -724,6 +746,8 @@ const hydrateStoreFromDriver = async (
 
   const routstr21Models = rawRoutstr21Models;
   const lastRoutstr21ModelsUpdate = rawLastRoutstr21ModelsUpdate;
+  const imageModelCuration = rawImageModelCuration;
+  const lastImageModelCurationUpdate = rawLastImageModelCurationUpdate;
   const enclavaTrackedAddresses = rawEnclavaTrackedAddresses ?? {};
 
   const cachedReceiveTokens = rawCachedReceiveTokens?.map((entry) => ({
@@ -794,6 +818,8 @@ const hydrateStoreFromDriver = async (
     lastModelPathWhitelistUpdate: rawLastModelPathWhitelistUpdate,
     routstr21Models,
     lastRoutstr21ModelsUpdate,
+    imageModelCuration,
+    lastImageModelCurationUpdate,
     enclavaTrackedAddresses,
     cachedReceiveTokens: deduplicatedReceiveTokens,
     clientIds,
@@ -925,6 +951,13 @@ export const createDiscoveryAdapterFromStore = (
     store.getState().lastRoutstr21ModelsUpdate,
   setRoutstr21ModelsLastUpdate: (timestamp) =>
     store.getState().setRoutstr21ModelsLastUpdate(timestamp),
+  getImageModelCuration: () => store.getState().imageModelCuration,
+  setImageModelCuration: (curation) =>
+    store.getState().setImageModelCuration(curation),
+  getImageModelCurationLastUpdate: () =>
+    store.getState().lastImageModelCurationUpdate,
+  setImageModelCurationLastUpdate: (timestamp) =>
+    store.getState().setImageModelCurationLastUpdate(timestamp),
 });
 
 export const createStorageAdapterFromStore = (

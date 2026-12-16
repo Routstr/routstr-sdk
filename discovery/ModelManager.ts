@@ -16,7 +16,7 @@ import {
   type ModelPathPolicySource,
   type ModelPathWhitelist,
 } from "../core/modelPathWhitelist";
-import type { DiscoveryAdapter, ModelPathWhitelistEvents, ProviderInfo } from "./interfaces";
+import type { DiscoveryAdapter, ImageModelCuration, ModelPathWhitelistEvents, ProviderInfo } from "./interfaces";
 import { withProviderDeadline } from "./providerDeadline";
 import { assertCanonicalOrigin, enclavaCoordinateOf, enclavaListingClaims, enclavaStorageAddressOf, ENCLAVA_RELEASE_KIND, verifyEnclavaListing, verifyEnclavaRelease } from "../client/EnclavaRelease";
 import {
@@ -196,6 +196,30 @@ const IDENTITY_PRECEDENCE_KINDS: ReadonlySet<number> = new Set([38427]);
 const MODEL_ID_MAPPINGS_D_TAG = "model-id-mappings";
 
 /**
+ * Address of the curated image-model recommendation document (kind 38423).
+ *
+ * The chat catalogue (`routstr-21-models`) and the image curation are separate
+ * addressable events: they have different authors and are replaced on their
+ * own schedules, so neither can supersede the other.
+ */
+const IMAGE_MODEL_CURATION_D_TAG = "routstr-image-models";
+
+/**
+ * Default author of the image-model curation document.
+ *
+ * Distinct from the routstr-21 list author: the image catalogue is curated
+ * separately. Override with `routstrImageModelsPubkey`.
+ */
+const DEFAULT_ROUTSTR_IMAGE_MODELS_PUBKEY =
+  "5a5fde9dce4ca6aade1703c473acd73b952502a666d3cf19e204f4664c30b8b8";
+
+/** What a client should assume before the curation document is read. */
+const EMPTY_IMAGE_MODEL_CURATION: ImageModelCuration = Object.freeze({
+  models: [],
+  groups: [],
+}) as ImageModelCuration;
+
+/**
  * Query-cache keys for the reads widened by `identityPubkey`.
  *
  * The cache is keyed by the relay filter, which stays author-scoped for these
@@ -273,6 +297,13 @@ export interface ModelManagerConfig {
   routstrPubkey?: string;
   /** Nostr pubkey for routstr-21 models (38423) and model ID mappings (38426). Falls back to routstrPubkey. */
   routstrModelsPubkey?: string;
+  /**
+   * Nostr pubkey for the curated image-model recommendation list (kind 38423,
+   * `d` = `routstr-image-models`). Defaults to routstr's image curation key;
+   * does not fall back to `routstrModelsPubkey` because it is a different
+   * document with its own author.
+   */
+  routstrImageModelsPubkey?: string;
   /** Nostr relay URLs for provider/model discovery.
    * When set, these relays are used for all Nostr queries (kinds 38421, 38423, 38425, 38426, 38427).
    * When unset, DEFAULT_NOSTR_RELAYS is used for all Nostr queries. */
@@ -384,6 +415,7 @@ export class ModelManager {
   private readonly filterLocalNetworkUrls: boolean;
   private readonly routstrPubkey: string;
   private readonly routstrModelsPubkey: string;
+  private readonly routstrImageModelsPubkey: string;
   private readonly nostrRelays: string[] | undefined;
   /** Undefined unless the operator named an identity; see ModelManagerConfig. */
   private readonly identityPubkey: string | undefined;
@@ -480,6 +512,10 @@ export class ModelManager {
       config.routstrModelsPubkey ||
       config.routstrPubkey ||
       "4ad6fa2d16e2a9b576c863b4cf7404a70d4dc320c0c447d10ad6ff58993eacc8";
+    // A blank value is "not configured", never an author: the default is the
+    // curation key, not an empty string that would match nothing.
+    this.routstrImageModelsPubkey =
+      config.routstrImageModelsPubkey?.trim() || DEFAULT_ROUTSTR_IMAGE_MODELS_PUBKEY;
     this.nostrRelays = config.nostrRelays;
     // A blank or whitespace-only value is "not configured", never an author id:
     // the precedence comparisons test equality, so an empty string would only
@@ -1165,6 +1201,10 @@ export class ModelManager {
       ),
       this.getNostrEvents(
         { kinds: [38423], "#d": ["routstr-21-models"], authors: [this.routstrModelsPubkey] }, true
+      ),
+      this.getNostrEvents(
+        { kinds: [38423], "#d": [IMAGE_MODEL_CURATION_D_TAG], authors: [this.routstrImageModelsPubkey] },
+        true, undefined, (event) => this.isImageModelCurationEvent(event)
       ),
       this.fetchModelPathWhitelist(true),
     ]);
@@ -3417,4 +3457,145 @@ export class ModelManager {
       return cachedModels.length > 0 ? cachedModels : [];
     }
   }
+
+  /**
+   * Validate and normalize the curated image-model document's content.
+   *
+   * The document is machine-published, so a malformed one is rejected rather
+   * than partially trusted: a typo must not silently rank a catalogue, and the
+   * previous accepted snapshot stays in force. Entries are trimmed, deduped
+   * and capped so a hostile payload cannot exhaust memory; group members are
+   * kept as published (a group may name a model before it appears in `models`).
+   */
+  private parseImageModelCuration(content: string): ImageModelCuration {
+    const parsed: unknown = JSON.parse(content);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      throw new Error("content must be an object");
+    }
+    const raw = parsed as { models?: unknown; groups?: unknown };
+    if (!Array.isArray(raw.models)) throw new Error("models must be an array");
+    if (raw.models.length > 10_000) throw new Error("too many models");
+    const models = normalizeModelIdList(raw.models, "models");
+
+    const groups: ImageModelCuration["groups"] = [];
+    if (raw.groups !== undefined) {
+      if (!Array.isArray(raw.groups)) throw new Error("groups must be an array");
+      if (raw.groups.length > 1_000) throw new Error("too many groups");
+      for (const [index, entry] of raw.groups.entries()) {
+        if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+          throw new Error(`groups[${index}] must be an object`);
+        }
+        const group = entry as { name?: unknown; models?: unknown };
+        if (typeof group.name !== "string" || !group.name.trim()) {
+          throw new Error(`groups[${index}].name must be a non-empty string`);
+        }
+        if (!Array.isArray(group.models)) {
+          throw new Error(`groups[${index}].models must be an array`);
+        }
+        groups.push({
+          name: group.name.trim(),
+          models: normalizeModelIdList(group.models, `groups[${index}].models`),
+        });
+      }
+    }
+    return { models, groups };
+  }
+
+  private isImageModelCurationEvent(event: NostrEvent): boolean {
+    if (event.kind !== 38423 ||
+        !this.isTrustedPolicyAuthor(event, this.routstrImageModelsPubkey) ||
+        getReplaceableIdentifier(event) !== IMAGE_MODEL_CURATION_D_TAG ||
+        !this.isNostrEventTrustworthy(event)) return false;
+    try {
+      this.parseImageModelCuration(event.content);
+      return true;
+    } catch (error) {
+      this.logger.warn(
+        "ImageModelCuration: invalid kind 38423 content:",
+        event.id,
+        error
+      );
+      return false;
+    }
+  }
+
+  /**
+   * Fetch the curated image-model recommendation list (kind 38423,
+   * `d` = `routstr-image-models`) from its configured author.
+   *
+   * Same rules as the routstr-21 list: newest signed revision from the
+   * configured author wins, the accepted snapshot is cached for `cacheTTL`,
+   * and an absent, unreachable or invalid event keeps the last good snapshot
+   * (an empty list on a fresh install). The list only ranks image models —
+   * routing still accepts every model the providers serve.
+   */
+  async fetchImageModelCuration(
+    forceRefresh: boolean = false
+  ): Promise<ImageModelCuration> {
+    const cached = this.adapter.getImageModelCuration?.() ?? null;
+    const lastUpdate = this.adapter.getImageModelCurationLastUpdate?.() ?? null;
+    if (
+      !forceRefresh && cached !== null && typeof lastUpdate === "number" &&
+      lastUpdate <= Date.now() && Date.now() - lastUpdate <= this.cacheTTL
+    ) {
+      return cached;
+    }
+
+    // Kind 38423 is not widened by `identityPubkey`, for the same reason the
+    // routstr-21 list is not: nothing in this SDK signs a local 38423, so a
+    // widened read could only add an unreachable precedence tier.
+    const events = await this.getNostrEvents(
+      {
+        kinds: [38423],
+        "#d": [IMAGE_MODEL_CURATION_D_TAG],
+        authors: [this.routstrImageModelsPubkey],
+      },
+      forceRefresh,
+      undefined,
+      (event) => this.isImageModelCurationEvent(event)
+    );
+    const event = events.reduce<NostrEvent | null>(
+      (latest, event) => !latest || event.created_at > latest.created_at ? event : latest,
+      null
+    );
+
+    if (!event) return cached ?? EMPTY_IMAGE_MODEL_CURATION;
+
+    try {
+      const curation = this.parseImageModelCuration(event.content);
+      this.adapter.setImageModelCuration?.(curation);
+      this.adapter.setImageModelCurationLastUpdate?.(Date.now());
+      return curation;
+    } catch (error) {
+      this.logger.warn(
+        "ImageModelCuration: failed to parse Nostr event content:",
+        event.id,
+        error
+      );
+      return cached ?? EMPTY_IMAGE_MODEL_CURATION;
+    }
+  }
+}
+
+/**
+ * Normalize a list of model ids from a signed document.
+ *
+ * Rejects non-strings (a malformed entry invalidates the list rather than being
+ * skipped, so a typo never silently reorders recommendations), trims, and drops
+ * duplicates while preserving the published order.
+ */
+function normalizeModelIdList(value: unknown[], label: string): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const [index, entry] of value.entries()) {
+    if (typeof entry !== "string") {
+      throw new Error(`${label}[${index}] must be a string`);
+    }
+    const id = entry.trim();
+    if (!id) throw new Error(`${label}[${index}] must be a non-empty string`);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    result.push(id);
+  }
+  return result;
 }

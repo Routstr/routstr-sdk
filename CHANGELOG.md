@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Curated image-model recommendations
+
+`ModelManager.fetchImageModelCuration()` reads the kind 38423 document at
+`d = routstr-image-models`, authored by the new `routstrImageModelsPubkey`
+config (default: routstr's image curation key), and returns
+`{ models, groups }` in the published order. The chat catalogue
+(`routstr-21-models`) is a separate address with a separate author, so neither
+document supersedes the other. `refreshNostrEvents()` fetches the new address
+too, and the built-in discovery adapters persist the snapshot through four new
+optional `DiscoveryAdapter` methods (`get/setImageModelCuration`,
+`get/setImageModelCurationLastUpdate`). Malformed documents or an unknown
+author keep the last accepted snapshot; the list only ranks image models and
+never restricts routing.
+
 ### The automatic funding paths can now fall back to Lightning
 
 `BalanceManager._topUpImpl` and `RoutstrClient._spendToken` call
