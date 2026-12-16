@@ -1474,6 +1474,7 @@ export class BalanceManager {
           "A previous Lightning top-up invoice could not be confirmed; not starting a second deposit",
         );
       }
+      if (isProviderPrewriteError(error)) throw error;
       this.logger.warn(
         `LightningFunding: open top-up reconciliation failed for ${baseUrl}: ${error instanceof Error ? error.message : "unknown error"}`
       );
@@ -1528,6 +1529,7 @@ export class BalanceManager {
           "A Lightning top-up invoice is open but could not be confirmed; payment is not settled",
         );
       }
+      if (isProviderPrewriteError(error)) throw error;
       this.logger.warn(
         `LightningFunding: top-up over Lightning failed for ${baseUrl}: ${error instanceof Error ? error.message : "unknown error"}`
       );

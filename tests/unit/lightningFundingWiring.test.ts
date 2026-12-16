@@ -4,6 +4,7 @@ import { RoutstrClient } from "../../client/RoutstrClient";
 import { LightningFunding } from "../../wallet/LightningFunding";
 import { runWalletSend } from "../../wallet/walletSendQueue";
 import { InsufficientBalanceError, ProviderMintBalanceError } from "../../core/errors";
+import { ProviderPrewriteError } from "../../client/ProviderFetch";
 import type { DiscoveryAdapter } from "../../discovery/interfaces";
 import type { Bolt11PaymentResult, LightningInvoiceEntry, StorageAdapter, WalletAdapter } from "../../wallet/interfaces";
 
@@ -842,7 +843,7 @@ describe("LightningFunding review fixes: pending invoices and reconciliation", (
     expect(storage.getApiKey(BASE_URL)?.balance).toBe(150);
   });
 
-  it("blocks Cashu create while an open pending top-up invoice still cannot settle", async () => {
+  it("blocks Cashu top-up while an open pending top-up invoice still cannot settle", async () => {
     const { storage } = createStorage();
     storage.setApiKey(BASE_URL, API_KEY);
     storage.addLightningInvoice!(BASE_URL, pendingInvoiceEntry({ purpose: "topup" }));
@@ -908,6 +909,169 @@ describe("LightningFunding review fixes: pending invoices and reconciliation", (
       }),
     ).rejects.toMatchObject({ name: "InsufficientBalanceError", lightningPending: true });
     expect(spend).not.toHaveBeenCalled();
+  });
+
+  it("settles a persisted pending top-up invoice even without sendBolt11", async () => {
+    const { storage } = createStorage();
+    storage.setApiKey(BASE_URL, API_KEY);
+    storage.addLightningInvoice!(BASE_URL, pendingInvoiceEntry({ purpose: "topup" }));
+    const { wallet } = createWallet({ withBolt11: false });
+    const sendToken = vi.fn(async () => "cashu-new");
+    wallet.sendToken = sendToken;
+    const { fetcher } = routeFetch({
+      status: () => paidStatus(null, 100),
+      balance: () => ({ balance: 150_000, reserved: 0 }),
+    });
+    vi.stubGlobal("fetch", fetcher);
+    const manager = new BalanceManager(wallet, storage, createDiscovery());
+
+    const result = await manager.topUp({
+      mintUrl: MINT_URL,
+      baseUrl: BASE_URL,
+      amount: 100,
+      token: API_KEY,
+    });
+
+    expect(result).toMatchObject({ success: true, toppedUpAmount: 100 });
+    expect(sendToken).not.toHaveBeenCalled();
+    expect(storage.getApiKey(BASE_URL)?.balance).toBe(150);
+  });
+
+  it("settles a persisted pending create invoice even without sendBolt11", async () => {
+    const { storage } = createStorage();
+    storage.addLightningInvoice!(BASE_URL, pendingInvoiceEntry({ purpose: "create" }));
+    const { wallet } = createWallet({ withBolt11: false });
+    const { fetcher } = routeFetch({
+      status: () => paidStatus("sk-recovered", 140),
+      balance: () => ({ balance: 140_000, reserved: 0 }),
+    });
+    vi.stubGlobal("fetch", fetcher);
+    const client = new RoutstrClient(wallet, storage, createDiscovery(), "ERROR", "apikeys");
+    const spend = vi.spyOn(client.getCashuSpender(), "spend");
+
+    const result = await (client as any)._spendToken({
+      mode: "off",
+      mintUrl: MINT_URL,
+      amount: 100,
+      baseUrl: BASE_URL,
+    });
+
+    expect(result.token).toBe("sk-recovered");
+    expect(spend).not.toHaveBeenCalled();
+  });
+
+  it("clears a terminal unpaid pending create invoice without sendBolt11 and resumes Cashu", async () => {
+    const { storage } = createStorage();
+    storage.addLightningInvoice!(BASE_URL, pendingInvoiceEntry({ purpose: "create" }));
+    const { wallet } = createWallet({ withBolt11: false });
+    const { fetcher } = routeFetch({
+      status: () => ({
+        status: "expired",
+        api_key: null,
+        amount_sats: 140,
+        created_at: 1,
+        expires_at: FUTURE,
+      }),
+    });
+    vi.stubGlobal("fetch", fetcher);
+    const client = new RoutstrClient(wallet, storage, createDiscovery(), "ERROR", "apikeys");
+    const spend = vi
+      .spyOn(client.getCashuSpender(), "spend")
+      .mockRejectedValueOnce(new Error("cashu attempted"));
+
+    await expect(
+      (client as any)._spendToken({
+        mode: "off",
+        mintUrl: MINT_URL,
+        amount: 100,
+        baseUrl: BASE_URL,
+      }),
+    ).rejects.toThrow("cashu attempted");
+    expect(spend).toHaveBeenCalledOnce();
+    expect(storage.getLightningInvoicesForBaseUrl!(BASE_URL)).toEqual([]);
+  });
+
+  it("propagates a ProviderPrewriteError from Lightning invoice creation on top-up", async () => {
+    const { storage } = createStorage();
+    storage.setApiKey(BASE_URL, API_KEY);
+    const { wallet } = createWallet();
+    const prewrite = new ProviderPrewriteError("attestation refused before write");
+    const fetcher = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).endsWith("/v2/lightning/invoice")) throw prewrite;
+      throw new Error(`Unexpected fetch ${String(input)}`);
+    });
+    const manager = new BalanceManager(
+      wallet,
+      storage,
+      createDiscovery(),
+      undefined,
+      undefined,
+      () => fetcher as any,
+    );
+    manager.recordMintRateLimit(BASE_URL, MINT_URL);
+
+    await expect(
+      manager.topUp({ mintUrl: MINT_URL, baseUrl: BASE_URL, amount: 100, token: API_KEY }),
+    ).rejects.toBe(prewrite);
+  });
+
+  it("keeps a pending invoice blocked as pending when its status lookup fails pre-write", async () => {
+    const { storage } = createStorage();
+    storage.setApiKey(BASE_URL, API_KEY);
+    storage.addLightningInvoice!(BASE_URL, pendingInvoiceEntry({ purpose: "topup" }));
+    const { wallet } = createWallet();
+    const sendToken = vi.fn(async () => "cashu-new");
+    wallet.sendToken = sendToken;
+    const prewrite = new ProviderPrewriteError("attestation refused before write");
+    const fetcher = vi.fn(async () => {
+      throw prewrite;
+    });
+    const manager = new BalanceManager(
+      wallet,
+      storage,
+      createDiscovery(),
+      undefined,
+      undefined,
+      () => fetcher as any,
+    );
+
+    const result = await manager.topUp({
+      mintUrl: MINT_URL,
+      baseUrl: BASE_URL,
+      amount: 100,
+      token: API_KEY,
+    });
+
+    expect(result).toMatchObject({ success: false, lightningPending: true });
+    expect(sendToken).not.toHaveBeenCalled();
+  });
+
+  it("propagates a ProviderPrewriteError from Lightning create invoice creation", async () => {
+    const { storage } = createStorage();
+    const { wallet } = createWallet();
+    const prewrite = new ProviderPrewriteError("attestation refused before write");
+    const fetcher = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).endsWith("/v2/lightning/invoice")) throw prewrite;
+      throw new Error(`Unexpected fetch ${String(input)}`);
+    });
+    class PrewriteClient extends RoutstrClient {
+      protected override providerFetch() {
+        return fetcher as any;
+      }
+    }
+    const client = new PrewriteClient(wallet, storage, createDiscovery(), "ERROR", "apikeys");
+    vi.spyOn(client.getCashuSpender(), "spend").mockRejectedValue(
+      new ProviderMintBalanceError(140, 500, BASE_URL, [MINT_URL], 500, MINT_URL),
+    );
+
+    await expect(
+      (client as any)._spendToken({
+        mode: "off",
+        mintUrl: MINT_URL,
+        amount: 100,
+        baseUrl: BASE_URL,
+      }),
+    ).rejects.toBe(prewrite);
   });
 
   it("skips Lightning top-up when options.token differs from the stored key", async () => {

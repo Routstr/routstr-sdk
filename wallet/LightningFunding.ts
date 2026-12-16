@@ -12,6 +12,7 @@ import type { LightningFetcher, LightningInvoice, LightningInvoiceStatus } from 
 import { LightningPayments } from "./LightningPayments";
 import { getBalanceInSats } from "./tokenUtils";
 import { runWalletSend } from "./walletSendQueue";
+import { isProviderPrewriteError } from "../client/ProviderFetch";
 
 export type LightningFundingPurpose = "create" | "topup";
 
@@ -171,9 +172,6 @@ export class LightningFunding {
   private async fundInternal(options: LightningFundingOptions): Promise<LightningFundingResult> {
     const { baseUrl, purpose, amountSats, maxFee, signal, fetcher } = options;
 
-    if (!this.walletAdapter.sendBolt11) {
-      return this.unavailable(baseUrl, purpose, "adapter-cannot-pay");
-    }
     if (signal?.aborted) {
       return this.aborted(baseUrl, purpose);
     }
@@ -209,6 +207,14 @@ export class LightningFunding {
       // and are handled on later calls in creation order.
       const pendingMelt = pendingMelts[0];
       return (await this.recoverEntry(baseUrl, purpose, pendingMelt, true, { maxFee, signal, fetcher }))!;
+    }
+
+    // Confirming an already-dispatched melt only needs provider HTTP, never
+    // another wallet payment. Check capability here so a wallet without
+    // sendBolt11 can still settle/clear a persisted pending invoice instead of
+    // wedging funding forever.
+    if (!this.walletAdapter.sendBolt11) {
+      return this.unavailable(baseUrl, purpose, "adapter-cannot-pay");
     }
 
     // Process fresh records in creation order. `null` means a never-dispatched
@@ -273,6 +279,10 @@ export class LightningFunding {
       });
     } catch (error) {
       this.logger.warn(`LightningFunding: invoice creation failed (purpose=${purpose})`);
+      // Pre-write failures (e.g. Enclava attestation refusal) mean no byte was
+      // written; preserve the typed error so routing/refund layers can
+      // classify it instead of folding it into a generic funding failure.
+      if (isProviderPrewriteError(error)) throw error;
       return {
         state: "failed",
         baseUrl,
@@ -821,12 +831,14 @@ export class LightningFunding {
       try {
         return { ok: true, status: await this.payments.getInvoiceStatus(baseUrl, entry.invoiceId, fetcher) };
       } catch (error) {
+        if (isProviderPrewriteError(error)) throw error;
         this.logger.warn("LightningFunding: invoice status lookup failed; trying BOLT11 recovery");
       }
     }
     try {
       return { ok: true, status: await this.payments.recoverInvoice(baseUrl, entry.bolt11, fetcher) };
     } catch (error) {
+      if (isProviderPrewriteError(error)) throw error;
       this.logger.warn("LightningFunding: BOLT11 recovery failed; provider status remains unknown");
       return { ok: false };
     }

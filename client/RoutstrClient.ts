@@ -4434,9 +4434,6 @@ export class RoutstrClient {
     signal?: AbortSignal,
     logger?: SdkLogger,
   ): Promise<LightningCreateOutcome> {
-    if (!this.walletAdapter?.sendBolt11) {
-      return { state: "unavailable", reason: "adapter-cannot-pay" };
-    }
     const coordinator = this.getLightningFunding();
     try {
       const result = await coordinator.fund({
@@ -4472,6 +4469,9 @@ export class RoutstrClient {
       if (result.state === "unavailable") return { state: "unavailable", reason: result.reason };
       return { state: "failed", reason: result.reason };
     } catch (error) {
+      if (isProviderPrewriteError(error) && !coordinator.hasOpenPendingInvoice(baseUrl, "create")) {
+        throw error;
+      }
       this._log(logger, "WARN", `[RoutstrClient] _spendToken: Lightning funding failed for ${baseUrl}`, error);
       return { state: "failed", reason: error instanceof Error ? error.message : "unknown error" };
     }
