@@ -347,7 +347,9 @@ describe("RoutstrClient._handleErrorResponse — 503 cashu_mint_rate_limited", (
     });
     expect(sendToken).not.toHaveBeenCalled();
     expect(requestSpy).not.toHaveBeenCalled();
-    expect(providerManager.isOnCooldown(BASE_URL, expensiveModel.id)).toBe(true);
+    // A throttled mint is not a provider outage: keep the provider warm so
+    // the next request can settle or retry its Lightning top-up.
+    expect(providerManager.isOnCooldown(BASE_URL, expensiveModel.id)).toBe(false);
     expect(providerManager.isOnCooldown(BASE_URL)).toBe(false);
     expect(providerManager.isOnCooldown(BASE_URL, cheapModel.id)).toBe(false);
     expect(providerManager.getProviderPriceRankingForModel(cheapModel.id)).toEqual([

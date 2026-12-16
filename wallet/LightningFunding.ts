@@ -8,9 +8,11 @@ import type {
   StorageAdapter,
   WalletAdapter,
 } from "./interfaces";
-import type { LightningInvoice, LightningInvoiceStatus } from "./LightningPayments";
+import type { LightningFetcher, LightningInvoice, LightningInvoiceStatus } from "./LightningPayments";
 import { LightningPayments } from "./LightningPayments";
 import { getBalanceInSats } from "./tokenUtils";
+import { runWalletSend } from "./walletSendQueue";
+import { isProviderPrewriteError } from "../client/ProviderFetch";
 
 export type LightningFundingPurpose = "create" | "topup";
 
@@ -28,6 +30,8 @@ export interface LightningFundingOptions {
   amountSats: number;
   /** Optional cap passed through to `sendBolt11`; no default cap is invented. */
   maxFee?: number;
+  /** Optional per-call provider transport (Enclava attested fetch or guarded provider fetch). */
+  fetcher?: LightningFetcher;
   /**
    * Checked before creating an invoice and before dispatching a melt. Abort
    * never interrupts a melt already in flight; it returns a `failed` result
@@ -139,6 +143,13 @@ export class LightningFunding {
     this.logger = (logger ?? consoleLogger).child("LightningFunding");
   }
 
+  /** True when this provider/purpose has a dispatched melt awaiting confirmation. */
+  hasOpenPendingInvoice(baseUrl: string, purpose: LightningFundingPurpose): boolean {
+    return this.listEntries(baseUrl, purpose).some(
+      (entry) => entry.paymentPendingAt !== undefined
+    );
+  }
+
   async fund(options: LightningFundingOptions): Promise<LightningFundingResult> {
     const { baseUrl, purpose, signal } = options;
     if (signal?.aborted) return this.aborted(baseUrl, purpose);
@@ -159,11 +170,8 @@ export class LightningFunding {
   }
 
   private async fundInternal(options: LightningFundingOptions): Promise<LightningFundingResult> {
-    const { baseUrl, purpose, amountSats, maxFee, signal } = options;
+    const { baseUrl, purpose, amountSats, maxFee, signal, fetcher } = options;
 
-    if (!this.walletAdapter.sendBolt11) {
-      return this.unavailable(baseUrl, purpose, "adapter-cannot-pay");
-    }
     if (signal?.aborted) {
       return this.aborted(baseUrl, purpose);
     }
@@ -198,7 +206,15 @@ export class LightningFunding {
       // Additional pending melts, if any exist from an older race, stay queued
       // and are handled on later calls in creation order.
       const pendingMelt = pendingMelts[0];
-      return (await this.recoverEntry(baseUrl, purpose, pendingMelt, true, { maxFee, signal }))!;
+      return (await this.recoverEntry(baseUrl, purpose, pendingMelt, true, { maxFee, signal, fetcher }))!;
+    }
+
+    // Confirming an already-dispatched melt only needs provider HTTP, never
+    // another wallet payment. Check capability here so a wallet without
+    // sendBolt11 can still settle/clear a persisted pending invoice instead of
+    // wedging funding forever.
+    if (!this.walletAdapter.sendBolt11) {
+      return this.unavailable(baseUrl, purpose, "adapter-cannot-pay");
     }
 
     // Process fresh records in creation order. `null` means a never-dispatched
@@ -209,6 +225,7 @@ export class LightningFunding {
         const recovered = await this.recoverEntry(baseUrl, purpose, freshEntry, false, {
           maxFee,
           signal,
+          fetcher,
         });
         if (recovered) {
           // This record is now the single live one for `(baseUrl, purpose)`;
@@ -258,9 +275,14 @@ export class LightningFunding {
         amountSats,
         purpose,
         apiKey: purpose === "topup" ? stored?.key : undefined,
+        fetcher,
       });
     } catch (error) {
       this.logger.warn(`LightningFunding: invoice creation failed (purpose=${purpose})`);
+      // Pre-write failures (e.g. Enclava attestation refusal) mean no byte was
+      // written; preserve the typed error so routing/refund layers can
+      // classify it instead of folding it into a generic funding failure.
+      if (isProviderPrewriteError(error)) throw error;
       return {
         state: "failed",
         baseUrl,
@@ -298,7 +320,7 @@ export class LightningFunding {
       };
     }
 
-    return this.payEntry(baseUrl, purpose, entry, { mintUrl, maxFee, signal });
+    return this.payEntry(baseUrl, purpose, entry, { mintUrl, maxFee, signal, fetcher });
   }
 
   /**
@@ -311,7 +333,7 @@ export class LightningFunding {
     purpose: LightningFundingPurpose,
     entry: LightningInvoiceEntry,
     hadDispatchedMelt: boolean,
-    options: { maxFee?: number; signal?: AbortSignal },
+    options: { maxFee?: number; signal?: AbortSignal; fetcher?: LightningFetcher },
   ): Promise<LightningFundingResult | null> {
     const nowSeconds = Date.now() / 1000;
 
@@ -336,7 +358,7 @@ export class LightningFunding {
       }
     }
 
-    const lookup = await this.lookupStatus(baseUrl, entry);
+    const lookup = await this.lookupStatus(baseUrl, entry, false, options.fetcher);
 
     if (!lookup.ok) {
       if (hadDispatchedMelt) {
@@ -363,7 +385,7 @@ export class LightningFunding {
     const statusName = status.status;
 
     if (statusName === "paid") {
-      return this.settle(baseUrl, purpose, entry, status);
+      return this.settle(baseUrl, purpose, entry, status, undefined, options.fetcher);
     }
 
     if (hadDispatchedMelt) {
@@ -375,10 +397,10 @@ export class LightningFunding {
       if (statusName === "pending" && nowSeconds >= entry.expiresAt) {
         // Ask the mint directly: `recoverInvoice` ignores the grace window
         // while `getInvoiceStatus` may stop re-checking.
-        const recovered = await this.lookupStatus(baseUrl, entry, true);
+        const recovered = await this.lookupStatus(baseUrl, entry, true, options.fetcher);
         if (recovered.ok) {
           if (recovered.status.status === "paid") {
-            return this.settle(baseUrl, purpose, entry, recovered.status);
+            return this.settle(baseUrl, purpose, entry, recovered.status, undefined, options.fetcher);
           }
           if (TERMINAL_UNPAID_STATUSES.has(recovered.status.status)) {
             return this.expireDispatchedEntry(baseUrl, purpose, entry, recovered.status.status);
@@ -487,6 +509,7 @@ export class LightningFunding {
       mintUrl: prepared.mintUrl,
       maxFee: options.maxFee,
       signal: options.signal,
+      fetcher: options.fetcher,
     });
   }
 
@@ -529,7 +552,9 @@ export class LightningFunding {
 
     let balances: Record<string, number>;
     try {
-      balances = await this.walletAdapter.getBalances();
+      // Read balances through the same per-wallet queue as sends: an
+      // overlapping Cashu send holds its proofs and would look like empty.
+      balances = await runWalletSend(this.walletAdapter, () => this.walletAdapter.getBalances());
     } catch (error) {
       return {
         state: "failed",
@@ -555,7 +580,7 @@ export class LightningFunding {
     baseUrl: string,
     purpose: LightningFundingPurpose,
     entry: LightningInvoiceEntry,
-    options: { mintUrl: string; maxFee?: number; signal?: AbortSignal },
+    options: { mintUrl: string; maxFee?: number; signal?: AbortSignal; fetcher?: LightningFetcher },
   ): Promise<LightningFundingResult> {
     if (!this.walletAdapter.sendBolt11) {
       return this.unavailable(baseUrl, purpose, "adapter-cannot-pay");
@@ -618,10 +643,13 @@ export class LightningFunding {
 
     let result: Bolt11PaymentResult;
     try {
-      result = await this.walletAdapter.sendBolt11(entry.bolt11, {
-        mintUrl: options.mintUrl,
-        maxFee: options.maxFee,
-      });
+      const sendBolt11 = this.walletAdapter.sendBolt11;
+      result = await runWalletSend(this.walletAdapter, () =>
+        sendBolt11.call(this.walletAdapter, entry.bolt11, {
+          mintUrl: options.mintUrl,
+          maxFee: options.maxFee,
+        })
+      );
     } catch (error) {
       // By contract a throw means no quote was produced and no sats moved.
       // Clear the marker but keep the invoice so a later call can pay it.
@@ -646,7 +674,7 @@ export class LightningFunding {
       });
       await this.flushStorageQuietly();
 
-      const lookup = await this.lookupStatus(baseUrl, paidEntry);
+      const lookup = await this.lookupStatus(baseUrl, paidEntry, false, options.fetcher);
       if (!lookup.ok) {
         this.logger.warn("LightningFunding: paid melt could not be confirmed at the provider; keeping invoice pending");
         return {
@@ -667,7 +695,7 @@ export class LightningFunding {
           reason: `Provider reports invoice status "${lookup.status.status}" after a paid melt`,
         };
       }
-      return this.settle(baseUrl, purpose, paidEntry, lookup.status, result);
+      return this.settle(baseUrl, purpose, paidEntry, lookup.status, result, options.fetcher);
     }
 
     if (result.state === "pending") {
@@ -705,10 +733,11 @@ export class LightningFunding {
     entry: LightningInvoiceEntry,
     status: LightningInvoiceStatus,
     payment?: PaidMelt,
+    fetcher?: LightningFetcher,
   ): Promise<LightningFundingResult> {
     if (purpose === "create") {
       try {
-        await this.payments.acceptPaidInvoice(baseUrl, status, this.storageAdapter);
+        await this.payments.acceptPaidInvoice(baseUrl, status, this.storageAdapter, fetcher);
       } catch (error) {
         // Includes refusing to overwrite a different stored provider key.
         // Keep the paid invoice record recoverable.
@@ -764,7 +793,7 @@ export class LightningFunding {
         };
       }
       try {
-        await this.payments.refreshKeyBalance(baseUrl, stored.key, this.storageAdapter);
+        await this.payments.refreshKeyBalance(baseUrl, stored.key, this.storageAdapter, fetcher);
       } catch (error) {
         this.logger.warn("LightningFunding: could not refresh balance after a paid top-up invoice; keeping it for recovery");
         return {
@@ -796,17 +825,20 @@ export class LightningFunding {
     baseUrl: string,
     entry: LightningInvoiceEntry,
     recoverOnly = false,
+    fetcher?: LightningFetcher,
   ): Promise<StatusLookup> {
     if (!recoverOnly) {
       try {
-        return { ok: true, status: await this.payments.getInvoiceStatus(baseUrl, entry.invoiceId) };
+        return { ok: true, status: await this.payments.getInvoiceStatus(baseUrl, entry.invoiceId, fetcher) };
       } catch (error) {
+        if (isProviderPrewriteError(error)) throw error;
         this.logger.warn("LightningFunding: invoice status lookup failed; trying BOLT11 recovery");
       }
     }
     try {
-      return { ok: true, status: await this.payments.recoverInvoice(baseUrl, entry.bolt11) };
+      return { ok: true, status: await this.payments.recoverInvoice(baseUrl, entry.bolt11, fetcher) };
     } catch (error) {
+      if (isProviderPrewriteError(error)) throw error;
       this.logger.warn("LightningFunding: BOLT11 recovery failed; provider status remains unknown");
       return { ok: false };
     }

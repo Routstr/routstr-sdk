@@ -664,7 +664,7 @@ amounts, pricing, and request context. Retry and provider-failover limits are un
 ### Explicit Lightning provider payments
 
 `LightningPayments` is exported from the root and wallet entrypoints. It does not
-pay invoices or change the default Cashu routing/top-up behavior:
+pay invoices by itself; automatic funding is described below:
 
 ```ts
 const lightning = new LightningPayments();
@@ -702,8 +702,9 @@ refund amount is gross debited balance, not necessarily net Lightning proceeds.
 A `WalletAdapter` may also implement the optional `sendBolt11(invoice,
 options?)` to pay a BOLT11 as a Cashu melt (NUT-05) from its active mint. It is
 how a provider key can be funded over Lightning when no Cashu token reaches the
-node; the SDK does not call it on its own yet, and an adapter without Lightning
-capability simply leaves it out. One call is one attempt: a melt needs inputs
+node; the SDK automatic funding paths use it when Cashu funding reports
+`fundingUnavailable`, and an adapter without Lightning capability simply leaves
+it out. One call is one attempt: a melt needs inputs
 covering the invoice amount plus the mint's NUT-05 fee reserve plus input fees,
 so the wallet needs more than the invoice, and `options.maxFee` refuses a quote
 whose reserve is higher before anything is melted.
@@ -737,5 +738,9 @@ Top-up invoices are bound to the key they credit; a fresh record for a replaced
 key is dropped, and a dispatched melt is never re-paid and is retired only when
 the provider reports an authoritative terminal unpaid status. Results embed the
 provider `invoice` (`bolt11`, `payment_hash`), so treat them as secrets. It is
-exported from the wallet and root entrypoints, but nothing in the SDK funding
-paths calls it yet.
+exported from the wallet and root entrypoints and used automatically by
+`BalanceManager` (top-ups) and `RoutstrClient` (creates). A throttled node or an
+open/pending Lightning invoice blocks provider failover, and open pending
+invoices are reconciled before new Cashu funding. Both paths route Lightning HTTP
+through the same `providerFetch(baseUrl, mode)` transport as wallet/inference
+traffic, and `sendBolt11` is serialized with other wallet sends.

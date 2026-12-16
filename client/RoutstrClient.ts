@@ -29,7 +29,7 @@ import { beginRequestLifecycle, shouldTrackRequestLifecycle, type RequestLifecyc
  * Extracted from utils/apiUtils.ts
  */
 
-import type { SdkLogger, TopUpResult } from "../core/types";
+import type { SdkLogger, TopUpResult, FundingUnavailableReason } from "../core/types";
 import type { Model } from "../core/types";
 import { consoleLogger } from "../core/types";
 import { redactCredentials } from "../core/redact";
@@ -46,6 +46,7 @@ import type { UsageTrackingDriver } from "../storage/usageTracking";
 import type { SdkStore } from "../storage/store";
 import { CashuSpender } from "../wallet/CashuSpender";
 import { BalanceManager, ProviderTopUpUnresolvedError, isProviderTopUpUnresolvedError } from "../wallet/BalanceManager";
+import { LightningFunding } from "../wallet/LightningFunding";
 import { ProviderManager, completionCapFromBody } from "./ProviderManager";
 import { MODEL_PATH_HEADER, canonicalModelPath, modelPathCandidateKey, selectorModelId } from "../utils/modelPaths";
 import type { ModelPathLimits, ModelPathSatsPricing } from "../utils/modelPaths";
@@ -201,6 +202,26 @@ export function isRefundPendingKeyError(e: unknown): e is RefundPendingKeyError 
 function isThrottledFunding(error: unknown): error is InsufficientBalanceError {
   return isInsufficientBalanceError(error) && error.fundingUnavailable === "rate-limited-mint";
 }
+
+/** A funding failure that a Lightning invoice can solve. */
+function fundingUnavailableReason(error: unknown): FundingUnavailableReason | undefined {
+  if (typeof error !== "object" || error === null) return undefined;
+  const reason = (error as { fundingUnavailable?: unknown }).fundingUnavailable;
+  return reason === "rate-limited-mint" || reason === "no-compatible-mint"
+    ? reason
+    : undefined;
+}
+
+/** A dispatched Lightning invoice is still open: failover would fund twice. */
+function isLightningPendingFunding(error: unknown): error is InsufficientBalanceError & { lightningPending: true } {
+  return isInsufficientBalanceError(error) && error.lightningPending === true;
+}
+
+type LightningCreateOutcome =
+  | { state: "funded" }
+  | { state: "pending"; message: string }
+  | { state: "unavailable"; reason: string }
+  | { state: "failed"; reason?: string };
 
 // Only the preflight funding block may hand these failures to its failover
 // loop. A typed error from exhausted inference failover must not restart it.
@@ -676,6 +697,8 @@ export class RoutstrClient {
    *  callers — proactive spin-offs and 402 handlers alike — share a single
    *  topUp call instead of stacking multiple deposits. */
   private _inflightTopups = new Map<string, { promise: Promise<TopUpResult>; callers: FundingCallers }>();
+  /** One Lightning coordinator per client so its in-flight map is shared. */
+  private lightningFundingCoordinator?: LightningFunding;
 
   constructor(
     private walletAdapter: WalletAdapter,
@@ -1225,6 +1248,10 @@ export class RoutstrClient {
         throwIfFundingAborted(current.signal);
         if (!(caught instanceof PreflightFundingError)) throw caught;
         const error = caught.failure;
+        // A throttled node gets funded over Lightning, not abandoned for
+        // another provider; a pending Lightning invoice also must not fund a
+        // second provider. Propagate the typed funding error instead.
+        if (isThrottledFunding(error) || isLightningPendingFunding(error)) throw error;
         if (isProviderTopUpUnresolvedError(error)) {
           unresolvedTopUp = keepUnresolvedTopUp(unresolvedTopUp, error);
         }
@@ -1542,7 +1569,7 @@ export class RoutstrClient {
         });
         return spendResult;
       } catch (error) {
-        if (isProviderPrewriteError(error) || isProviderMintBalanceError(error) || isThrottledFunding(error) || isRefundPendingKeyError(error) || isProviderTopUpUnresolvedError(error)) {
+        if (isProviderPrewriteError(error) || isProviderMintBalanceError(error) || isThrottledFunding(error) || isLightningPendingFunding(error) || isRefundPendingKeyError(error) || isProviderTopUpUnresolvedError(error)) {
           throw new PreflightFundingError(error);
         }
         throw error;
@@ -2499,6 +2526,8 @@ export class RoutstrClient {
     let recoverySucceeded = false;
     // Thrown only once no other provider is left to try.
     let insufficientBalance: InsufficientBalanceError | undefined;
+    // A throttled node must be funded over Lightning instead of failed over.
+    let throttledFunding = false;
     // A provider-mint shortfall is retryable: another provider may accept a
     // mint this one does not. Deferred so it surfaces (as a 402) only when
     // every provider is exhausted, never mid-failover.
@@ -2666,10 +2695,13 @@ export class RoutstrClient {
           signal: params.signal,
         });
       } catch (error) {
-        if (isThrottledFunding(error)) insufficientBalance = error;
+        if (isThrottledFunding(error) || isLightningPendingFunding(error)) {
+          insufficientBalance = error;
+          throttledFunding = true;
+        }
         this._log(params.logger,
           "WARN",
-          `[RoutstrClient] _handleErrorResponse: no compatible alternative mint for ${baseUrl}; trying provider failover`,
+          `[RoutstrClient] _handleErrorResponse: no compatible alternative mint for ${baseUrl}; ${isThrottledFunding(error) || isLightningPendingFunding(error) ? "not failing over a funding-blocked node" : "trying provider failover"}`,
           error
         );
       }
@@ -2877,7 +2909,25 @@ export class RoutstrClient {
               );
               insufficientBalance.fundingUnavailable = topupResult.fundingUnavailable;
               insufficientBalance.parsedError = parsedError;
-              tryNextProvider = true;
+              if (topupResult.lightningPending) insufficientBalance.lightningPending = true;
+              // A throttled node is funded over Lightning; never fail over to
+              // another provider. `throttledFunding` also skips the same-
+              // provider 402 retry below when Lightning did not settle it.
+              throttledFunding = true;
+            } else if (topupResult.lightningPending) {
+              // A Lightning top-up invoice is open; keep the funding reason
+              // and do not fail over or retry into a second payment.
+              insufficientBalance = new InsufficientBalanceError(
+                topupResult.required ?? params.requiredSats,
+                topupResult.available ?? 0,
+                topupResult.maxMintBalance,
+                topupResult.maxMintUrl,
+                message
+              );
+              insufficientBalance.fundingUnavailable = topupResult.fundingUnavailable;
+              insufficientBalance.parsedError = parsedError;
+              insufficientBalance.lightningPending = true;
+              throttledFunding = true;
             } else if (topupResult.providerMintsShort) {
               // The wallet is funded, but not on a mint this provider
               // accepts. Fail over to a provider that does; only surface
@@ -2961,7 +3011,7 @@ export class RoutstrClient {
           }
         }
         if (prewriteError) return this._handleErrorResponse(params, token, -1, undefined, undefined, retryCount, undefined, prewriteError);
-        if (!tryNextProvider) {
+        if (!tryNextProvider && !throttledFunding) {
           if (reservationRetry || retryCount < MAX_RETRIES_PER_PROVIDER) {
             this._log(params.logger,
               "DEBUG",
@@ -3213,7 +3263,8 @@ export class RoutstrClient {
       !requestPayloadTooLarge &&
       !unknownPathError &&
       proofBackoffMs(prewriteError) === 0 &&
-      !localWalletShortfall
+      !localWalletShortfall &&
+      !throttledFunding
     ) {
       if (status === -1 && !prewriteError) {
         this.providerManager.markFailed(baseUrl, failReason, undefined, undefined, true);
@@ -3233,6 +3284,10 @@ export class RoutstrClient {
         } as failed (${failReason})`
       );
     }
+
+    // A throttled node's typed funding error propagates instead of failing
+    // over (the node, not another provider, is what Lightning funds).
+    if (throttledFunding && insufficientBalance) throw insufficientBalance;
 
     // Unknown-path 404 with no model to fail over on: return it verbatim.
     if (unknownPathError && !selectedModel) {
@@ -3484,7 +3539,11 @@ export class RoutstrClient {
           break;
         } catch (error) {
           throwIfFundingAborted(params.signal);
-          if (isProviderMintBalanceError(error) || isThrottledFunding(error) || isRefundPendingKeyError(error) || isProviderPrewriteError(error) || isProviderTopUpUnresolvedError(error)) {
+          // A throttled node is funded over Lightning, not abandoned for
+          // another provider; a pending Lightning invoice also must not fund
+          // a second provider. Propagate the typed funding error.
+          if (isThrottledFunding(error) || isLightningPendingFunding(error)) throw error;
+          if (isProviderMintBalanceError(error) || isRefundPendingKeyError(error) || isProviderPrewriteError(error) || isProviderTopUpUnresolvedError(error)) {
             if (isProviderPrewriteError(error) || isProviderTopUpUnresolvedError(error)) {
               if (isProviderPrewriteError(error)) prewriteError ??= error;
               // A funded but blocked node is not a transport failure; strike it
@@ -3509,7 +3568,6 @@ export class RoutstrClient {
               `[RoutstrClient] _handleErrorResponse: ${error.name} on ${nextProvider}; trying another provider`
             );
             if (isProviderMintBalanceError(error)) providerMintBalance ??= error;
-            if (isThrottledFunding(error)) insufficientBalance ??= error;
             attemptedForSpend.add(nextProvider);
             failures.attemptedProviders.add(nextProvider);
             failures.providerWideExclusions.add(nextProvider);
@@ -4331,6 +4389,131 @@ export class RoutstrClient {
     return Math.max(Math.ceil(requiredSats * TOPUP_MARGIN), MIN_DEPOSIT_SATS);
   }
 
+  private getLightningFunding(): LightningFunding {
+    if (!this.lightningFundingCoordinator) {
+      this.lightningFundingCoordinator = new LightningFunding(
+        this.walletAdapter,
+        this.storageAdapter,
+        undefined,
+        this.logger,
+      );
+    }
+    return this.lightningFundingCoordinator;
+  }
+
+  /** Route Lightning provider HTTP through the same transport policy as inference/wallet. */
+  private _lightningFetcher(baseUrl: string, mode: EnclavaMode): ProviderFetch {
+    return guardedProviderFetch(baseUrl, this.providerFetch(baseUrl, mode));
+  }
+
+  private _pendingFundingError(
+    error: unknown,
+    requiredSats: number,
+    message?: string,
+  ): InsufficientBalanceError {
+    const source = isInsufficientBalanceError(error) ? error : undefined;
+    const pending = new InsufficientBalanceError(
+      source?.required ?? requiredSats,
+      source?.available ?? 0,
+      source?.maxMintBalance ?? 0,
+      source?.maxMintUrl ?? "",
+      message ??
+        "A Lightning invoice is open for this provider's key, but payment is not confirmed yet",
+    );
+    pending.fundingUnavailable = source?.fundingUnavailable ?? fundingUnavailableReason(error);
+    pending.parsedError = source?.parsedError;
+    pending.lightningPending = true;
+    return pending;
+  }
+
+  /** Fund a new provider key over Lightning after Cashu funding failed. */
+  private async _tryLightningCreate(
+    baseUrl: string,
+    amountSats: number,
+    mode: EnclavaMode,
+    signal?: AbortSignal,
+    logger?: SdkLogger,
+  ): Promise<LightningCreateOutcome> {
+    const coordinator = this.getLightningFunding();
+    try {
+      const result = await coordinator.fund({
+        baseUrl,
+        purpose: "create",
+        amountSats,
+        signal,
+        fetcher: this._lightningFetcher(baseUrl, mode),
+      });
+      if (result.state === "funded") {
+        this._log(logger, "DEBUG", `[RoutstrClient] _spendToken: Funded ${baseUrl} over Lightning`);
+        return { state: "funded" };
+      }
+      if (result.state === "unavailable" && result.reason === "key-already-stored") {
+        // Another funding path stored the key while this create ran.
+        if (this.storageAdapter.getApiKey(baseUrl)) {
+          this._log(logger, "DEBUG", `[RoutstrClient] _spendToken: Key already stored for ${baseUrl} during Lightning funding`);
+          return { state: "funded" };
+        }
+      }
+      if (result.state === "pending") {
+        this._log(logger, "WARN", `[RoutstrClient] _spendToken: Lightning funding for ${baseUrl} is pending`);
+        return {
+          state: "pending",
+          message: result.reason ?? "A Lightning invoice is open for this provider's key, but payment is not confirmed yet",
+        };
+      }
+      this._log(
+        logger,
+        "WARN",
+        `[RoutstrClient] _spendToken: Lightning funding for ${baseUrl} did not settle (state=${result.state})`,
+      );
+      if (result.state === "unavailable") return { state: "unavailable", reason: result.reason };
+      return { state: "failed", reason: result.reason };
+    } catch (error) {
+      if (isProviderPrewriteError(error) && !coordinator.hasOpenPendingInvoice(baseUrl, "create")) {
+        throw error;
+      }
+      this._log(logger, "WARN", `[RoutstrClient] _spendToken: Lightning funding failed for ${baseUrl}`, error);
+      return { state: "failed", reason: error instanceof Error ? error.message : "unknown error" };
+    }
+  }
+
+  /**
+   * Before Cashu creates a fresh provider key, confirm or block an existing
+   * dispatched Lightning create invoice. Returns the stored key when the
+   * invoice settles; throws a non-failover pending error while it remains open;
+   * returns `undefined` after a terminal unpaid invoice is cleared.
+   */
+  private async _reconcilePendingLightningCreate(
+    baseUrl: string,
+    amountSats: number,
+    mode: EnclavaMode,
+    signal?: AbortSignal,
+    logger?: SdkLogger,
+  ): Promise<{ key: string } | undefined> {
+    const coordinator = this.getLightningFunding();
+    if (!coordinator.hasOpenPendingInvoice(baseUrl, "create")) return undefined;
+    const outcome = await this._tryLightningCreate(baseUrl, amountSats, mode, signal, logger);
+    if (outcome.state === "funded") {
+      const stored = this.storageAdapter.getApiKey(baseUrl);
+      if (!stored) {
+        throw new Error(
+          `[RoutstrClient] _spendToken: Lightning funding did not store an API key for ${baseUrl}`
+        );
+      }
+      return { key: stored.key };
+    }
+    if (coordinator.hasOpenPendingInvoice(baseUrl, "create")) {
+      throw this._pendingFundingError(
+        undefined,
+        amountSats,
+        outcome.state === "pending"
+          ? outcome.message
+          : "A previous Lightning funding invoice is still open; not starting a second deposit",
+      );
+    }
+    return undefined;
+  }
+
   /**
    * Spend a token using CashuSpender with standardized error handling
    */
@@ -4406,104 +4589,177 @@ export class RoutstrClient {
     throwIfFundingAborted(params.signal);
     if (!parentApiKey) {
       this.balanceManager.assertNoUnresolvedTopUp(baseUrl);
-      this._log(params.logger,
-        "DEBUG",
-        `[RoutstrClient] _spendToken: No existing API key for ${baseUrl}, creating new one via Cashu`
-      );
       const initialAmount = this._bootstrapDepositAmount(amount);
-      const rateLimitedMints = this.balanceManager.getRateLimitedMints(baseUrl);
-      const spendResult = await this.cashuSpender.spend({
-        enclavaMode: params.mode,
-        mintUrl: mintUrl,
-        amount: initialAmount,
+
+      // Confirm or block an already-dispatched Lightning create invoice
+      // before Cashu can store a different key and strand the open invoice.
+      const reconciled = await this._reconcilePendingLightningCreate(
         baseUrl,
-        excludeMints: [...new Set([...excludeMints, ...rateLimitedMints])],
-        rateLimitedMints,
-        signal: params.signal,
-      });
+        initialAmount,
+        params.mode,
+        params.signal,
+        params.logger,
+      );
+      if (reconciled) parentApiKey = this.storageAdapter.getApiKey(baseUrl);
 
-      selectedMintUrl = spendResult.selectedMintUrl;
-
-      if (!spendResult.token) {
-        this._log(params.logger,
-          "ERROR",
-          `[RoutstrClient] _spendToken: Failed to create Cashu token for API key creation, error:`,
-          spendResult.error
-        );
-        throw new Error(
-          `[RoutstrClient] _spendToken: Failed to create Cashu token for API key creation, error: ${spendResult.error}`
-        );
-      } else {
+      if (!parentApiKey) {
         this._log(params.logger,
           "DEBUG",
-          `[RoutstrClient] _spendToken: Cashu token created, token=${REDACTED_CREDENTIAL}`
+          `[RoutstrClient] _spendToken: No existing API key for ${baseUrl}, creating new one via Cashu`
         );
-      }
-
-      this._log(params.logger,
-        "DEBUG",
-        `[RoutstrClient] _spendToken: Created API key for ${baseUrl}, key=${REDACTED_CREDENTIAL}, balance: ${spendResult.balance}`
-      );
-
-      // Legacy wallet adapters may ignore persistToken. Establish a recovery
-      // owner before attempting either key persistence or wallet recovery.
-      this.storageAdapter.addXcashuToken(baseUrl, spendResult.token);
-      try {
-        this.storageAdapter.setApiKey(baseUrl, spendResult.token);
-      } catch (error) {
-        if (
-          error instanceof Error &&
-          error.message.includes("ApiKey already exists")
-        ) {
-          const receiveResult = await this.cashuSpender.receiveToken(
-            spendResult.token,
-            false
+        const rateLimitedMints = this.balanceManager.getRateLimitedMints(baseUrl);
+        let spendResult: Awaited<ReturnType<CashuSpender["spend"]>> | undefined;
+        let lightningFunded = false;
+        try {
+          spendResult = await this.cashuSpender.spend({
+            enclavaMode: params.mode,
+            mintUrl: mintUrl,
+            amount: initialAmount,
+            baseUrl,
+            excludeMints: [...new Set([...excludeMints, ...rateLimitedMints])],
+            rateLimitedMints,
+            signal: params.signal,
+          });
+        } catch (error) {
+          if (!fundingUnavailableReason(error)) throw error;
+          const outcome = await this._tryLightningCreate(
+            baseUrl, initialAmount, params.mode, params.signal, params.logger
           );
-          if (receiveResult.success) {
-            this.storageAdapter.removeXcashuToken(baseUrl, spendResult.token);
-            this._log(params.logger,
-              "DEBUG",
-              `[RoutstrClient] _handleErrorResponse: Token restored successfully, amount=${receiveResult.amount}`
+          if (outcome.state === "funded") {
+            lightningFunded = true;
+          } else if (
+            outcome.state === "pending" ||
+            this.getLightningFunding().hasOpenPendingInvoice(baseUrl, "create")
+          ) {
+            throw this._pendingFundingError(
+              error,
+              initialAmount,
+              outcome.state === "pending"
+                ? outcome.message
+                : "A Lightning funding invoice is still open; not starting a second deposit",
             );
           } else {
-            this._log(params.logger,
-              "DEBUG",
-              `[RoutstrClient] _handleErrorResponse: Token restore failed: ${receiveResult.message}`
+            throw error;
+          }
+        }
+
+        if (lightningFunded) {
+          parentApiKey = this.storageAdapter.getApiKey(baseUrl);
+          if (!parentApiKey) {
+            throw new Error(
+              `[RoutstrClient] _spendToken: Lightning funding did not store an API key for ${baseUrl}`
             );
           }
-          this._log(params.logger,
-            "DEBUG",
-            `[RoutstrClient] _spendToken: API key already exists for ${baseUrl}, using existing key`
-          );
-        } else {
-          throw error;
-        }
-      }
-      parentApiKey = this.storageAdapter.getApiKey(baseUrl);
-
-      // This token is now the only credential for its deposit, so it must be
-      // stored before the provider sees it. If it cannot be stored, give the
-      // proofs back to the wallet instead of paying with it.
-      if (parentApiKey?.key === spendResult.token) {
-        try {
-          await this.storageAdapter.flush?.();
-        } catch (error) {
-          const receiveResult = await this.cashuSpender.receiveToken(
-            spendResult.token,
-            false
-          );
-          if (receiveResult.success) {
-            this.storageAdapter.removeXcashuToken(baseUrl, spendResult.token);
-            if (
-              this.storageAdapter.getApiKey(baseUrl)?.key === spendResult.token
+        } else if (spendResult && !spendResult.token) {
+          if (spendResult.errorDetails?.fundingUnavailable) {
+            const outcome = await this._tryLightningCreate(
+              baseUrl, initialAmount, params.mode, params.signal, params.logger
+            );
+            if (outcome.state === "funded") {
+              lightningFunded = true;
+              parentApiKey = this.storageAdapter.getApiKey(baseUrl);
+            } else if (
+              outcome.state === "pending" ||
+              this.getLightningFunding().hasOpenPendingInvoice(baseUrl, "create")
             ) {
-              this.storageAdapter.removeApiKey(baseUrl);
+              const fundingError = Object.assign(
+                new Error(`Cashu funding unavailable: ${spendResult.error}`),
+                { fundingUnavailable: spendResult.errorDetails.fundingUnavailable },
+              );
+              throw this._pendingFundingError(
+                fundingError,
+                initialAmount,
+                outcome.state === "pending"
+                  ? outcome.message
+                  : "A Lightning funding invoice is still open; not starting a second deposit",
+              );
             }
           }
-          throw error;
+          if (!lightningFunded || !parentApiKey) {
+            this._log(params.logger,
+              "ERROR",
+              `[RoutstrClient] _spendToken: Failed to create Cashu token for API key creation, error:`,
+              spendResult.error
+            );
+            throw new Error(
+              `[RoutstrClient] _spendToken: Failed to create Cashu token for API key creation, error: ${spendResult.error}`
+            );
+          }
+        } else {
+          selectedMintUrl = spendResult!.selectedMintUrl;
+          const cashuToken = spendResult!.token!;
+
+          this._log(params.logger,
+            "DEBUG",
+            `[RoutstrClient] _spendToken: Cashu token created, token=${REDACTED_CREDENTIAL}`
+          );
+
+          this._log(params.logger,
+            "DEBUG",
+            `[RoutstrClient] _spendToken: Created API key for ${baseUrl}, key=${REDACTED_CREDENTIAL}, balance: ${spendResult!.balance}`
+          );
+
+          // Legacy wallet adapters may ignore persistToken. Establish a recovery
+          // owner before attempting either key persistence or wallet recovery.
+          this.storageAdapter.addXcashuToken(baseUrl, cashuToken);
+          try {
+            this.storageAdapter.setApiKey(baseUrl, cashuToken);
+          } catch (error) {
+            if (
+              error instanceof Error &&
+              error.message.includes("ApiKey already exists")
+            ) {
+              const receiveResult = await this.cashuSpender.receiveToken(
+                cashuToken,
+                false
+              );
+              if (receiveResult.success) {
+                this.storageAdapter.removeXcashuToken(baseUrl, cashuToken);
+                this._log(params.logger,
+                  "DEBUG",
+                  `[RoutstrClient] _handleErrorResponse: Token restored successfully, amount=${receiveResult.amount}`
+                );
+              } else {
+                this._log(params.logger,
+                  "DEBUG",
+                  `[RoutstrClient] _handleErrorResponse: Token restore failed: ${receiveResult.message}`
+                );
+              }
+              this._log(params.logger,
+                "DEBUG",
+                `[RoutstrClient] _spendToken: API key already exists for ${baseUrl}, using existing key`
+              );
+            } else {
+              throw error;
+            }
+          }
+          parentApiKey = this.storageAdapter.getApiKey(baseUrl);
+
+          // This token is now the only credential for its deposit, so it must be
+          // stored before the provider sees it. If it cannot be stored, give the
+          // proofs back to the wallet instead of paying with it.
+          if (parentApiKey?.key === cashuToken) {
+            try {
+              await this.storageAdapter.flush?.();
+            } catch (error) {
+              const receiveResult = await this.cashuSpender.receiveToken(
+                cashuToken,
+                false
+              );
+              if (receiveResult.success) {
+                this.storageAdapter.removeXcashuToken(baseUrl, cashuToken);
+                if (
+                  this.storageAdapter.getApiKey(baseUrl)?.key === cashuToken
+                ) {
+                  this.storageAdapter.removeApiKey(baseUrl);
+                }
+              }
+              throw error;
+            }
+            // The key record now holds the token; drop the wallet handover copy.
+            this.storageAdapter.removeXcashuToken(baseUrl, cashuToken);
+          }
         }
-        // The key record now holds the token; drop the wallet handover copy.
-        this.storageAdapter.removeXcashuToken(baseUrl, spendResult.token);
       }
     } else {
       this._log(params.logger,
