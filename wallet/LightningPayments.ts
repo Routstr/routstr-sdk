@@ -1,5 +1,8 @@
 import type { StorageAdapter } from "./interfaces";
 
+/** One provider HTTP transport; may be an Enclava attested fetch or guarded provider fetch. */
+export type LightningFetcher = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
+
 export interface LightningInvoice {
   invoice_id: string;
   bolt11: string;
@@ -42,9 +45,15 @@ export class LightningPaymentError extends Error {
 
 /** Explicit provider operations. Never pays invoices, auto-retries a POST, or logs credentials. */
 export class LightningPayments {
-  constructor(private readonly fetcher: typeof fetch = fetch, private readonly timeoutMs = 30_000) {}
+  constructor(private readonly fetcher: LightningFetcher = (input, init) => fetch(input, init), private readonly timeoutMs = 30_000) {}
 
-  private async request<T>(baseUrl: string, path: string, body?: unknown, apiKey?: string): Promise<T> {
+  private async request<T>(
+    baseUrl: string,
+    path: string,
+    body?: unknown,
+    apiKey?: string,
+    fetcher: LightningFetcher = this.fetcher,
+  ): Promise<T> {
     const base = new URL(baseUrl);
     if (!["http:", "https:"].includes(base.protocol) || base.username || base.password || base.search || base.hash) {
       throw new Error("Invalid provider URL");
@@ -52,7 +61,7 @@ export class LightningPayments {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     try {
-      const response = await this.fetcher(`${base.href.replace(/\/$/, "")}/${path}`, {
+      const response = await fetcher(`${base.href.replace(/\/$/, "")}/${path}`, {
         method: body === undefined ? "GET" : "POST",
         headers: {
           ...(body === undefined ? {} : { "Content-Type": "application/json" }),
@@ -83,6 +92,7 @@ export class LightningPayments {
     amountSats: number;
     purpose: "create" | "topup";
     apiKey?: string;
+    fetcher?: LightningFetcher;
   }): Promise<LightningInvoice> {
     if (!Number.isSafeInteger(options.amountSats) || options.amountSats <= 0 || options.amountSats > 1_000_000) {
       throw new Error("amountSats must be an integer between 1 and 1000000");
@@ -92,7 +102,7 @@ export class LightningPayments {
     const invoice = await this.request<LightningInvoice>(options.baseUrl, "v2/lightning/invoice", {
       amount_sats: options.amountSats,
       purpose: options.purpose,
-    }, options.purpose === "topup" ? options.apiKey : undefined);
+    }, options.purpose === "topup" ? options.apiKey : undefined, options.fetcher);
     if (typeof invoice.invoice_id !== "string" || !invoice.invoice_id || typeof invoice.bolt11 !== "string" || !invoice.bolt11 ||
         invoice.amount_sats !== options.amountSats || !Number.isFinite(invoice.expires_at) || typeof invoice.payment_hash !== "string") {
       throw new Error("Invalid provider invoice response");
@@ -100,14 +110,26 @@ export class LightningPayments {
     return invoice;
   }
 
-  async getInvoiceStatus(baseUrl: string, invoiceId: string): Promise<LightningInvoiceStatus> {
+  async getInvoiceStatus(
+    baseUrl: string,
+    invoiceId: string,
+    fetcher?: LightningFetcher,
+  ): Promise<LightningInvoiceStatus> {
     if (!invoiceId) throw new Error("invoiceId is required");
-    return this.validateStatus(await this.request<LightningInvoiceStatus>(baseUrl, `v2/lightning/invoice/${encodeURIComponent(invoiceId)}/status`));
+    return this.validateStatus(await this.request<LightningInvoiceStatus>(
+      baseUrl, `v2/lightning/invoice/${encodeURIComponent(invoiceId)}/status`, undefined, undefined, fetcher
+    ));
   }
 
-  async recoverInvoice(baseUrl: string, bolt11: string): Promise<LightningInvoiceStatus> {
+  async recoverInvoice(
+    baseUrl: string,
+    bolt11: string,
+    fetcher?: LightningFetcher,
+  ): Promise<LightningInvoiceStatus> {
     if (!bolt11) throw new Error("bolt11 is required");
-    return this.validateStatus(await this.request<LightningInvoiceStatus>(baseUrl, "v2/lightning/recover", { bolt11 }));
+    return this.validateStatus(await this.request<LightningInvoiceStatus>(
+      baseUrl, "v2/lightning/recover", { bolt11 }, undefined, fetcher
+    ));
   }
 
   private validateStatus(status: LightningInvoiceStatus): LightningInvoiceStatus {
@@ -122,7 +144,12 @@ export class LightningPayments {
   }
 
   /** Accept a settled create invoice explicitly. Never replace a different stored provider key. */
-  async acceptPaidInvoice(baseUrl: string, status: LightningInvoiceStatus, storage: StorageAdapter): Promise<void> {
+  async acceptPaidInvoice(
+    baseUrl: string,
+    status: LightningInvoiceStatus,
+    storage: StorageAdapter,
+    fetcher?: LightningFetcher,
+  ): Promise<void> {
     this.validateStatus(status);
     if (status.status !== "paid") throw new Error("Invoice is not settled");
     if (!status.api_key) throw new Error("Paid create invoice did not include a provider API key");
@@ -130,12 +157,19 @@ export class LightningPayments {
     const existing = storage.getApiKey(baseUrl);
     if (existing && existing.key !== key) throw new Error("A different provider key is already stored; keep the paid invoice for recovery");
     if (!storage.getApiKey(baseUrl)) storage.setApiKey(baseUrl, key);
-    await this.refreshKeyBalance(baseUrl, key, storage);
+    await this.refreshKeyBalance(baseUrl, key, storage, fetcher);
   }
 
-  async refreshKeyBalance(baseUrl: string, key: string, storage: StorageAdapter): Promise<void> {
+  async refreshKeyBalance(
+    baseUrl: string,
+    key: string,
+    storage: StorageAdapter,
+    fetcher?: LightningFetcher,
+  ): Promise<void> {
     this.validateKey(key);
-    const info = await this.request<{ balance: number; reserved?: number }>(baseUrl, "v1/wallet/info", undefined, key);
+    const info = await this.request<{ balance: number; reserved?: number }>(
+      baseUrl, "v1/wallet/info", undefined, key, fetcher
+    );
     if (!Number.isSafeInteger(info.balance) || info.balance < 0 ||
         (info.reserved !== undefined && (!Number.isSafeInteger(info.reserved) || info.reserved < 0))) {
       throw new Error("Invalid provider balance response");
@@ -145,12 +179,17 @@ export class LightningPayments {
   }
 
   /** Refund all available balance to an explicit Lightning address/LNURL. Keep the key for reconciliation. */
-  async refundToLightning(baseUrl: string, apiKey: string, lightningAddress: string): Promise<LightningRefund> {
+  async refundToLightning(
+    baseUrl: string,
+    apiKey: string,
+    lightningAddress: string,
+    fetcher?: LightningFetcher,
+  ): Promise<LightningRefund> {
     this.validateKey(apiKey);
     if (!lightningAddress.trim()) throw new Error("lightningAddress is required");
     const refund = await this.request<LightningRefund>(baseUrl, "v1/wallet/refund", {
       lightning_address: lightningAddress,
-    }, apiKey);
+    }, apiKey, fetcher);
     if (typeof refund.refund_id !== "string" || !refund.refund_id || typeof refund.status !== "string" ||
         typeof refund.recipient !== "string") throw new Error("Invalid provider Lightning refund response");
     return refund;

@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BalanceManager } from "../../wallet/BalanceManager";
 import { RoutstrClient } from "../../client/RoutstrClient";
-import { InsufficientBalanceError } from "../../core/errors";
+import { LightningFunding } from "../../wallet/LightningFunding";
+import { runWalletSend } from "../../wallet/walletSendQueue";
+import { InsufficientBalanceError, ProviderMintBalanceError } from "../../core/errors";
 import type { DiscoveryAdapter } from "../../discovery/interfaces";
-import type { Bolt11PaymentResult, StorageAdapter, WalletAdapter } from "../../wallet/interfaces";
+import type { Bolt11PaymentResult, LightningInvoiceEntry, StorageAdapter, WalletAdapter } from "../../wallet/interfaces";
 
 const BASE_URL = "https://provider.example/";
 const NEXT_URL = "https://next.example/";
@@ -83,6 +85,8 @@ function routeFetch(handlers: {
 function createStorage() {
   const keys = new Map<string, { key: string; baseUrl: string; balance: number; reserved: number; lastUsed: number | null }>();
   let cached: ReturnType<StorageAdapter["getCachedReceiveTokens"]> = [];
+  const lightningInvoices = new Map<string, import("../../wallet/interfaces").LightningInvoiceEntry[]>();
+  const normalize = (baseUrl: string) => (baseUrl.endsWith("/") ? baseUrl : `${baseUrl}/`);
   const storage: StorageAdapter = {
     getXcashuTokens: () => ({}),
     getXcashuTokensForBaseUrl: () => [],
@@ -121,9 +125,42 @@ function createStorage() {
     setCachedReceiveTokens: (entries) => {
       cached = entries.map((entry) => ({ ...entry, createdAt: entry.createdAt ?? Date.now() }));
     },
+    getLightningInvoices: () => Object.fromEntries(lightningInvoices),
+    getLightningInvoicesForBaseUrl: (baseUrl) => [...(lightningInvoices.get(normalize(baseUrl)) ?? [])],
+    addLightningInvoice: (baseUrl, entry) => {
+      const key = normalize(baseUrl);
+      const list = lightningInvoices.get(key) ?? [];
+      const index = list.findIndex((candidate) => candidate.invoiceId === entry.invoiceId);
+      lightningInvoices.set(
+        key,
+        index >= 0 ? list.map((candidate, i) => (i === index ? { ...entry } : candidate)) : [...list, { ...entry }],
+      );
+    },
+    updateLightningInvoice: (baseUrl, invoiceId, patch) => {
+      const key = normalize(baseUrl);
+      const list = lightningInvoices.get(key) ?? [];
+      lightningInvoices.set(
+        key,
+        list.map((entry) => {
+          if (entry.invoiceId !== invoiceId) return entry;
+          const updated = { ...entry, ...patch };
+          for (const field of Object.keys(patch) as Array<keyof typeof patch>) {
+            if (patch[field] === undefined) delete (updated as Record<string, unknown>)[field];
+          }
+          return updated;
+        }),
+      );
+    },
+    removeLightningInvoice: (baseUrl, invoiceId) => {
+      const key = normalize(baseUrl);
+      const list = lightningInvoices.get(key) ?? [];
+      const remaining = list.filter((entry) => entry.invoiceId !== invoiceId);
+      if (remaining.length === 0) lightningInvoices.delete(key);
+      else lightningInvoices.set(key, remaining);
+    },
     flush: async () => {},
   };
-  return { storage, keys };
+  return { storage, keys, lightningInvoices };
 }
 
 const createDiscovery = (): DiscoveryAdapter => ({
@@ -352,6 +389,7 @@ describe("LightningFunding wiring: 402 handler", () => {
     ).rejects.toMatchObject({
       name: "InsufficientBalanceError",
       fundingUnavailable: "rate-limited-mint",
+      lightningPending: true,
     });
     expect(providerManager.findNextBestProvider).not.toHaveBeenCalled();
   });
@@ -483,5 +521,552 @@ describe("LightningFunding wiring: create path", () => {
     expect(b.token).toBe("sk-shared");
     expect(sendBolt11).toHaveBeenCalledTimes(1);
     expect(calls.filter((call) => call.url.endsWith("/v2/lightning/invoice"))).toHaveLength(1);
+  });
+});
+
+const RATE_LIMITED_BODY = JSON.stringify({
+  detail: {
+    error: {
+      message: "Cashu mint is rate-limiting requests; retry later",
+      type: "mint_rate_limited",
+      code: "cashu_mint_rate_limited",
+    },
+  },
+  error: {
+    message: "Cashu mint is rate-limiting requests; retry later",
+    type: "mint_rate_limited",
+    code: "cashu_mint_rate_limited",
+  },
+  request_id: "54ca081a-7657-41d6-a096-61ae9c94c80b",
+});
+
+const RATE_LIMITED_TOPUP_BODY = JSON.stringify({
+  error: {
+    message: "Cashu mint is rate-limiting requests; retry later",
+    type: "mint_rate_limited",
+    code: "cashu_mint_rate_limited",
+  },
+  request_id: "54ca081a-7657-41d6-a096-61ae9c94c80b",
+});
+
+const pendingInvoiceEntry = (
+  overrides: Partial<LightningInvoiceEntry> & Pick<LightningInvoiceEntry, "purpose">,
+): LightningInvoiceEntry => ({
+  baseUrl: BASE_URL,
+  invoiceId: `inv-${overrides.purpose}-pending`,
+  bolt11: `lnbc-${overrides.purpose}-pending`,
+  amountSats: overrides.purpose === "create" ? 140 : 100,
+  paymentHash: `hash-${overrides.purpose}`,
+  expiresAt: FUTURE,
+  createdAt: Date.now() - 1_000,
+  paymentPendingAt: Date.now() - 500,
+  ...overrides,
+});
+
+describe("LightningFunding review fixes: transport and serialization", () => {
+  it("routes top-up Lightning HTTP through the injected providerFetch and mode", async () => {
+    const { storage } = createStorage();
+    storage.setApiKey(BASE_URL, API_KEY);
+    const { wallet, sendBolt11 } = createWallet();
+    const { fetcher, calls } = routeFetch({
+      invoiceAmount: () => invoice("inv-fetcher", 100),
+      status: () => paidStatus(null, 100),
+      balance: () => ({ balance: 150_000, reserved: 0 }),
+    });
+    const providerResolver = vi.fn((_baseUrl: string, _mode: string) => fetcher as any);
+    const manager = new BalanceManager(
+      wallet,
+      storage,
+      createDiscovery(),
+      undefined,
+      undefined,
+      providerResolver as any,
+      () => "required",
+    );
+    manager.recordMintRateLimit(BASE_URL, MINT_URL);
+    const ambient = vi.fn(async () => {
+      throw new Error("ambient fetch must not be used");
+    });
+    vi.stubGlobal("fetch", ambient);
+
+    const result = await manager.topUp({
+      mintUrl: MINT_URL,
+      baseUrl: BASE_URL,
+      amount: 100,
+      token: API_KEY,
+      mode: "required",
+    });
+
+    expect(result).toMatchObject({ success: true, toppedUpAmount: 100 });
+    expect(providerResolver).toHaveBeenCalledWith(BASE_URL, "required");
+    expect(calls.some((call) => call.url.endsWith("/v2/lightning/invoice"))).toBe(true);
+    expect(ambient).not.toHaveBeenCalled();
+    expect(sendBolt11).toHaveBeenCalledOnce();
+  });
+
+  it("routes create Lightning HTTP through the client's providerFetch policy", async () => {
+    const { storage } = createStorage();
+    const { wallet, sendBolt11 } = createWallet();
+    const { fetcher, calls } = routeFetch({
+      invoiceAmount: () => invoice("inv-policy", 140),
+      status: () => paidStatus("sk-policy", 140),
+      balance: () => ({ balance: 140_000, reserved: 0 }),
+    });
+    class PolicyClient extends RoutstrClient {
+      providerFetchCalls: Array<[string, string]> = [];
+      protected override providerFetch(baseUrl: string, mode: any) {
+        this.providerFetchCalls.push([baseUrl, mode]);
+        return fetcher as any;
+      }
+    }
+    const client = new PolicyClient(wallet, storage, createDiscovery(), "ERROR", "apikeys");
+    const ambient = vi.fn(async () => {
+      throw new Error("ambient fetch must not be used");
+    });
+    vi.stubGlobal("fetch", ambient);
+    vi.spyOn(client.getCashuSpender(), "spend").mockRejectedValue(
+      new ProviderMintBalanceError(140, 500, BASE_URL, [MINT_URL], 500, MINT_URL),
+    );
+
+    const result = await (client as any)._spendToken({
+      mode: "required",
+      mintUrl: MINT_URL,
+      amount: 100,
+      baseUrl: BASE_URL,
+    });
+
+    expect(result.token).toBe("sk-policy");
+    expect(client.providerFetchCalls).toContainEqual([BASE_URL, "required"]);
+    expect(calls.some((call) => call.url.endsWith("/v2/lightning/invoice"))).toBe(true);
+    expect(ambient).not.toHaveBeenCalled();
+    expect(sendBolt11).toHaveBeenCalledOnce();
+  });
+
+  it("serializes sendBolt11 behind other wallet sends through runWalletSend", async () => {
+    const { storage } = createStorage();
+    storage.setApiKey(BASE_URL, API_KEY);
+    const { wallet, sendBolt11 } = createWallet();
+    const { fetcher } = routeFetch({
+      invoiceAmount: () => invoice("inv-queue", 100),
+      status: () => paidStatus(null, 100),
+      balance: () => ({ balance: 150_000, reserved: 0 }),
+    });
+    vi.stubGlobal("fetch", fetcher);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const holding = runWalletSend(wallet, () => gate);
+    const funding = new LightningFunding(wallet, storage);
+    const pending = funding.fund({ baseUrl: BASE_URL, purpose: "topup", amountSats: 100 });
+
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(sendBolt11).not.toHaveBeenCalled();
+
+    release();
+    await holding;
+    const result = await pending;
+    expect(result.state).toBe("funded");
+    expect(sendBolt11).toHaveBeenCalledOnce();
+  });
+});
+
+describe("LightningFunding review fixes: pending invoices and reconciliation", () => {
+  it("keeps a pending create on the same provider and preserves its funding reason", async () => {
+    const { storage } = createStorage();
+    const { wallet, sendBolt11 } = createWallet({ melt: async () => pendingMelt });
+    const { fetcher, calls } = routeFetch({
+      invoiceAmount: () => invoice("inv-create-pending", 140),
+    });
+    vi.stubGlobal("fetch", fetcher);
+    const client = new RoutstrClient(wallet, storage, createDiscovery(), "ERROR", "apikeys");
+    vi.spyOn(client.getCashuSpender(), "spend").mockRejectedValue(
+      new ProviderMintBalanceError(140, 500, BASE_URL, [MINT_URL], 500, MINT_URL),
+    );
+
+    await expect(
+      (client as any)._spendToken({
+        mode: "off",
+        mintUrl: MINT_URL,
+        amount: 100,
+        baseUrl: BASE_URL,
+      }),
+    ).rejects.toMatchObject({
+      name: "InsufficientBalanceError",
+      fundingUnavailable: "no-compatible-mint",
+      lightningPending: true,
+    });
+
+    expect(sendBolt11).toHaveBeenCalledOnce();
+    expect(calls.some((call) => call.url.endsWith("/v2/lightning/invoice"))).toBe(true);
+    expect(storage.getApiKey(BASE_URL)).toBeNull();
+  });
+
+  it("does not fail over on a throttled create even when another provider is available", async () => {
+    const storage = createStorage().storage;
+    storage.setApiKey(BASE_URL, API_KEY);
+    const providerManager = {
+      markFailed: vi.fn(),
+      getFailedProviders: () => new Set<string>(),
+      findNextBestProvider: vi.fn(() => NEXT_URL),
+      getModelForProvider: vi.fn(async () => model),
+      getRequiredSatsForModel: vi.fn(() => 100),
+    } as any;
+    providerManager.recordSuccess = vi.fn();
+    const { wallet } = createWallet();
+    const client = new RoutstrClient(wallet, storage, createDiscovery(), "ERROR", "apikeys", {
+      providerManager,
+    });
+    const pending = Object.assign(
+      new InsufficientBalanceError(100, 20, 500, MINT_URL, "A Lightning invoice is open"),
+      { fundingUnavailable: "rate-limited-mint" as const, lightningPending: true as const },
+    );
+    vi.spyOn(client as any, "_spendToken").mockRejectedValue(pending);
+    const makeRequest = vi.spyOn(client as any, "_makeRequest").mockResolvedValue(
+      new Response("ok", { status: 200 }),
+    );
+
+    await expect(
+      (client as any)._handleErrorResponse(
+        {
+          ...modelParamsForFailover(),
+          token: "cashu_bootstrap_token_123",
+          pinnedProvider: false,
+        },
+        "cashu_bootstrap_token_123",
+        503,
+        "req-503",
+        RATE_LIMITED_BODY,
+        0,
+      ),
+    ).rejects.toMatchObject({
+      name: "InsufficientBalanceError",
+      fundingUnavailable: "rate-limited-mint",
+      lightningPending: true,
+    });
+
+    expect(providerManager.findNextBestProvider).not.toHaveBeenCalled();
+    expect(providerManager.markFailed).not.toHaveBeenCalled();
+    expect(makeRequest).not.toHaveBeenCalled();
+  });
+
+  it("does not fail over a pending create in the bootstrap retry path", async () => {
+    const storage = createStorage().storage;
+    const providerManager = {
+      markFailed: vi.fn(),
+      getFailedProviders: () => new Set<string>(),
+      findNextBestProvider: vi.fn(() => NEXT_URL),
+      getModelForProvider: vi.fn(async () => model),
+      getRequiredSatsForModel: vi.fn(() => 100),
+    } as any;
+    providerManager.recordSuccess = vi.fn();
+    const { wallet } = createWallet();
+    const client = new RoutstrClient(wallet, storage, createDiscovery(), "ERROR", "apikeys", {
+      providerManager,
+    });
+    const pending = Object.assign(
+      new InsufficientBalanceError(140, 0, 0, "", "A Lightning invoice is open"),
+      { fundingUnavailable: "no-compatible-mint" as const, lightningPending: true as const },
+    );
+    vi.spyOn(client as any, "_spendToken").mockRejectedValue(pending);
+    const makeRequest = vi.spyOn(client as any, "_makeRequest").mockResolvedValue(
+      new Response("ok", { status: 200 }),
+    );
+
+    await expect(
+      (client as any)._handleErrorResponse(
+        modelParamsForFailover(),
+        "cashu_bootstrap_token_123",
+        503,
+        "req-503",
+        RATE_LIMITED_BODY,
+        0,
+      ),
+    ).rejects.toMatchObject({
+      name: "InsufficientBalanceError",
+      lightningPending: true,
+      fundingUnavailable: "no-compatible-mint",
+    });
+
+    expect(providerManager.findNextBestProvider).not.toHaveBeenCalled();
+    expect(providerManager.markFailed).not.toHaveBeenCalled();
+    expect(makeRequest).not.toHaveBeenCalled();
+  });
+
+  it("recognizes an already-stored key as successful Lightning create", async () => {
+    const { storage } = createStorage();
+    storage.setApiKey(BASE_URL, "sk-already");
+    const { wallet } = createWallet();
+    const client = new RoutstrClient(wallet, storage, createDiscovery(), "ERROR", "apikeys");
+    const fetcher = vi.fn(async () => {
+      throw new Error("no provider call expected");
+    });
+    vi.stubGlobal("fetch", fetcher);
+
+    const outcome = await (client as any)._tryLightningCreate(
+      BASE_URL,
+      140,
+      "off",
+      undefined,
+      undefined,
+    );
+    expect(outcome).toEqual({ state: "funded" });
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it("settles an open pending top-up invoice before starting new Cashu funding", async () => {
+    const { storage } = createStorage();
+    storage.setApiKey(BASE_URL, API_KEY);
+    storage.addLightningInvoice!(BASE_URL, pendingInvoiceEntry({ purpose: "topup" }));
+    const { wallet, sendBolt11 } = createWallet();
+    const sendToken = vi.fn(async () => "cashu-new");
+    wallet.sendToken = sendToken;
+    const { fetcher, calls } = routeFetch({
+      status: () => paidStatus(null, 100),
+      balance: () => ({ balance: 150_000, reserved: 0 }),
+    });
+    vi.stubGlobal("fetch", fetcher);
+    const manager = new BalanceManager(wallet, storage, createDiscovery());
+
+    const result = await manager.topUp({
+      mintUrl: MINT_URL,
+      baseUrl: BASE_URL,
+      amount: 100,
+      token: API_KEY,
+    });
+
+    expect(result).toMatchObject({ success: true, toppedUpAmount: 100 });
+    expect(sendToken).not.toHaveBeenCalled();
+    expect(sendBolt11).not.toHaveBeenCalled();
+    expect(calls.some((call) => call.url.endsWith("/status"))).toBe(true);
+    expect(storage.getApiKey(BASE_URL)?.balance).toBe(150);
+  });
+
+  it("blocks Cashu create while an open pending top-up invoice still cannot settle", async () => {
+    const { storage } = createStorage();
+    storage.setApiKey(BASE_URL, API_KEY);
+    storage.addLightningInvoice!(BASE_URL, pendingInvoiceEntry({ purpose: "topup" }));
+    const { wallet, sendBolt11 } = createWallet();
+    const sendToken = vi.fn(async () => "cashu-new");
+    wallet.sendToken = sendToken;
+    const { fetcher } = routeFetch({ status: () => pendingStatus(100) });
+    vi.stubGlobal("fetch", fetcher);
+    const manager = new BalanceManager(wallet, storage, createDiscovery());
+
+    const result = await manager.topUp({
+      mintUrl: MINT_URL,
+      baseUrl: BASE_URL,
+      amount: 100,
+      token: API_KEY,
+    });
+
+    expect(result).toMatchObject({ success: false, lightningPending: true });
+    expect(sendToken).not.toHaveBeenCalled();
+    expect(sendBolt11).not.toHaveBeenCalled();
+  });
+
+  it("settles an open pending create invoice before creating a new Cashu key", async () => {
+    const { storage } = createStorage();
+    storage.addLightningInvoice!(BASE_URL, pendingInvoiceEntry({ purpose: "create" }));
+    const { wallet, sendBolt11 } = createWallet();
+    const { fetcher, calls } = routeFetch({
+      status: () => paidStatus("sk-recovered", 140),
+      balance: () => ({ balance: 140_000, reserved: 0 }),
+    });
+    vi.stubGlobal("fetch", fetcher);
+    const client = new RoutstrClient(wallet, storage, createDiscovery(), "ERROR", "apikeys");
+    const spend = vi.spyOn(client.getCashuSpender(), "spend");
+
+    const result = await (client as any)._spendToken({
+      mode: "off",
+      mintUrl: MINT_URL,
+      amount: 100,
+      baseUrl: BASE_URL,
+    });
+
+    expect(result.token).toBe("sk-recovered");
+    expect(spend).not.toHaveBeenCalled();
+    expect(sendBolt11).not.toHaveBeenCalled();
+    expect(calls.some((call) => call.url.endsWith("/status"))).toBe(true);
+  });
+
+  it("blocks Cashu create while an open pending create invoice is still pending", async () => {
+    const { storage } = createStorage();
+    storage.addLightningInvoice!(BASE_URL, pendingInvoiceEntry({ purpose: "create" }));
+    const { wallet } = createWallet();
+    const { fetcher } = routeFetch({ status: () => pendingStatus(140) });
+    vi.stubGlobal("fetch", fetcher);
+    const client = new RoutstrClient(wallet, storage, createDiscovery(), "ERROR", "apikeys");
+    const spend = vi.spyOn(client.getCashuSpender(), "spend");
+
+    await expect(
+      (client as any)._spendToken({
+        mode: "off",
+        mintUrl: MINT_URL,
+        amount: 100,
+        baseUrl: BASE_URL,
+      }),
+    ).rejects.toMatchObject({ name: "InsufficientBalanceError", lightningPending: true });
+    expect(spend).not.toHaveBeenCalled();
+  });
+
+  it("skips Lightning top-up when options.token differs from the stored key", async () => {
+    const { storage } = createStorage();
+    storage.setApiKey(BASE_URL, API_KEY);
+    const { wallet, sendBolt11 } = createWallet();
+    const { fetcher } = routeFetch({});
+    vi.stubGlobal("fetch", fetcher);
+    const manager = new BalanceManager(wallet, storage, createDiscovery());
+    manager.recordMintRateLimit(BASE_URL, MINT_URL);
+
+    const result = await manager.topUp({
+      mintUrl: MINT_URL,
+      baseUrl: BASE_URL,
+      amount: 100,
+      token: "sk-different",
+    });
+
+    expect(result).toMatchObject({ success: false, fundingUnavailable: "rate-limited-mint" });
+    expect(sendBolt11).not.toHaveBeenCalled();
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it("falls back to Lightning after a live MINT_RATE_LIMITED retry in the same top-up", async () => {
+    const { storage } = createStorage();
+    storage.setApiKey(BASE_URL, API_KEY);
+    const sendToken = vi.fn(async () => "token:cashu");
+    const { wallet, sendBolt11 } = createWallet();
+    wallet.sendToken = sendToken;
+    wallet.receiveToken = async () => ({ success: true, amount: 100, unit: "sat" });
+    const providerFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/v1/wallet/topup")) {
+        return new Response(RATE_LIMITED_TOPUP_BODY, {
+          status: 503,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.endsWith("/v2/lightning/invoice")) {
+        return new Response(JSON.stringify(invoice("inv-live", 100)));
+      }
+      if (url.endsWith("/status")) {
+        return new Response(JSON.stringify(paidStatus(null, 100)));
+      }
+      if (url.endsWith("/v1/wallet/info")) {
+        return new Response(JSON.stringify({ balance: 150_000, reserved: 0 }));
+      }
+      throw new Error(`Unexpected fetch ${url}`);
+    });
+    const manager = new BalanceManager(
+      wallet,
+      storage,
+      createDiscovery(),
+      undefined,
+      undefined,
+      () => providerFetch as any,
+    );
+
+    const result = await manager.topUp({
+      mintUrl: MINT_URL,
+      baseUrl: BASE_URL,
+      amount: 100,
+      token: API_KEY,
+    });
+
+    expect(result).toMatchObject({ success: true, toppedUpAmount: 100 });
+    expect(sendToken).toHaveBeenCalledOnce();
+    expect(sendBolt11).toHaveBeenCalledOnce();
+    const urls = providerFetch.mock.calls.map(([input]) => String(input));
+    expect(urls.some((url) => url.endsWith("/v1/wallet/topup"))).toBe(true);
+    expect(urls.some((url) => url.endsWith("/v2/lightning/invoice"))).toBe(true);
+  });
+});
+
+function modelParamsForFailover() {
+  return {
+    path: "/v1/responses",
+    method: "POST",
+    body: { model: "gpt-6.1-sol", messages: [] },
+    selectedModel: {
+      id: "gpt-6.1-sol",
+      name: "GPT Test",
+      sats_pricing: { prompt: 1, completion: 1, max_cost: 100 },
+    },
+    baseUrl: BASE_URL,
+    mintUrl: MINT_URL,
+    token: "cashu_bootstrap_token_123",
+    requiredSats: 100,
+    headers: {},
+    baseHeaders: {},
+    tinfoilEnabled: false,
+  };
+}
+
+describe("LightningFunding review fixes: preflight failover", () => {
+  it("propagates a pending Lightning create without querying another provider", async () => {
+    const modelObj = {
+      id: "gpt-6.1-sol",
+      name: "GPT Test",
+      sats_pricing: { prompt: 1, completion: 1, max_cost: 100 },
+    };
+    const { storage } = createStorage();
+    storage.setApiKey(BASE_URL, API_KEY);
+    const discovery = {
+      ...createDiscovery(),
+      getCachedModels: () => ({ [BASE_URL]: [modelObj] }),
+      getBaseUrlsList: () => [BASE_URL],
+    } as DiscoveryAdapter;
+    const providerManager = {
+      markFailed: vi.fn(),
+      getFailedProviders: () => new Set<string>(),
+      findNextBestProvider: vi.fn(() => NEXT_URL),
+      getModelForProvider: vi.fn(async () => modelObj),
+      getRequiredSatsForModel: vi.fn(() => 100),
+      recordSuccess: vi.fn(),
+    } as any;
+    const client = new RoutstrClient(
+      createWallet().wallet,
+      storage,
+      discovery,
+      "ERROR",
+      "apikeys",
+      { providerManager },
+    );
+    vi.spyOn(client.getBalanceManager(), "getTokenBalance").mockResolvedValue({
+      amount: 20_000,
+      reserved: 0,
+      unit: "msat",
+      apiKey: API_KEY,
+      readSeq: 1,
+    });
+    vi.spyOn(client as any, "_checkBalance").mockResolvedValue(undefined);
+    vi.spyOn(client as any, "_topUpIfNeeded").mockResolvedValue(undefined);
+    const pending = Object.assign(
+      new InsufficientBalanceError(100, 20, 500, MINT_URL, "A Lightning invoice is open"),
+      { fundingUnavailable: "no-compatible-mint" as const, lightningPending: true as const },
+    );
+    vi.spyOn(client as any, "_spendToken").mockRejectedValue(pending);
+
+    await expect(
+      client.routeRequest({
+        path: "/v1/chat/completions",
+        method: "POST",
+        body: { model: modelObj.id, messages: [] },
+        modelId: modelObj.id,
+        selectedModel: modelObj,
+        baseUrl: BASE_URL,
+        mintUrl: MINT_URL,
+        token: API_KEY,
+        requiredSats: 100,
+        headers: {},
+        baseHeaders: {},
+        tinfoilEnabled: false,
+      } as any),
+    ).rejects.toMatchObject({
+      name: "InsufficientBalanceError",
+      lightningPending: true,
+      fundingUnavailable: "no-compatible-mint",
+    });
+    expect(providerManager.findNextBestProvider).not.toHaveBeenCalled();
   });
 });

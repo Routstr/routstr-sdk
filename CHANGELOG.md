@@ -20,7 +20,14 @@ the adapter has no Lightning capability, behavior is unchanged.
   error. One coordinator is cached per `RoutstrClient`.
 - **Throttled nodes no longer fail over.** A `rate-limited-mint` funding
   failure keeps the typed error on that node instead of trying another
-  provider; `no-compatible-mint` / `providerMintsShort` still fails over.
+  provider; `no-compatible-mint` / `providerMintsShort` still fail over when
+  Lightning is unavailable or failed, after trying Lightning first on a
+  `sendBolt11`-capable adapter. An open/pending Lightning invoice blocks
+  failover and second deposits until reconciled.
+- Lightning provider traffic uses the caller's `providerFetch(baseUrl, mode)`
+  (Enclava attested transport), `sendBolt11` is serialized with Cashu wallet
+  sends, and open pending Lightning invoices are reconciled before new Cashu
+  funding.
 
 ### A coordinator for funding provider keys over Lightning
 

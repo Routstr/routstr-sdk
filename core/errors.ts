@@ -20,6 +20,12 @@ export class InsufficientBalanceError extends Error {
    * `FundingUnavailableReason`.
    */
   fundingUnavailable?: FundingUnavailableReason;
+  /**
+   * Set when a Lightning funding invoice is open/dispatched but not confirmed
+   * paid yet. The request must not fail over to another provider and fund it
+   * a second time.
+   */
+  lightningPending?: true;
   constructor(
     public required: number,
     public available: number,

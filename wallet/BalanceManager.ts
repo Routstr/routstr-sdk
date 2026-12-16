@@ -47,6 +47,7 @@ import {
 import { CashuSpender } from "./CashuSpender";
 import { stampBalanceRead } from "./apiKeyBalance";
 import { LightningFunding } from "./LightningFunding";
+import { runWalletSend, waitForWalletSends } from "./walletSendQueue";
 import {
   getBalanceInSats,
   getAvailableBalanceInSats,
@@ -300,26 +301,8 @@ export interface BalanceState {
   mintBalances: Record<string, number>;
 }
 
-/**
- * Sends from one wallet run one at a time. A send holds its proofs while the
- * swap is at the mint, and the wallet reports only proofs nobody holds, so an
- * overlapping send would read a funded wallet as empty. Keyed by the adapter
- * because routstrd builds a new BalanceManager for every request.
- */
-const walletSendQueues = new WeakMap<WalletAdapter, Promise<unknown>>();
-
 const RATE_LIMITED_MINT_SKIP_MS = 60_000;
 const rateLimitedMints = new WeakMap<WalletAdapter, Map<string, number>>();
-
-function runWalletSend<T>(
-  walletAdapter: WalletAdapter,
-  send: () => Promise<T>
-): Promise<T> {
-  const previous = walletSendQueues.get(walletAdapter) ?? Promise.resolve();
-  const current = previous.then(send);
-  walletSendQueues.set(walletAdapter, current.catch(() => {}));
-  return current;
-}
 
 type ResolvedTopUpOptions = TopUpOptions & { token: string; mode: EnclavaMode };
 
@@ -1252,7 +1235,7 @@ export class BalanceManager {
     return this._settleTopUp(options.baseUrl, async () => {
       // Hold the settlement barrier across reading, sizing and posting. Mint
       // operations have their own queue; do not re-enter the top-up barrier.
-      await walletSendQueues.get(this.walletAdapter);
+      await waitForWalletSends(this.walletAdapter);
       throwIfFundingAborted(options.signal);
       const balance = await this.getTokenBalance(options.token, options.baseUrl, mode);
       throwIfFundingAborted(options.signal);
@@ -1359,7 +1342,7 @@ export class BalanceManager {
         amount: 0,
         result: this._settleTopUp(options.baseUrl, async () => {
           // Keep the batch open while earlier wallet sends are running.
-          await walletSendQueues.get(this.walletAdapter);
+          await waitForWalletSends(this.walletAdapter);
           if (walletTopUps.get(key) === started) walletTopUps.delete(key);
           return this._runQueuedTopUp(started, options);
         }).finally(() => callers.dispose()),
@@ -1432,6 +1415,72 @@ export class BalanceManager {
     return this.lightningFundingCoordinator;
   }
 
+  private _lightningFetcher(baseUrl: string, mode: EnclavaMode): ProviderFetch {
+    return guardedProviderFetch(baseUrl, this.providerFetch(baseUrl, mode));
+  }
+
+  private _lightningPendingFailure(
+    failure: TopUpResult | undefined,
+    message: string,
+  ): TopUpResult {
+    return {
+      ...(failure ?? {}),
+      success: false,
+      lightningPending: true,
+      message,
+    };
+  }
+
+  /**
+   * Confirm or block an already-dispatched Lightning top-up before Cashu
+   * starts another deposit for the same key. A terminal unpaid invoice is
+   * removed by LightningFunding and returns `undefined` so normal funding
+   * continues; a still-open or paid-but-unaccepted invoice blocks.
+   */
+  private async _reconcilePendingLightningTopUp(
+    baseUrl: string,
+    apiKey: string,
+    amountSats: number,
+    mode: EnclavaMode,
+    signal?: AbortSignal,
+  ): Promise<TopUpResult | undefined> {
+    if (this.storageAdapter.getApiKey(baseUrl)?.key !== apiKey) return undefined;
+    const coordinator = this.getLightningFunding();
+    if (!coordinator.hasOpenPendingInvoice(baseUrl, "topup")) return undefined;
+    try {
+      const result = await coordinator.fund({
+        baseUrl,
+        purpose: "topup",
+        amountSats,
+        signal,
+        fetcher: this._lightningFetcher(baseUrl, mode),
+      });
+      if (result.state === "funded") {
+        this.logger.log(
+          `LightningFunding: settled an open top-up invoice for ${baseUrl} (amount=${result.invoice.amount_sats} sats)`
+        );
+        return { success: true, toppedUpAmount: result.invoice.amount_sats };
+      }
+      if (coordinator.hasOpenPendingInvoice(baseUrl, "topup")) {
+        return this._lightningPendingFailure(
+          undefined,
+          "A previous Lightning top-up invoice is still open; not starting a second deposit",
+        );
+      }
+    } catch (error) {
+      if (coordinator.hasOpenPendingInvoice(baseUrl, "topup")) {
+        return this._lightningPendingFailure(
+          undefined,
+          "A previous Lightning top-up invoice could not be confirmed; not starting a second deposit",
+        );
+      }
+      this.logger.warn(
+        `LightningFunding: open top-up reconciliation failed for ${baseUrl}: ${error instanceof Error ? error.message : "unknown error"}`
+      );
+    }
+    return undefined;
+  }
+
   /**
    * Lightning fallback for a Cashu top-up that could not be assembled.
    * Returns a replacement TopUpResult only when Lightning funded the key or
@@ -1440,18 +1489,25 @@ export class BalanceManager {
    */
   private async _tryLightningTopUp(
     baseUrl: string,
+    apiKey: string,
     amountSats: number,
+    mode: EnclavaMode,
     fundingUnavailable: FundingUnavailableReason | undefined,
     failure: TopUpResult,
     signal?: AbortSignal,
   ): Promise<TopUpResult | undefined> {
     if (!fundingUnavailable || !this.walletAdapter.sendBolt11) return undefined;
+    // The coordinator funds the stored key; never fund another key than the
+    // one this top-up was explicitly asked to credit.
+    if (this.storageAdapter.getApiKey(baseUrl)?.key !== apiKey) return undefined;
+    const coordinator = this.getLightningFunding();
     try {
-      const result = await this.getLightningFunding().fund({
+      const result = await coordinator.fund({
         baseUrl,
         purpose: "topup",
         amountSats,
         signal,
+        fetcher: this._lightningFetcher(baseUrl, mode),
       });
       if (result.state === "funded") {
         this.logger.log(
@@ -1459,16 +1515,19 @@ export class BalanceManager {
         );
         return { success: true, toppedUpAmount: result.invoice.amount_sats };
       }
-      if (result.state === "pending") {
-        return {
-          ...failure,
-          success: false,
-          lightningPending: true,
-          message:
-            "A Lightning invoice is open for this provider's top-up, but payment is not confirmed yet",
-        };
+      if (result.state === "pending" || coordinator.hasOpenPendingInvoice(baseUrl, "topup")) {
+        return this._lightningPendingFailure(
+          failure,
+          "A Lightning invoice is open for this provider's top-up, but payment is not confirmed yet",
+        );
       }
     } catch (error) {
+      if (coordinator.hasOpenPendingInvoice(baseUrl, "topup")) {
+        return this._lightningPendingFailure(
+          failure,
+          "A Lightning top-up invoice is open but could not be confirmed; payment is not settled",
+        );
+      }
       this.logger.warn(
         `LightningFunding: top-up over Lightning failed for ${baseUrl}: ${error instanceof Error ? error.message : "unknown error"}`
       );
@@ -1488,6 +1547,15 @@ export class BalanceManager {
     const refundPending = this._refundPendingTopUp(baseUrl, apiKey);
     if (refundPending) return refundPending;
     this.assertNoUnresolvedTopUp(baseUrl);
+
+    const pendingLightning = await this._reconcilePendingLightningTopUp(
+      baseUrl,
+      apiKey,
+      Math.ceil(amount),
+      options.mode,
+      options.signal,
+    );
+    if (pendingLightning) return pendingLightning;
 
     let cashuToken: string | null = null;
     let dispatchPossible = false;
@@ -1520,7 +1588,9 @@ export class BalanceManager {
         };
         const lightning = await this._tryLightningTopUp(
           baseUrl,
+          apiKey,
           Math.ceil(amount),
+          options.mode,
           tokenResult.fundingUnavailable,
           failure,
           options.signal,
