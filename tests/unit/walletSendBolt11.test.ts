@@ -83,18 +83,18 @@ describe("WalletAdapter.sendBolt11", () => {
     const sendBolt11 = vi.fn(
       async (
         _invoice: string,
-        _options?: { mintUrl?: string; maxFee?: number },
+        _options?: Parameters<NonNullable<WalletAdapter["sendBolt11"]>>[1],
       ): Promise<Bolt11PaymentResult> => paidWithoutPreimage,
     );
     const wallet: WalletAdapter = { ...cashuOnly, sendBolt11 };
 
     await wallet.sendBolt11!("lnbc1");
-    await wallet.sendBolt11!("lnbc1", { mintUrl, maxFee: 5 });
+    await wallet.sendBolt11!("lnbc1", { mintUrl, maxFee: 5, expectedAmountSats: 100 });
     // @ts-expect-error a positional mint URL is not an options object.
     await wallet.sendBolt11!("lnbc1", mintUrl);
 
     expect(sendBolt11).toHaveBeenNthCalledWith(1, "lnbc1");
-    expect(sendBolt11).toHaveBeenNthCalledWith(2, "lnbc1", { mintUrl, maxFee: 5 });
+    expect(sendBolt11).toHaveBeenNthCalledWith(2, "lnbc1", { mintUrl, maxFee: 5, expectedAmountSats: 100 });
   });
 });
 

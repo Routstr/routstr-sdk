@@ -7,6 +7,7 @@ import { InsufficientBalanceError, ProviderMintBalanceError } from "../../core/e
 import { ProviderPrewriteError } from "../../client/ProviderFetch";
 import type { DiscoveryAdapter } from "../../discovery/interfaces";
 import type { Bolt11PaymentResult, LightningInvoiceEntry, StorageAdapter, WalletAdapter } from "../../wallet/interfaces";
+import { bolt11Fixture } from "../fixtures/bolt11";
 
 const BASE_URL = "https://provider.example/";
 const NEXT_URL = "https://next.example/";
@@ -16,7 +17,7 @@ const FUTURE = Math.floor(Date.now() / 1000) + 3_600;
 
 const invoice = (id: string, amountSats: number) => ({
   invoice_id: id,
-  bolt11: `lnbc-${id}`,
+  bolt11: bolt11Fixture(id, amountSats),
   amount_sats: amountSats,
   payment_hash: `hash-${id}`,
   expires_at: FUTURE,
@@ -238,9 +239,10 @@ describe("LightningFunding wiring: top-up path", () => {
     });
 
     expect(result).toMatchObject({ success: true, toppedUpAmount: 100 });
-    expect(sendBolt11).toHaveBeenCalledWith("lnbc-inv-top", {
+    expect(sendBolt11).toHaveBeenCalledWith(bolt11Fixture("inv-top", 100), {
       mintUrl: MINT_URL,
       maxFee: undefined,
+      expectedAmountSats: 100,
     });
     const invoiceCall = calls.find((call) => call.url.endsWith("/v2/lightning/invoice"));
     expect(invoiceCall?.body).toEqual({ amount_sats: 100, purpose: "topup" });
@@ -467,9 +469,10 @@ describe("LightningFunding wiring: create path", () => {
 
     expect(result.token).toBe("sk-new");
     expect(storage.getApiKey(BASE_URL)?.key).toBe("sk-new");
-    expect(sendBolt11).toHaveBeenCalledWith("lnbc-inv-create", {
+    expect(sendBolt11).toHaveBeenCalledWith(bolt11Fixture("inv-create", 140), {
       mintUrl: MINT_URL,
       maxFee: undefined,
+      expectedAmountSats: 140,
     });
     const invoiceCall = calls.find((call) => call.url.endsWith("/v2/lightning/invoice"));
     expect(invoiceCall?.body).toEqual({ amount_sats: 140, purpose: "create" });

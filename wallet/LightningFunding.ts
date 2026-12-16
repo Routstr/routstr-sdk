@@ -10,6 +10,7 @@ import type {
 } from "./interfaces";
 import type { LightningFetcher, LightningInvoice, LightningInvoiceStatus } from "./LightningPayments";
 import { LightningPayments } from "./LightningPayments";
+import { bolt11MatchesAmount, INVALID_BOLT11_AMOUNT } from "./bolt11Amount";
 import { getBalanceInSats } from "./tokenUtils";
 import { runWalletSend } from "./walletSendQueue";
 import { isProviderPrewriteError } from "../client/ProviderFetch";
@@ -296,7 +297,7 @@ export class LightningFunding {
       purpose,
       invoiceId: invoice.invoice_id,
       bolt11: invoice.bolt11,
-      amountSats: invoice.amount_sats,
+      amountSats,
       paymentHash: invoice.payment_hash,
       expiresAt: invoice.expires_at,
       createdAt: Date.now(),
@@ -621,6 +622,21 @@ export class LightningFunding {
       }
     }
 
+    // Older or custom storage can contain unchecked invoices. Only validate
+    // here when about to pay; an already-dispatched melt must still reconcile.
+    const { bolt11, amountSats } = entry;
+    if (!bolt11MatchesAmount(bolt11, amountSats)) {
+      this.removeEntry(baseUrl, entry.invoiceId);
+      await this.flushStorageQuietly();
+      return {
+        state: "failed",
+        baseUrl,
+        purpose,
+        reason: INVALID_BOLT11_AMOUNT,
+        recoverable: false,
+      };
+    }
+
     // Mark before dispatch and flush it, so a crash mid-melt cannot lead to a
     // second payment of the same invoice.
     let pendingEntry = this.updateEntry(baseUrl, entry, { paymentPendingAt: Date.now() });
@@ -645,17 +661,18 @@ export class LightningFunding {
     try {
       const sendBolt11 = this.walletAdapter.sendBolt11;
       result = await runWalletSend(this.walletAdapter, () =>
-        sendBolt11.call(this.walletAdapter, entry.bolt11, {
+        sendBolt11.call(this.walletAdapter, bolt11, {
           mintUrl: options.mintUrl,
           maxFee: options.maxFee,
+          expectedAmountSats: amountSats,
         })
       );
     } catch (error) {
-      // By contract a throw means no quote was produced and no sats moved.
+      // By contract a throw means the melt did not execute and no proofs remain reserved.
       // Clear the marker but keep the invoice so a later call can pay it.
       this.updateEntry(baseUrl, pendingEntry, { paymentPendingAt: undefined });
       await this.flushStorageQuietly();
-      this.logger.warn("LightningFunding: wallet adapter refused the Lightning payment before quoting");
+      this.logger.warn("LightningFunding: wallet adapter refused the Lightning payment before melting");
       return {
         state: "failed",
         baseUrl,

@@ -679,10 +679,12 @@ if (status.status === "paid") {
 const refund = await lightning.refundToLightning(providerUrl, "sk-...", "alice@example.com");
 ```
 
-Use `purpose: "create"` without an API key for first-time funding. Use
-`recoverInvoice(providerUrl, bolt11)` to recover a lost status response. Status
-and recovery credentials can reveal the new API key; treat them as secrets. A
-paid top-up status has `api_key: null` (the caller already holds the key), so
+Use `purpose: "create"` without an API key for first-time funding. `createInvoice`
+checks that both the provider response and the encoded BOLT11 specify the exact
+requested amount. Use `recoverInvoice(providerUrl, bolt11)` to recover a lost
+status response. Status and recovery credentials can reveal the new API key;
+treat them as secrets. A paid top-up status has `api_key: null` (the caller
+already holds the key), so
 `getInvoiceStatus` / `recoverInvoice` accept a missing key and top-up settlement
 refreshes the stored key with `refreshKeyBalance`; `acceptPaidInvoice` still
 requires a canonical key for a paid create invoice.
@@ -707,14 +709,17 @@ node; the SDK automatic funding paths use it when Cashu funding reports
 it out. One call is one attempt: a melt needs inputs
 covering the invoice amount plus the mint's NUT-05 fee reserve plus input fees,
 so the wallet needs more than the invoice, and `options.maxFee` refuses a quote
-whose reserve is higher before anything is melted.
+whose reserve is higher before anything is melted. If `options.expectedAmountSats`
+is provided, the adapter must refuse a prepared quote whose amount, converted
+to sats, differs from that authorized amount.
 
 A melt is settled when the mint reports the quote `PAID`, so `state: "paid"`
 carries the `mintUrl`, `quoteId`, `amount` and `unit` the payment is reconciled
 by, plus the effective `feePaid` and any NUT-08 change. A preimage is included
 when the mint supplies one; many do not, and its absence is not evidence that
 the payment failed. `state: "pending"` means a `PENDING` quote or an unknown
-outcome: confirm with `getInvoiceStatus` or `recoverInvoice` and never re-pay.
+outcome (including unconfirmed release of reserved proofs): confirm with
+`getInvoiceStatus` or `recoverInvoice` and never re-pay.
 `state: "failed"` means the quote ended `UNPAID` and the wallet reclaimed the
 proofs, so another mint or funding path is safe.
 
@@ -722,8 +727,11 @@ proofs, so another mint or funding path is safe.
 provider invoice (`purpose: "create"` or `"topup"`), pays it once through
 `walletAdapter.sendBolt11` from the active mint, confirms settlement with the
 provider, and stores the new key (`create`) or refreshes the existing key's
-balance (`topup`). Invoice records live in the SDK store
-(`SDK_STORAGE_KEYS.LIGHTNING_INVOICES`, bound to `StorageAdapter`'s optional
+balance (`topup`). Before marking or dispatching a melt, it rechecks the
+BOLT11 against the authorized amount and passes that amount as
+`expectedAmountSats`. An invalid stored invoice is discarded without paying it;
+already-dispatched melts are still reconciled. Invoice records live in the SDK
+store (`SDK_STORAGE_KEYS.LIGHTNING_INVOICES`, bound to `StorageAdapter`'s optional
 `getLightningInvoices` / `addLightningInvoice` / `updateLightningInvoice` /
 `removeLightningInvoice` methods), and `paymentPendingAt` is persisted before a
 melt is dispatched so an unresolved payment is never re-paid. `fund()` returns

@@ -14,6 +14,9 @@ importers:
       '@noble/hashes':
         specifier: ^2.4.0
         version: 2.4.0
+      '@scure/base':
+        specifier: ^2.4.0
+        version: 2.4.0
       applesauce-core:
         specifier: ^5.1.0
         version: 5.2.0(typescript@5.9.3)

@@ -12,8 +12,8 @@ export { ProviderInfo };
  * Outcome of a BOLT11 melt (NUT-05). Settlement is the quote's `PAID` state,
  * not the preimage: NUT-05 makes `payment_preimage` nullable, so an absent
  * preimage is a missing receipt, not evidence the invoice went unpaid.
- * `pending` covers a `PENDING` quote and an unknown outcome; neither may be
- * read as success or retried.
+ * `pending` covers a `PENDING` quote or an unresolved outcome, including
+ * unconfirmed release of reserved proofs. Do not treat it as success or retry.
  */
 export type Bolt11PaymentResult =
   | {
@@ -37,9 +37,9 @@ export type Bolt11PaymentResult =
       operationId?: string;
     }
   | {
-      /** Quote `PENDING`, or outcome unknown (timeout, lost response). */
+      /** Quote `PENDING` or outcome unresolved. */
       state: "pending";
-      /** The mint the sats left from. */
+      /** The mint handling the payment attempt. */
       mintUrl: string;
       /** Melt quote id, if one arrived before the response was lost. */
       quoteId?: string;
@@ -122,6 +122,8 @@ export interface WalletAdapter {
    * amount plus `fee_reserve` plus input fees; NUT-08 change returns the unused
    * reserve, so report the effective fee as `feePaid` in the quote's unit.
    * `maxFee` refuses a quote whose reserve exceeds it, before anything melts.
+   * If `expectedAmountSats` is set, refuse a prepared quote whose actual
+   * amount (converted to sats) differs, before executing the melt.
    *
    * Melt from `options.mintUrl` or `getActiveMintUrl()`, and throw
    * `"No trusted mint available for Lightning payment"` when neither exists.
@@ -131,13 +133,14 @@ export interface WalletAdapter {
    * Return `paid` when the mint reports the quote `PAID` (`preimage` only when
    * supplied), `pending` for a `PENDING` quote or unknown outcome, and
    * `failed` when the quote ends `UNPAID` and the proofs are reclaimed. Throw
-   * only for refusals that never produced a quote.
+   * only for pre-execution refusals with no unresolved proof reservations;
+   * if release of reserved proofs is unconfirmed, return `pending` instead.
    *
    * Optional: absence means Lightning funding is unavailable to this adapter.
    */
   sendBolt11?(
     invoice: string,
-    options?: { mintUrl?: string; maxFee?: number },
+    options?: { mintUrl?: string; maxFee?: number; expectedAmountSats?: number },
   ): Promise<Bolt11PaymentResult>;
 }
 
