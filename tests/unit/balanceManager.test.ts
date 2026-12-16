@@ -485,7 +485,7 @@ describe("BalanceManager force-refund escalation", () => {
       expect(result.token).toBe("new-token-for-provider-b");
       expect(storage.getApiKey(ProviderA)).toBeNull();
       expect(forceRefundUsed).toBe(true);
-      expect(refundCalls).toBe(3);
+      expect(refundCalls).toBe(1);
     } finally {
       globalThis.fetch = originalFetch;
     }

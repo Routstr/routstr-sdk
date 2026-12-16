@@ -4,6 +4,7 @@ import { BalanceManager } from "../../wallet/BalanceManager";
 import { noopLogger } from "../../core/types";
 import { createMemoryDriver, createSdkStore, createStorageAdapterFromStore, createDiscoveryAdapterFromStore } from "../../storage";
 import type { WalletAdapter } from "../../wallet/interfaces";
+import { PROPORTIONAL_TOPUP_POLICY } from "../../wallet/topupSizing";
 
 const mintUrl = "https://mint.invalid";
 const baseUrl = "https://provider.invalid/";
@@ -91,7 +92,7 @@ describe("automatic ensure-balance funding", () => {
     const first = (clients[0] as any)._topUpIfNeeded(snapshot); await entered.promise;
     const rest = clients.slice(1).map(client => (client as any)._topUpIfNeeded(snapshot));
     release.release(); await Promise.all([first, ...rest]);
-    expect(ctx.sendToken.mock.calls.map(call => call[1])).toEqual([7]);
+    expect(ctx.sendToken.mock.calls.map(call => call[1])).toEqual([15]);
     const newcomer = new RoutstrClient(ctx.wallet, ctx.storage, ctx.discovery, "min", "apikeys", { logger: noopLogger });
     vi.spyOn(newcomer.getBalanceManager(), "getTokenBalance").mockImplementation(async () => balance(available));
     await (newcomer as any)._topUpIfNeeded(snapshot);
@@ -125,6 +126,94 @@ describe("automatic ensure-balance funding", () => {
     vi.spyOn(manager as any, "_postTopUp").mockResolvedValue({ success: true });
     await manager.ensureBalance(ensure({ requiredSats: 100, targetSats: 140 }));
     expect(ctx.sendToken.mock.calls.map(call => call[1])).toEqual([120]);
+  });
+
+  it("fills to the 3x total target capped by 20% of the wallet budget", async () => {
+    const ctx = await setup();
+    ctx.wallet.getBalances = async () => ({ [mintUrl]: 4_000 });
+    const manager = ctx.manager();
+    vi.spyOn(manager, "getTokenBalance").mockResolvedValue(balance(0));
+    vi.spyOn(manager as any, "_postTopUp").mockResolvedValue({ success: true });
+    await manager.ensureBalance(ensure({
+      requiredSats: 100,
+      targetSats: 140,
+      minimumFraction: 0.21,
+      sizingPolicy: PROPORTIONAL_TOPUP_POLICY,
+    }));
+    // 20% of 4000 = 800 → 3x cap = 300.
+    expect(ctx.sendToken.mock.calls.map(call => call[1])).toEqual([300]);
+  });
+
+  it("clamps the proportional deposit to a smaller wallet that still covers the request", async () => {
+    const ctx = await setup();
+    ctx.wallet.getBalances = async () => ({ [mintUrl]: 120 });
+    const manager = ctx.manager();
+    vi.spyOn(manager, "getTokenBalance").mockResolvedValue(balance(0));
+    vi.spyOn(manager as any, "_postTopUp").mockResolvedValue({ success: true });
+    await manager.ensureBalance(ensure({
+      requiredSats: 100,
+      targetSats: 140,
+      minimumFraction: 0.21,
+      sizingPolicy: PROPORTIONAL_TOPUP_POLICY,
+    }));
+    expect(ctx.sendToken.mock.calls.map(call => call[1])).toEqual([120]);
+  });
+
+  it("force-refunds the oldest other provider key only when needed to cover the request", async () => {
+    const ctx = await setup();
+    const other = "https://other-provider.invalid/";
+    let walletBalance = 50;
+    ctx.wallet.getBalances = async () => ({ [mintUrl]: walletBalance });
+    ctx.wallet.receiveToken = async () => {
+      walletBalance += 60;
+      return { success: true, amount: 60, unit: "sat" };
+    };
+    ctx.storage.setApiKey(other, "key-old");
+    ctx.storage.updateApiKeyBalance(other, 60);
+    const manager = ctx.manager();
+    vi.spyOn(manager, "getTokenBalance").mockResolvedValue(balance(0));
+    vi.spyOn(manager as any, "_postTopUp").mockResolvedValue({ success: true });
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("other-provider.invalid/v1/wallet/refund")) {
+        return new Response(JSON.stringify({ token: "refunded-token" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    };
+    try {
+      await manager.ensureBalance(ensure({
+        requiredSats: 100,
+        targetSats: 140,
+        minimumFraction: 0.21,
+        sizingPolicy: PROPORTIONAL_TOPUP_POLICY,
+      }));
+      expect(ctx.storage.getApiKey(other)).toBeNull();
+      // 50 wallet + 60 refunded = 110 → target 140 clamped to 110.
+      expect(ctx.sendToken.mock.calls.map(call => call[1])).toEqual([110]);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("does not refund other providers just to fill the optional buffer", async () => {
+    const ctx = await setup();
+    ctx.wallet.getBalances = async () => ({ [mintUrl]: 150 });
+    const manager = ctx.manager();
+    const refund = vi.spyOn(manager, "refundApiKey");
+    vi.spyOn(manager, "getTokenBalance").mockResolvedValue(balance(0));
+    vi.spyOn(manager as any, "_postTopUp").mockResolvedValue({ success: true });
+    await manager.ensureBalance(ensure({
+      requiredSats: 100,
+      targetSats: 140,
+      minimumFraction: 0.21,
+      sizingPolicy: PROPORTIONAL_TOPUP_POLICY,
+    }));
+    expect(refund).not.toHaveBeenCalled();
+    expect(ctx.sendToken.mock.calls.map(call => call[1])).toEqual([140]);
   });
 
   it("waits for the same provider across keys without blocking independent providers and wallets", async () => {

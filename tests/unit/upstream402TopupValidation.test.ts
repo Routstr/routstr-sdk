@@ -177,14 +177,16 @@ describe("RoutstrClient 402 top-up validation", () => {
 
     expect(response.status).toBe(200);
     expect(topUp).toHaveBeenCalledOnce();
-    expect(topUp).toHaveBeenCalledWith({
+    expect(topUp).toHaveBeenCalledWith(expect.objectContaining({
       mode: "off",
       signal: expect.any(AbortSignal),
       mintUrl: MINT_URL,
       baseUrl: BASE_URL,
-      amount: 80 * 1.4,
+      // total target 100 × 1.4 = 140, minus 20 available = 120
+      amount: 120,
       token: API_KEY,
-    });
+      sizing: expect.objectContaining({ requiredSats: 100, providerKeyAvailableSats: 20 }),
+    }));
     expect(retry).toHaveBeenCalledOnce();
   });
 
@@ -249,7 +251,7 @@ describe("RoutstrClient 402 top-up validation", () => {
     });
     vi.spyOn(client as any, "_makeRequest").mockResolvedValue(Response.json({}));
     await handle402(client, JSON.stringify({ error: structuredError }));
-    expect(topUp).toHaveBeenCalledWith(expect.objectContaining({ amount: (28.989 - 21) * 1.4 }));
+    expect(topUp).toHaveBeenCalledWith(expect.objectContaining({ amount: 20 }));
   });
 
   it("retains fresh balance validation rather than trusting stale 402 available_msats", async () => {
@@ -323,14 +325,14 @@ describe("RoutstrClient 402 top-up validation", () => {
       0
     );
 
-    expect(topUp).toHaveBeenCalledWith({
+    expect(topUp).toHaveBeenCalledWith(expect.objectContaining({
       mode: "off",
       signal: expect.any(AbortSignal),
       mintUrl: MINT_URL,
       baseUrl: BASE_URL,
       amount: 7,
       token: API_KEY,
-    });
+    }));
   });
 
   it("does not top up a passed-through upstream-provider 402", async () => {

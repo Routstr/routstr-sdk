@@ -204,11 +204,11 @@ describe("402 topup sizing uses the node's available balance", () => {
 
     await handle402(client);
 
-    // available = -6.297 sat → shortfall = 106.297 → deposit 106.297 x 1.4.
-    // The old double subtraction saw -4416.933 available and deposited
-    // ~6324 sat, i.e. the hold (4410 sat) plus the real gap, with margin.
+    // available = -6.297 sat → base total target 140 → deposit 140 - (-6.297),
+    // rounded up to whole sats = 147. The old double subtraction saw
+    // -4416.933 available and deposited ~6324 sat (the hold plus the gap).
     const deposited = topUp.mock.calls[0][0].amount as number;
-    expect(deposited).toBeCloseTo(106.297 * 1.4, 4);
+    expect(deposited).toBe(147);
     expect(deposited).toBeLessThan(200);
   });
 

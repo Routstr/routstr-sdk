@@ -14,6 +14,10 @@ import { bolt11MatchesAmount, INVALID_BOLT11_AMOUNT } from "./bolt11Amount";
 import { getBalanceInSats } from "./tokenUtils";
 import { runWalletSend } from "./walletSendQueue";
 import { isProviderPrewriteError } from "../client/ProviderFetch";
+import {
+  computeTopupSizing,
+  type LightningSizingRequest,
+} from "./topupSizing";
 
 export type LightningFundingPurpose = "create" | "topup";
 
@@ -28,7 +32,14 @@ export type LightningFundingUnavailableReason =
 export interface LightningFundingOptions {
   baseUrl: string;
   purpose: LightningFundingPurpose;
-  amountSats: number;
+  /** Exact invoice amount for manual funding or legacy callers. */
+  amountSats?: number;
+  /**
+   * Automatic proportional sizing. When present, the invoice amount is sized
+   * from the chosen mint's balance minus `maxFee`; ignored by recovery, which
+   * confirms stored invoices using their own recorded amount.
+   */
+  sizing?: LightningSizingRequest;
   /** Optional cap passed through to `sendBolt11`; no default cap is invented. */
   maxFee?: number;
   /** Optional per-call provider transport (Enclava attested fetch or guarded provider fetch). */
@@ -70,6 +81,8 @@ export type LightningFundingResult =
       reason?: string;
       /** True when the invoice record was kept for a later retry/recovery. */
       recoverable?: boolean;
+      /** Internal: the adapter refused or failed before settling; another mint is safe. */
+      mintFailure?: boolean;
     }
   | {
       state: "unavailable";
@@ -168,7 +181,7 @@ export class LightningFunding {
   }
 
   private async fundInternal(options: LightningFundingOptions): Promise<LightningFundingResult> {
-    const { baseUrl, purpose, amountSats, maxFee, signal, fetcher } = options;
+    const { baseUrl, purpose, amountSats, sizing, maxFee, signal, fetcher } = options;
 
     if (signal?.aborted) {
       return this.aborted(baseUrl, purpose);
@@ -179,6 +192,14 @@ export class LightningFunding {
         baseUrl,
         purpose,
         reason: "maxFee must be a finite non-negative number",
+      };
+    }
+    if (sizing === undefined && (!Number.isFinite(amountSats) || (amountSats as number) <= 0)) {
+      return {
+        state: "failed",
+        baseUrl,
+        purpose,
+        reason: "amountSats or sizing is required",
       };
     }
 
@@ -211,51 +232,61 @@ export class LightningFunding {
       }
     }
 
-    const prepared = await this.preparePayer(baseUrl, purpose, amountSats, maxFee);
-    if ("state" in prepared) return prepared;
-    const mintUrl = prepared.mintUrl;
+    const planned = await this.planPayer(baseUrl, purpose, amountSats, maxFee, sizing, signal);
+    if ("state" in planned) return planned;
 
-    if (signal?.aborted) {
-      return this.aborted(baseUrl, purpose);
-    }
+    let lastFailure: Extract<LightningFundingResult, { state: "failed" }> | undefined;
+    for (const attempt of planned.attempts) {
+      if (signal?.aborted) return this.aborted(baseUrl, purpose);
+      let invoice: LightningInvoice;
+      try {
+        invoice = await this.payments.createInvoice({
+          baseUrl,
+          amountSats: attempt.amountSats,
+          purpose,
+          apiKey: purpose === "topup" ? stored?.key : undefined,
+          fetcher,
+        });
+      } catch (error) {
+        this.logger.warn(`LightningFunding: invoice creation failed (purpose=${purpose})`);
+        // Pre-write failures (e.g. Enclava attestation refusal) mean no byte was
+        // written; preserve the typed error so routing/refund layers can
+        // classify it instead of folding it into a generic funding failure.
+        if (isProviderPrewriteError(error)) throw error;
+        return {
+          state: "failed",
+          baseUrl,
+          purpose,
+          reason: describeError(error),
+        };
+      }
 
-    let invoice: LightningInvoice;
-    try {
-      invoice = await this.payments.createInvoice({
-        baseUrl,
-        amountSats,
+      const entry: LightningInvoiceEntry = {
+        baseUrl: normalizeBaseUrl(baseUrl),
         purpose,
-        apiKey: purpose === "topup" ? stored?.key : undefined,
+        invoiceId: invoice.invoice_id,
+        bolt11: invoice.bolt11,
+        amountSats: attempt.amountSats,
+        paymentHash: invoice.payment_hash,
+        expiresAt: invoice.expires_at,
+        createdAt: Date.now(),
+        ...(purpose === "topup" && stored?.key
+          ? { targetKeyFingerprint: keyFingerprint(stored.key) }
+          : {}),
+      };
+      const result = await this.payEntry(baseUrl, purpose, entry, {
+        mintUrl: attempt.mintUrl,
+        maxFee,
+        signal,
         fetcher,
       });
-    } catch (error) {
-      this.logger.warn(`LightningFunding: invoice creation failed (purpose=${purpose})`);
-      // Pre-write failures (e.g. Enclava attestation refusal) mean no byte was
-      // written; preserve the typed error so routing/refund layers can
-      // classify it instead of folding it into a generic funding failure.
-      if (isProviderPrewriteError(error)) throw error;
-      return {
-        state: "failed",
-        baseUrl,
-        purpose,
-        reason: describeError(error),
-      };
+      if (result.state === "failed" && result.mintFailure) {
+        lastFailure = result;
+        continue;
+      }
+      return result;
     }
-
-    const entry: LightningInvoiceEntry = {
-      baseUrl: normalizeBaseUrl(baseUrl),
-      purpose,
-      invoiceId: invoice.invoice_id,
-      bolt11: invoice.bolt11,
-      amountSats,
-      paymentHash: invoice.payment_hash,
-      expiresAt: invoice.expires_at,
-      createdAt: Date.now(),
-      ...(purpose === "topup" && stored?.key
-        ? { targetKeyFingerprint: keyFingerprint(stored.key) }
-        : {}),
-    };
-    return this.payEntry(baseUrl, purpose, entry, { mintUrl, maxFee, signal, fetcher });
+    return lastFailure ?? this.unavailable(baseUrl, purpose, "insufficient-balance");
   }
 
   /** Only a confirmed unpaid legacy record can be skipped to start new funding. */
@@ -369,15 +400,17 @@ export class LightningFunding {
       (typeof maxFee === "number" && Number.isFinite(maxFee) && maxFee >= 0);
   }
 
-  private async preparePayer(
+  private async planPayer(
     baseUrl: string,
     purpose: LightningFundingPurpose,
-    amountSats: number,
-    maxFee?: number,
-  ): Promise<{ mintUrl: string } | LightningFundingResult> {
-    const mintUrl = this.walletAdapter.getActiveMintUrl();
-    if (!mintUrl) return this.unavailable(baseUrl, purpose, "no-active-mint");
-
+    amountSats: number | undefined,
+    maxFee: number | undefined,
+    sizing: LightningSizingRequest | undefined,
+    signal?: AbortSignal,
+  ): Promise<
+    | { attempts: Array<{ mintUrl: string; amountSats: number }> }
+    | LightningFundingResult
+  > {
     let balances: Record<string, number>;
     try {
       // Read balances through the same per-wallet queue as sends: an
@@ -391,17 +424,57 @@ export class LightningFunding {
         reason: describeError(error),
       };
     }
+    if (signal?.aborted) return this.aborted(baseUrl, purpose);
     const units = this.walletAdapter.getMintUnits();
-    const availableSats = getBalanceInSats(balances[mintUrl] ?? 0, units[mintUrl]);
-    // `maxFee` is the caller's ceiling on the melt quote reserve. The reserve
-    // is unknown before quoting, so the pre-check treats it as a floor on what
-    // the wallet must hold: amount + maxFee. Lower it only by passing a lower
-    // (or no) maxFee.
-    const requiredSats = amountSats + (maxFee ?? 0);
-    if (availableSats < requiredSats) {
-      return this.unavailable(baseUrl, purpose, "insufficient-balance");
+    const active = this.walletAdapter.getActiveMintUrl();
+    const others = Object.keys(balances)
+      .filter((url) => url !== active && (balances[url] ?? 0) > 0)
+      .sort((a, b) =>
+        getBalanceInSats(balances[b] ?? 0, units[b]) -
+        getBalanceInSats(balances[a] ?? 0, units[a]));
+    const mintUrls: string[] = [];
+    if (active) mintUrls.push(active);
+    for (const url of others) if (!mintUrls.includes(url)) mintUrls.push(url);
+    if (mintUrls.length === 0) {
+      return this.unavailable(baseUrl, purpose, active ? "insufficient-balance" : "no-active-mint");
     }
-    return { mintUrl };
+
+    const feeReserve = maxFee ?? 0;
+    const attempts: Array<{ mintUrl: string; amountSats: number }> = [];
+    for (const mintUrl of mintUrls) {
+      const balanceSats = Math.floor(
+        getBalanceInSats(balances[mintUrl] ?? 0, units[mintUrl]),
+      );
+      const spendableSats = Math.max(0, balanceSats - feeReserve);
+      let depositSats: number;
+      if (sizing) {
+        const computed = computeTopupSizing({
+          requiredSats: sizing.requiredSats,
+          providerKeyAvailableSats: sizing.providerKeyAvailableSats,
+          walletSpendableSats: spendableSats,
+          policy: sizing.policy,
+        });
+        if (!computed.sufficient || computed.depositSats <= 0) continue;
+        depositSats = computed.depositSats;
+      } else {
+        depositSats = Math.ceil(amountSats as number);
+        if (spendableSats < depositSats) continue;
+      }
+      if (depositSats <= 0 || balanceSats < depositSats + feeReserve) continue;
+      attempts.push({ mintUrl, amountSats: depositSats });
+    }
+
+    if (attempts.length === 0) {
+      const hasFundedMint = mintUrls.some((url) =>
+        Math.floor(getBalanceInSats(balances[url] ?? 0, units[url])) > 0,
+      );
+      return this.unavailable(
+        baseUrl,
+        purpose,
+        active === null && !hasFundedMint ? "no-active-mint" : "insufficient-balance",
+      );
+    }
+    return { attempts };
   }
 
   private async payEntry(
@@ -494,6 +567,7 @@ export class LightningFunding {
         invoice: entryToInvoice(entry),
         reason: describeError(error),
         recoverable: false,
+        mintFailure: true,
       };
     }
 
@@ -555,6 +629,7 @@ export class LightningFunding {
       invoice: entryToInvoice(entry),
       reason: result.reason,
       recoverable: false,
+      mintFailure: true,
     };
   }
 
