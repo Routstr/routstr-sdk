@@ -36,10 +36,9 @@ wallet adapter can pay a BOLT11, it creates a provider invoice for `create` or
 `topup`, pays it once from the active mint via `WalletAdapter.sendBolt11`,
 confirms settlement with the provider (`getInvoiceStatus`, falling back to
 `recoverInvoice`), then calls `acceptPaidInvoice` or `refreshKeyBalance`. It is
-exported from the wallet and root entrypoints; nothing in the SDK funding paths
-calls it on its own yet.
+exported from the wallet and root entrypoints.
 
-- **Invoices persist in the SDK store.** `StorageAdapter` gains optional
+- **Payment recovery records persist in the SDK store.** `StorageAdapter` gains optional
   `getLightningInvoices`, `getLightningInvoicesForBaseUrl`,
   `addLightningInvoice`, `updateLightningInvoice` and `removeLightningInvoice`
   methods backed by `SdkStorageState.lightningInvoices`
@@ -53,10 +52,9 @@ calls it on its own yet.
   `unavailable` (`adapter-cannot-pay`, `no-active-mint`, `insufficient-balance`,
   `no-stored-key`, `key-already-stored`). A melt that says `paid` is confirmed
   with the provider before the key is stored or its balance refreshed; a
-  `pending` melt is never re-paid, and a fresh invoice that was never dispatched
-  is paid rather than duplicated. An expired pending melt is cleared and
-  reported `failed`; an expired never-dispatched invoice is replaced. Stale
-  duplicate records for the same purpose are pruned.
+  `pending` melt is never re-paid. A new payment always requests a new invoice
+  for the current authorized amount, even when the amount has not changed.
+  Abort before dispatch and definitive pre-melt refusal discard the invoice.
 - **Concurrency and stored keys are guarded.** Concurrent `fund()` calls for
   the same `(baseUrl, purpose)` on one coordinator share one in-flight run
   (separate instances need call-site serialization). `create` returns
@@ -74,9 +72,9 @@ calls it on its own yet.
   settling for 24 h past `expires_at`, and `settlement_pending` / `pending`
   mean the payment may still land. Only an authoritative terminal unpaid status
   retires the record, and `recoverInvoice` is tried before trusting `pending`
-  past local expiry. Fresh (never-dispatched) invoices still expire locally,
-  and a fresh `settlement_pending` is marked pending rather than melted;
-  `failed` / `cancelled` / unknown statuses are never paid.
+  past local expiry. Legacy records without a dispatch marker are never paid:
+  unpaid invoices are discarded, paid or settling invoices are reconciled even
+  after expiry, and unknown outcomes block new Lightning payments.
 - **Top-up invoices are bound to their key.** `LightningInvoiceEntry` records
   `targetKeyFingerprint`; a fresh top-up for a replaced key is dropped instead
   of melting for the new one, and a paid melt for a key that is no longer stored

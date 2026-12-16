@@ -221,10 +221,65 @@ describe("LightningFunding coordinator", () => {
     expect(storage.getLightningInvoicesForBaseUrl?.(baseUrl)).toEqual([]);
   });
 
+  describe.each(["create", "topup"] as const)("%s invoice isolation", (purpose) => {
+    it.each([1_000, 100])("never pays a stored unpaid %i sat invoice for a new 100 sat request", async (amountSats) => {
+      const { storage } = await setupStorage();
+      if (purpose === "topup") storage.setApiKey(baseUrl, "sk-existing");
+      storage.addLightningInvoice!(baseUrl, {
+        baseUrl, purpose, invoiceId: "old", bolt11: bolt11Fixture("old", amountSats),
+        amountSats, paymentHash: "hash-old", expiresAt: future, createdAt: 1,
+        targetKeyFingerprint: purpose === "topup" ? fingerprint("sk-existing") : undefined,
+      });
+      const { wallet, sendBolt11 } = setupWallet();
+      sendBolt11.mockResolvedValueOnce(pendingMelt());
+      const provider = queueFetch([pendingStatus({ amount_sats: amountSats }), invoiceFor("new")]);
+      const result = await funding(wallet, storage, provider.fetcher).fund({ baseUrl, purpose, amountSats: 100 });
+
+      expect(sendBolt11).toHaveBeenCalledOnce();
+      expect(sendBolt11).toHaveBeenCalledWith(bolt11Fixture("new"), {
+        mintUrl, maxFee: undefined, expectedAmountSats: 100,
+      });
+      expect(provider.calls[1]).toMatchObject({ method: "POST", body: { purpose, amount_sats: 100 } });
+      expect(result).toMatchObject({ state: "pending", invoice: invoiceFor("new") });
+      expect(storage.getLightningInvoicesForBaseUrl?.(baseUrl)).toMatchObject([
+        { invoiceId: "new", paymentPendingAt: expect.any(Number) },
+      ]);
+    });
+
+    it("recovers an expired legacy payment after restart without a payer", async () => {
+      const { storage, driver } = await setupStorage();
+      if (purpose === "topup") storage.setApiKey(baseUrl, "sk-existing");
+      storage.addLightningInvoice!(baseUrl, {
+        baseUrl, purpose, invoiceId: "settling", bolt11: bolt11Fixture("settling", 1_000),
+        amountSats: 1_000, paymentHash: "hash-settling", expiresAt: past, createdAt: 1,
+        targetKeyFingerprint: purpose === "topup" ? fingerprint("sk-existing") : undefined,
+      });
+      const { wallet } = setupWallet({ sendBolt11: undefined });
+      const provider = queueFetch([
+        pendingStatus({ status: "settlement_pending", amount_sats: 1_000 }),
+        paidStatus(purpose === "create" ? "sk-paid" : null, { amount_sats: 1_000 }),
+        { balance: 990_000, reserved: 0 },
+      ]);
+      const request = { baseUrl, purpose, amountSats: 100 };
+      expect(await funding(wallet, storage, provider.fetcher).fund(request)).toMatchObject({ state: "pending" });
+      const restarted = (await setupStorage(driver)).storage;
+      const coordinator = funding(wallet, restarted, provider.fetcher);
+      expect(coordinator.hasOpenPendingInvoice(baseUrl, purpose)).toBe(true);
+      expect(await coordinator.fund(request)).toMatchObject({
+        state: "funded", invoice: { invoice_id: "settling", amount_sats: 1_000 },
+      });
+      expect(restarted.getLightningInvoicesForBaseUrl?.(baseUrl)).toEqual([]);
+      expect(provider.calls.some(({ method }) => method === "POST")).toBe(false);
+    });
+  });
+
   it("retires an oversized, never-dispatched invoice from storage before melting", async () => {
     const { storage } = await setupStorage();
     const { wallet, sendBolt11 } = setupWallet();
-    const provider = queueFetch([pendingStatus()]);
+    const provider = queueFetch([
+      pendingStatus(),
+      invoiceFor("replacement", { bolt11: bolt11Fixture("invalid", 10_000) }),
+    ]);
     const bolt11 = bolt11Fixture("legacy-oversized", 10_000);
     storage.addLightningInvoice!(baseUrl, {
       baseUrl,
@@ -241,12 +296,11 @@ describe("LightningFunding coordinator", () => {
 
     expect(await coordinator.fund({ baseUrl, purpose: "create", amountSats: 100 })).toMatchObject({
       state: "failed",
-      recoverable: false,
       reason: expect.stringContaining("BOLT11"),
     });
     expect(sendBolt11).not.toHaveBeenCalled();
     expect(update).not.toHaveBeenCalled();
-    expect(provider.calls.map(({ method }) => method)).toEqual(["GET"]);
+    expect(provider.calls.map(({ method }) => method)).toEqual(["GET", "POST"]);
     expect(coordinator.hasOpenPendingInvoice(baseUrl, "create")).toBe(false);
     expect(storage.getLightningInvoicesForBaseUrl?.(baseUrl)).toEqual([]);
   });
@@ -362,6 +416,32 @@ describe("LightningFunding coordinator", () => {
     expect(result).toMatchObject({ state: "unavailable", reason: "no-stored-key" });
     expect(provider.fetcherMock).not.toHaveBeenCalled();
     expect(sendBolt11).not.toHaveBeenCalled();
+  });
+
+  it("flushes the marker before dispatch and blocks a second payment after a restart and failed lookups", async () => {
+    const { storage, driver } = await setupStorage();
+    const { wallet, sendBolt11 } = setupWallet();
+    let persisted: LightningInvoiceEntry[] | undefined;
+    sendBolt11.mockImplementationOnce(async () => {
+      persisted = (await setupStorage(driver)).storage.getLightningInvoicesForBaseUrl?.(baseUrl);
+      return { state: "pending", mintUrl };
+    });
+    const provider = queueFetch([
+      invoiceFor("ambiguous", { amount_sats: 1_000 }),
+      new Response(null, { status: 503 }),
+      new Response(null, { status: 503 }),
+    ]);
+    const request = { baseUrl, purpose: "create" as const, amountSats: 1_000 };
+    expect(await funding(wallet, storage, provider.fetcher).fund(request)).toMatchObject({ state: "pending" });
+    expect(persisted).toMatchObject([{ invoiceId: "ambiguous", paymentPendingAt: expect.any(Number) }]);
+    const restarted = (await setupStorage(driver)).storage;
+    const coordinator = funding(wallet, restarted, provider.fetcher);
+    expect(await coordinator.fund({ ...request, amountSats: 100 })).toMatchObject({
+      state: "pending", invoice: { invoice_id: "ambiguous" },
+    });
+    expect(coordinator.hasOpenPendingInvoice(baseUrl, "create")).toBe(true);
+    expect(sendBolt11).toHaveBeenCalledOnce();
+    expect(provider.calls).toHaveLength(3);
   });
 
   it("returns pending for an open invoice without creating another or re-paying", async () => {
@@ -502,7 +582,7 @@ describe("LightningFunding coordinator", () => {
     expect(storage.getLightningInvoicesForBaseUrl?.(baseUrl)).toEqual([]);
   });
 
-  it("clears paymentPendingAt when sendBolt11 throws, retaining the invoice for the next attempt", async () => {
+  it("discards the invoice after a pre-melt refusal and pays a different invoice next time", async () => {
     const storage = (await setupStorage()).storage;
     const { wallet, sendBolt11 } = setupWallet();
     sendBolt11
@@ -510,9 +590,7 @@ describe("LightningFunding coordinator", () => {
       .mockResolvedValueOnce(paidMelt());
     const provider = queueFetch([
       invoiceFor("inv-throw"),
-      // Fresh record status check on the next fund call.
-      pendingStatus(),
-      // Confirmation after the paid melt on the next fund call.
+      invoiceFor("inv-after-throw"),
       paidStatus("sk-after-throw"),
       { balance: 80_000, reserved: 0 },
     ]);
@@ -526,12 +604,9 @@ describe("LightningFunding coordinator", () => {
     expect(first).toMatchObject({
       state: "failed",
       reason: "No trusted mint available for Lightning payment",
-      recoverable: true,
+      recoverable: false,
     });
-    const retained = storage.getLightningInvoicesForBaseUrl?.(baseUrl);
-    expect(retained).toHaveLength(1);
-    expect(retained?.[0]?.invoiceId).toBe("inv-throw");
-    expect(retained?.[0]?.paymentPendingAt).toBeUndefined();
+    expect(storage.getLightningInvoicesForBaseUrl?.(baseUrl)).toEqual([]);
 
     const second = await fundingCoordinator.fund({
       baseUrl,
@@ -541,16 +616,16 @@ describe("LightningFunding coordinator", () => {
 
     expect(second).toMatchObject({
       state: "funded",
-      invoice: invoiceFor("inv-throw"),
+      invoice: invoiceFor("inv-after-throw"),
       payment: paidMelt(),
     });
     expect(sendBolt11).toHaveBeenCalledTimes(2);
-    expect(sendBolt11).toHaveBeenNthCalledWith(2, bolt11Fixture("inv-throw"), {
+    expect(sendBolt11).toHaveBeenNthCalledWith(2, bolt11Fixture("inv-after-throw"), {
       mintUrl,
       maxFee: undefined,
       expectedAmountSats: 100,
     });
-    expect(provider.calls.filter((call) => call.url.endsWith("/v2/lightning/invoice"))).toHaveLength(1);
+    expect(provider.calls.filter((call) => call.url.endsWith("/v2/lightning/invoice"))).toHaveLength(2);
     expect(storage.getLightningInvoicesForBaseUrl?.(baseUrl)).toEqual([]);
   });
 
@@ -737,7 +812,7 @@ describe("LightningFunding coordinator", () => {
     expect(storage.getLightningInvoicesForBaseUrl?.(baseUrl)).toEqual([]);
   });
 
-  it("marks a fresh settlement_pending invoice as pending instead of melting it", async () => {
+  it.each(["paid", "settlement_pending"])("marks a legacy %s invoice pending when settlement is incomplete", async (status) => {
     const storage = (await setupStorage()).storage;
     storage.addLightningInvoice!(baseUrl, {
       baseUrl,
@@ -751,7 +826,7 @@ describe("LightningFunding coordinator", () => {
     });
     const { wallet, sendBolt11 } = setupWallet();
     const provider = queueFetch([
-      pendingStatus({ status: "settlement_pending" }),
+      status === "paid" ? paidStatus(null) : pendingStatus({ status }),
     ]);
     const result = await funding(wallet, storage, provider.fetcher).fund({
       baseUrl,
@@ -759,7 +834,7 @@ describe("LightningFunding coordinator", () => {
       amountSats: 100,
     });
 
-    expect(result).toMatchObject({ state: "pending" });
+    expect(result).toMatchObject(status === "paid" ? { state: "failed", recoverable: true } : { state: "pending" });
     expect(sendBolt11).not.toHaveBeenCalled();
     expect(storage.getLightningInvoicesForBaseUrl?.(baseUrl)).toMatchObject([
       { invoiceId: "inv-settlement_pending", paymentPendingAt: expect.any(Number) },
@@ -994,49 +1069,48 @@ describe("LightningFunding coordinator", () => {
 
     expect(result).toMatchObject({
       state: "failed",
-      invoice: invoiceFor("inv-fresh-abort", { bolt11: "lnbc-fresh-abort", payment_hash: "hash-fresh-abort" }),
-      recoverable: true,
+      reason: expect.stringContaining("Aborted"),
     });
-    expect(result.state === "failed" && result.reason).toContain("Aborted");
     expect(sendBolt11).not.toHaveBeenCalled();
-    expect(storage.getLightningInvoicesForBaseUrl?.(baseUrl)).toMatchObject([
-      { invoiceId: "inv-fresh-abort" },
-    ]);
-    expect(storage.getLightningInvoicesForBaseUrl?.(baseUrl)?.[0]?.paymentPendingAt).toBeUndefined();
+    expect(storage.getLightningInvoicesForBaseUrl?.(baseUrl)).toEqual([]);
   });
 
-  it("keeps a newly created invoice un-dispatched when aborted during invoice creation", async () => {
-    const storage = (await setupStorage()).storage;
+  it.each(["creation", "flush", "flush failure"])("discards the unsent top-up after cancellation or failure during %s", async (stage) => {
+    const { storage, driver } = await setupStorage();
+    storage.setApiKey(baseUrl, "sk-existing");
     const { wallet, sendBolt11 } = setupWallet();
     const controller = new AbortController();
     const provider = queueFetch([
       () => {
-        controller.abort();
-        return new Response(JSON.stringify(invoiceFor("inv-create-abort")), { status: 200 });
+        if (stage === "creation") controller.abort();
+        return new Response(JSON.stringify(invoiceFor("aborted")));
       },
+      invoiceFor("retry"),
     ]);
-
-    const result = await funding(wallet, storage, provider.fetcher).fund({
-      baseUrl,
-      purpose: "create",
-      amountSats: 100,
-      signal: controller.signal,
-    });
-
+    const flush = storage.flush!;
+    if (stage !== "creation") {
+      vi.spyOn(storage, "flush").mockImplementationOnce(async () => {
+        await flush();
+        if (stage === "flush failure") throw new Error("quota");
+        controller.abort();
+      });
+    }
+    const request = { baseUrl, purpose: "topup" as const, amountSats: 100 };
+    const result = await funding(wallet, storage, provider.fetcher).fund({ ...request, signal: controller.signal });
     expect(result).toMatchObject({
       state: "failed",
-      invoice: invoiceFor("inv-create-abort"),
-      recoverable: true,
+      reason: expect.stringContaining(stage === "flush failure" ? "persist" : "Aborted"),
     });
-    expect(result.state === "failed" && result.reason).toContain("Aborted");
     expect(sendBolt11).not.toHaveBeenCalled();
-    expect(provider.calls.filter((call) => call.url.endsWith("/v2/lightning/invoice"))).toHaveLength(1);
-    const retained = storage.getLightningInvoicesForBaseUrl?.(baseUrl);
-    expect(retained).toMatchObject([{ invoiceId: "inv-create-abort" }]);
-    expect(retained?.[0]?.paymentPendingAt).toBeUndefined();
+    const restarted = (await setupStorage(driver)).storage;
+    expect(restarted.getLightningInvoicesForBaseUrl?.(baseUrl)).toEqual([]);
+    sendBolt11.mockResolvedValueOnce(pendingMelt());
+    expect(await funding(wallet, restarted, provider.fetcher).fund(request)).toMatchObject({ state: "pending" });
+    expect(sendBolt11).toHaveBeenCalledOnce();
+    expect(sendBolt11).toHaveBeenCalledWith(bolt11Fixture("retry"), expect.objectContaining({ expectedAmountSats: 100 }));
   });
 
-  it("prunes stale fresh duplicates when an unresolved melt is open", async () => {
+  it("prioritizes an unresolved melt without discarding unchecked legacy records", async () => {
     const storage = (await setupStorage()).storage;
     storage.addLightningInvoice!(baseUrl, {
       baseUrl,
@@ -1078,6 +1152,7 @@ describe("LightningFunding coordinator", () => {
     expect(sendBolt11).not.toHaveBeenCalled();
     expect(storage.getLightningInvoicesForBaseUrl?.(baseUrl)).toMatchObject([
       { invoiceId: "inv-pending-melt" },
+      { invoiceId: "inv-stale-fresh" },
     ]);
   });
 
@@ -1123,7 +1198,7 @@ describe("LightningFunding coordinator", () => {
       targetKeyFingerprint: fingerprint("sk-old"),
     });
     const { wallet, sendBolt11 } = setupWallet();
-    const provider = queueFetch();
+    const provider = queueFetch([pendingStatus()]);
     const result = await funding(wallet, storage, provider.fetcher).fund({
       baseUrl,
       purpose: "topup",
@@ -1191,6 +1266,7 @@ describe("LightningFunding coordinator", () => {
     });
     const { wallet, sendBolt11 } = setupWallet();
     const provider = queueFetch([
+      pendingStatus(),
       invoiceFor("inv-new"),
       paidStatus(null),
       { balance: 100_000, reserved: 0 },
