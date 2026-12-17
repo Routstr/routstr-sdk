@@ -823,7 +823,14 @@ export class RoutstrClient {
   }
 
   protected providerFetch(baseUrl: string, mode: EnclavaMode): ProviderFetch {
-    return mode === "off" || !this.transport ? ambientProviderFetch(baseUrl) : this.transport.fetch(new URL(baseUrl).origin, mode);
+    if (mode === "off" || !this.transport) return ambientProviderFetch(baseUrl);
+    const origin = new URL(baseUrl).origin;
+    // Wallet and recovery traffic (balance reads, top-ups, refunds, Lightning)
+    // uses the recovery dispatch where the transport offers one: in `auto` it
+    // appraises a claiming origin without requiring a review label.
+    return this.transport.fetchWallet
+      ? this.transport.fetchWallet(origin, mode)
+      : this.transport.fetch(origin, mode);
   }
 
   /**

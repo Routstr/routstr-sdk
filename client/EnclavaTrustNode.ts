@@ -247,10 +247,13 @@ export function createEnclavaTransport({ pins = [], modelManager, discoveryAdapt
   }
   const admissionFor = (mode: EnclavaMode): EnclavaAdmissionPolicy =>
     mode === "required" ? "attested" : "reviewed";
-  const entryFor = (baseUrl: string, mode: EnclavaMode) => {
-    const origin = originFor(baseUrl);
-    return origin === undefined ? undefined : entryForOrigin(origin, admissionFor(mode));
-  };
+  /**
+   * Wallet and recovery operations never require a review label. In `auto` mode
+   * routing keeps the review gate, but a claimed origin's wallet traffic is
+   * admitted by its signed listing and live appraisal like `required` mode: an
+   * existing balance must stay recoverable without an operator review.
+   */
+  const walletAdmission = (): EnclavaAdmissionPolicy => "attested";
   /** Does this origin publish a listing claiming the enclave scheme? */
   const claimed = (origin: string): boolean => {
     if (overrides.has(origin)) return true;
@@ -268,6 +271,27 @@ export function createEnclavaTransport({ pins = [], modelManager, discoveryAdapt
    */
   const covers = (origin: string | undefined): origin is string =>
     origin !== undefined && (overrides.size > 0 ? overrides.has(origin) : claimed(origin));
+  const dispatch = (baseUrl: string, mode: EnclavaMode, policy: EnclavaAdmissionPolicy): ProviderFetch => {
+    if (!usesPins(mode)) return ambientProviderFetch(baseUrl);
+    const origin = originFor(baseUrl);
+    const covered = covers(origin);
+    const entry = covered ? entryForOrigin(origin, policy) : undefined;
+    if (entry) return entry.fetch;
+    // Uncovered. A *claiming* origin that this transport does not cover (a pin
+    // list that excludes it, an attestable-origin mismatch) must never fall
+    // back to plain HTTPS: the node advertises an enclave, so the only honest
+    // answers are "attested" or "refused". Wallet and refund calls dispatch
+    // through here without the routing guard, so this is the last place that
+    // can keep a claimant attested.
+    if (claimed(origin ?? "") && mode === "required") {
+      return refuseDispatch(`No attested transport covers ${baseUrl} under required mode`);
+    }
+    // An ordinary origin is not an enclave. `auto` routes it normally, and so
+    // do wallet and refund operations in every mode: the mode governs which
+    // nodes may serve inference, not whether an existing balance can be
+    // recovered from a node that does not attest.
+    return ambientProviderFetch(baseUrl);
+  };
   return {
     /**
      * Coverage, not configuration: every origin that publishes an enclave claim
@@ -282,25 +306,10 @@ export function createEnclavaTransport({ pins = [], modelManager, discoveryAdapt
     isPinned: baseUrl => covers(originFor(baseUrl)),
     requiresAttestation: (baseUrl, mode) => usesPins(mode) && covers(originFor(baseUrl)),
     fetch(baseUrl, mode) {
-      if (!usesPins(mode)) return ambientProviderFetch(baseUrl);
-      const origin = originFor(baseUrl);
-      const covered = covers(origin);
-      const entry = covered ? entryForOrigin(origin, admissionFor(mode)) : undefined;
-      if (entry) return entry.fetch;
-      // Uncovered. A *claiming* origin that this transport does not cover (a pin
-      // list that excludes it, an attestable-origin mismatch) must never fall
-      // back to plain HTTPS: the node advertises an enclave, so the only honest
-      // answers are "attested" or "refused". Wallet and refund calls dispatch
-      // through here without the routing guard, so this is the last place that
-      // can keep a claimant attested.
-      if (claimed(origin ?? "") && mode === "required") {
-        return refuseDispatch(`No attested transport covers ${baseUrl} under required mode`);
-      }
-      // An ordinary origin is not an enclave. `auto` routes it normally, and so
-      // do wallet and refund operations in every mode: the mode governs which
-      // nodes may serve inference, not whether an existing balance can be
-      // recovered from a node that does not attest.
-      return ambientProviderFetch(baseUrl);
+      return dispatch(baseUrl, mode, admissionFor(mode));
+    },
+    fetchWallet(baseUrl, mode) {
+      return dispatch(baseUrl, mode, walletAdmission());
     },
     async assertReady(baseUrl, mode, signal) {
       if (!usesPins(mode)) return;

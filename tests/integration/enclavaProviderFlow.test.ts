@@ -233,6 +233,25 @@ it("exchanges a bootstrap token, routes inference, and tops up on appraised HTTP
   expect(t.ambient).not.toHaveBeenCalled();
 });
 
+it("auto keeps the review gate for routing but refunds an unreviewed claiming node", async () => {
+  const t = await setup(undefined, undefined, 0, { reviewless: true, unpinned: true });
+  t.client.setEnclavaMode("auto");
+  // The listing has no review label. Wallet recovery must still appraise the
+  // claimed origin rather than require a review before returning the balance.
+  await expect(t.client.getBalanceManager().refundApiKey({
+    baseUrl: t.baseUrl, mintUrl, apiKey: canonicalKey, forceRefund: true,
+  })).resolves.toMatchObject({ success: true, refundedAmount: 7000, requestId: "loopback-id" });
+  expect(t.paid.at(-1)).toMatchObject({ path: "/v1/wallet/refund", auth: `Bearer ${canonicalKey}` });
+  expect(t.appraised).toHaveLength(1);
+  expect(t.ambient).not.toHaveBeenCalled();
+
+  // Inference routing still keeps the review gate in `auto`: the unreviewed
+  // claiming node is refused rather than downgraded to plain HTTPS.
+  const error = await t.route().catch(cause => cause);
+  expect(error).toMatchObject({ code: "ENCLAVA_IDENTITY_UNAVAILABLE" });
+  expect(t.ambient).not.toHaveBeenCalled();
+});
+
 it("receives a refund through the appraised wallet transport and removes the refunded key", async () => {
   const t = await setup(undefined, undefined, 0);
   const response = await t.route();

@@ -25,6 +25,16 @@ export interface EnclavaTransport {
    */
   requiresAttestation?(origin: string, mode: EnclavaMode): boolean;
   fetch(origin: string, mode: EnclavaMode): ProviderFetch;
+  /**
+   * Dispatch for wallet and recovery traffic (balance reads, top-ups, refunds,
+   * Lightning funding). Optional: when absent callers fall back to `fetch`.
+   *
+   * A claiming origin is still attested in `auto` and `required`, but its
+   * signed listing and live appraisal decide admission: a missing review label
+   * must not strand an existing balance. Review labels govern which nodes may
+   * be routed to, not whether money can be recovered.
+   */
+  fetchWallet?(origin: string, mode: EnclavaMode): ProviderFetch;
   assertReady(origin: string, mode: EnclavaMode, signal?: AbortSignal): Promise<void>;
   prime(force: boolean): Promise<Map<string, PromiseSettledResult<void>>>;
 }
