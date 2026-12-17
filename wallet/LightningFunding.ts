@@ -34,6 +34,8 @@ export type LightningFundingUnavailableReason =
 export interface LightningFundingOptions {
   baseUrl: string;
   purpose: LightningFundingPurpose;
+  /** Reconcile existing invoices only; never start a fresh payment. */
+  recoveryOnly?: boolean;
   /** Exact invoice amount for manual funding or legacy callers. */
   amountSats?: number;
   /**
@@ -48,6 +50,13 @@ export interface LightningFundingOptions {
    * of a flat cap.
    */
   maxFee?: number;
+  /**
+   * Mint the melt must be paid from. Absent keeps the historical behaviour of
+   * using the wallet's active mint. A pinned mint that cannot cover the invoice
+   * plus `maxFee` is refused before any invoice is created, so a caller holding
+   * a plan can fall back to its next leg without paying twice.
+   */
+  mintUrl?: string;
   /** Optional per-call provider transport (Enclava attested fetch or guarded provider fetch). */
   fetcher?: LightningFetcher;
   /**
@@ -219,6 +228,9 @@ export class LightningFunding {
       if (signal?.aborted) return this.aborted(baseUrl, purpose);
     }
 
+    if (options.recoveryOnly) {
+      return { state: "failed", baseUrl, purpose, reason: "No open Lightning invoice" };
+    }
     // Recovery requires provider HTTP only, even after switching wallets.
     if (!this.walletAdapter.sendBolt11) {
       return this.unavailable(baseUrl, purpose, "adapter-cannot-pay");
@@ -236,7 +248,7 @@ export class LightningFunding {
       }
     }
 
-    const planned = await this.planPayer(baseUrl, purpose, amountSats, maxFee, sizing, signal);
+    const planned = await this.planPayer(baseUrl, purpose, amountSats, maxFee, sizing, signal, options.mintUrl);
     if ("state" in planned) return planned;
 
     let lastFailure: Extract<LightningFundingResult, { state: "failed" }> | undefined;
@@ -411,6 +423,7 @@ export class LightningFunding {
     maxFee: number | undefined,
     sizing: LightningSizingRequest | undefined,
     signal?: AbortSignal,
+    pinnedMintUrl?: string,
   ): Promise<
     | { attempts: Array<{ mintUrl: string; amountSats: number; maxFee?: number }> }
     | LightningFundingResult
@@ -444,7 +457,8 @@ export class LightningFunding {
     }
 
     const attempts: Array<{ mintUrl: string; amountSats: number; maxFee?: number }> = [];
-    for (const mintUrl of mintUrls) {
+    for (const mintUrl of pinnedMintUrl ? [pinnedMintUrl] : mintUrls) {
+      if (sizing?.excludeMints?.includes(mintUrl)) continue;
       const balanceSats = Math.floor(
         getBalanceInSats(balances[mintUrl] ?? 0, units[mintUrl]),
       );
@@ -456,11 +470,12 @@ export class LightningFunding {
         const computed = computeTopupSizing({
           requiredSats: sizing.requiredSats,
           providerKeyAvailableSats: sizing.providerKeyAvailableSats,
-          walletSpendableSats: maxInvoiceSats,
+          walletSpendableSats: sizing.walletSpendableSats ?? maxInvoiceSats,
           policy: sizing.policy,
         });
         if (!computed.sufficient || computed.depositSats <= 0) continue;
-        const depositSats = computed.depositSats;
+        const depositSats = Math.min(maxInvoiceSats, computed.depositSats);
+        if (depositSats < Math.max(computed.neededDepositSats, sizing.policy.minimumDeposit)) continue;
         const feeReserve = maxFee ?? lightningFeeReserveSats(depositSats);
         if (balanceSats < depositSats + feeReserve) continue;
         attempts.push({ mintUrl, amountSats: depositSats, maxFee: feeReserve });

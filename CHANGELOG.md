@@ -124,6 +124,43 @@ satisfies the interface; absence means the funding fallback does not exist
 there. Nothing in the SDK calls it yet, so current Cashu routing and top-up
 behavior is unchanged.
 
+### One provider key can be funded from several mints
+
+Automatic funding no longer gives up when no single mint holds enough sats.
+`BalanceManager.planProviderFunding` snapshots the wallet and decides which
+deposits fund the request; `plannedTopUp` executes them in order.
+
+- **Combined sizing.** The 20% budget counts each eligible mint once, net of
+  Lightning reserves, retaining the 1.4× floor and 3× cap on the preferred
+  provider balance. Only split for a request shortfall, never for a buffer.
+- **Rails combine.** Accepted mints are spent as Cashu first (no melt fee); the
+  remainder is melted over Lightning from whatever mint can pay it, one pinned
+  invoice per leg. Two mints that each hold part of the request now fund it as
+  Cashu + Cashu, Cashu + Lightning, or Lightning + Lightning.
+- **Pinned, and confirmed between legs.** Each leg is pinned to its mint
+  (`pinnedMintUrl` on `topUp`/`createProviderToken`, `mintUrl` on
+  `LightningFunding.fund`) so a stale snapshot cannot spend a mint the plan
+  budgeted elsewhere. After every leg the provider's actual credit is read back
+  before the next deposit, and a failing leg stops the run while keeping the
+  credit already earned (`creditedSats` / `partial` on `TopUpResult`).
+- **Fees are preflighted.** A configured
+  `RoutstrClientConfig.lightningMaxFeeSats` is reserved on each paying mint and
+  dispatched as `sendBolt11`'s `maxFee`, and it reaches every automatic melt —
+  planned legs as well as the initial and fallback unpinned calls on create and
+  top-up — so no automatic path can bypass the cap. Omitting it reserves
+  3% of each invoice rounded up, with a minimum of 2 sats; an
+  explicit `0` stays a real cap. A melt that leaves an open invoice stops
+  funding (`lightningPending`), as before.
+- **One source for the requirement beats a split.** When no mint can carry the
+  preferred total, a single deposit that covers the sats the request actually
+  needs wins over two smaller ones (Cashu first, then one melt). Splitting is
+  the last resort.
+- **The canonical key is promoted first.** A bootstrap Cashu credential cannot
+  claim a melt, so the provider's `sk-` key is swapped in before the first
+  Lightning leg, carrying an unresolved refund marker across the swap.
+- Manual `topUp` remains additive and unsplit; the planning fields are only set
+  by the automatic paths.
+
 ## 0.6.3
 
 ### `required` means "prove it"; `exclude` is gone

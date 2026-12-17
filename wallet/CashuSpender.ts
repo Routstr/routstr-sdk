@@ -37,6 +37,13 @@ export interface SpendOptions {
   /** The mint URL to send from (can be overridden if insufficient balance) */
   mintUrl: string;
 
+  /**
+   * Pin the deposit to this mint instead of letting candidate selection pick
+   * one. A multi-mint plan budgets each leg by mint, so spending from another
+   * one would spend sats the plan promised elsewhere.
+   */
+  pinnedMintUrl?: string;
+
   /** The amount to spend in sats */
   amount: number;
 
@@ -348,6 +355,7 @@ export class CashuSpender {
       rateLimitedMints = [],
       retryCount = 0,
       signal,
+      pinnedMintUrl,
     } = options;
 
     this._isBusy = true;
@@ -361,6 +369,8 @@ export class CashuSpender {
         p2pkPubkey,
         excludeMints,
         rateLimitedMints,
+        pinnedMintUrl,
+        refundTimedOut: options.refundTimedOut,
         retryCount,
         signal,
       });
@@ -431,6 +441,7 @@ export class CashuSpender {
       excludeMints,
       retryCount,
       signal,
+      pinnedMintUrl,
     } = options;
 
     this._log(
@@ -489,6 +500,7 @@ export class CashuSpender {
         p2pkPubkey,
         excludeMints,
         rateLimitedMints: options.rateLimitedMints,
+        pinnedMintUrl,
         retryCount,
         signal,
       };
@@ -564,13 +576,13 @@ export class CashuSpender {
     } else {
       try {
         token = await this.walletAdapter.sendToken(
-          mintUrl,
+          pinnedMintUrl ?? mintUrl,
           adjustedAmount,
           p2pkPubkey,
           undefined,
           signal
         );
-        selectedMintUrl = mintUrl;
+        selectedMintUrl = pinnedMintUrl ?? mintUrl;
       } catch (error) {
         const errorMsg = error instanceof Error ? error.message : String(error);
         return {
