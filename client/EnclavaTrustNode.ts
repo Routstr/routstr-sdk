@@ -59,14 +59,16 @@ export type EnclavaPinIdentityCheck =
       reason: string };
 
 /**
- * Check that an origin has a stored, review-admitted signed listing with a
- * valid `enclava-node-v1` claim. This is not release verification: which
- * release applies depends on the proof's image digest and SNP measurement, so
- * it is resolved and enforced at the first request. No I/O or appraisal here.
+ * Check that an origin has a stored, admitted signed listing with a valid
+ * `enclava-node-v1` claim. Admission is by the signed claim, not by a review
+ * label, so this asks the `attested` policy the transport uses. This is not
+ * release verification: which release applies depends on the proof's image
+ * digest and SNP measurement, so it is resolved and enforced at the first
+ * request. No I/O or appraisal here.
  */
 export function checkEnclavaPinListing(
   modelManager: ModelManager, origin: string, releasePubkey: string,
-  policy: EnclavaAdmissionPolicy = "reviewed",
+  policy: EnclavaAdmissionPolicy = "attested",
 ): EnclavaPinIdentityCheck {
   try {
     return { ok: true, origin, listingId: readListing(modelManager, origin, releasePubkey, policy).announcementId };
@@ -147,11 +149,17 @@ export function createEnclavaTransport({ pins = [], modelManager, discoveryAdapt
   const proofHolds: ProofHolds = new Map();
   const defaultAppraiser = appraiser ?? createBundledEnclavaAppraiser();
   /**
-   * Entries are per origin *and* admission policy: the same origin is read
-   * under the review gate in `auto` and under the claim gate in `required`, and
-   * caching one under the other would let a mode switch reuse the wrong set.
+   * The one admission policy for an enclave origin, in every active mode.
+   *
+   * Review labels decide whether a node belongs in the ordinary provider list;
+   * an origin that publishes an enclave claim is admitted by its signed listing
+   * and its live appraisal instead. A missing review label is not a refusal in
+   * `auto` or `required`, so neither wallet traffic nor inference can be
+   * stranded on a node that proves itself.
    */
-  const providers = new Map<string, Map<EnclavaAdmissionPolicy, EnclavaEntry>>();
+  const ADMISSION: EnclavaAdmissionPolicy = "attested";
+  /** One entry per origin: admission no longer varies by mode. */
+  const providers = new Map<string, EnclavaEntry>();
   const overrides = new Map<string, EnclavaProviderPin>();
   // Cold priming is once per origin per transport, tracked here rather than
   // inferred from the store. Inferring it from "the signer has some release"
@@ -188,8 +196,8 @@ export function createEnclavaTransport({ pins = [], modelManager, discoveryAdapt
       modelManager.trackEnclavaOrigin(origin);
     }
   }
-  const build = (origin: string, policy: EnclavaAdmissionPolicy): EnclavaEntry => {
-    const readListingForOrigin = () => readListing(modelManager, origin, signer, policy);
+  const build = (origin: string): EnclavaEntry => {
+    const readListingForOrigin = () => readListing(modelManager, origin, signer, ADMISSION);
     const override = overrides.get(origin);
     return {
       fetch: createOriginFetch({
@@ -203,13 +211,13 @@ export function createEnclavaTransport({ pins = [], modelManager, discoveryAdapt
         // pin carries transport budgets, never the listing a node is admitted
         // by. An override here could substitute candidates for what discovery
         // policy actually admitted.
-        resolveIdentity: () => modelManager.readEnclavaIdentity(origin, signer, policy),
-        resolveIdentities: () => modelManager.readEnclavaCandidates(origin, signer, policy)
+        resolveIdentity: () => modelManager.readEnclavaIdentity(origin, signer, ADMISSION),
+        resolveIdentities: () => modelManager.readEnclavaCandidates(origin, signer, ADMISSION)
           .map(candidate => ({ announcement: candidate.announcement, releases: candidate.releases })),
       }, proofHolds),
       async prime(forceRefresh) {
         try {
-          await modelManager.primeEnclavaIdentity(origin, signer, forceRefresh, policy);
+          await modelManager.primeEnclavaIdentity(origin, signer, forceRefresh, ADMISSION);
         } catch (cause) {
           // Same mapping as a read miss, so callers see one vocabulary whether
           // the failure happened while loading or after.
@@ -228,29 +236,18 @@ export function createEnclavaTransport({ pins = [], modelManager, discoveryAdapt
   };
   for (const origin of overrides.keys()) modelManager.trackEnclavaOrigin(origin);
   /** An origin with no override is covered when nothing was configured at all. */
-  const entryForOrigin = (origin: string, policy: EnclavaAdmissionPolicy): EnclavaEntry | undefined => {
-    const byPolicy = providers.get(origin) ?? new Map<EnclavaAdmissionPolicy, EnclavaEntry>();
-    const existing = byPolicy.get(policy);
+  const entryForOrigin = (origin: string): EnclavaEntry | undefined => {
+    const existing = providers.get(origin);
     if (existing) return existing;
     if (overrides.size > 0 && !overrides.has(origin)) return undefined;
-    const built = build(origin, policy);
-    byPolicy.set(policy, built);
-    providers.set(origin, byPolicy);
+    const built = build(origin);
+    providers.set(origin, built);
     return built;
   };
 
   // A configured origin is covered before it is ever contacted: priming and a
   // readiness check must be able to reach it without a request first.
-  for (const origin of overrides.keys()) {
-    entryForOrigin(origin, "reviewed");
-    entryForOrigin(origin, "attested");
-  }
-  const admissionFor = (mode: EnclavaMode): EnclavaAdmissionPolicy =>
-    mode === "required" ? "attested" : "reviewed";
-  const entryFor = (baseUrl: string, mode: EnclavaMode) => {
-    const origin = originFor(baseUrl);
-    return origin === undefined ? undefined : entryForOrigin(origin, admissionFor(mode));
-  };
+  for (const origin of overrides.keys()) entryForOrigin(origin);
   /** Does this origin publish a listing claiming the enclave scheme? */
   const claimed = (origin: string): boolean => {
     if (overrides.has(origin)) return true;
@@ -285,7 +282,7 @@ export function createEnclavaTransport({ pins = [], modelManager, discoveryAdapt
       if (!usesPins(mode)) return ambientProviderFetch(baseUrl);
       const origin = originFor(baseUrl);
       const covered = covers(origin);
-      const entry = covered ? entryForOrigin(origin, admissionFor(mode)) : undefined;
+      const entry = covered ? entryForOrigin(origin) : undefined;
       if (entry) return entry.fetch;
       // Uncovered. A *claiming* origin that this transport does not cover (a pin
       // list that excludes it, an attestable-origin mismatch) must never fall
@@ -313,7 +310,7 @@ export function createEnclavaTransport({ pins = [], modelManager, discoveryAdapt
         if (mode === "auto") return;
         throw new ProviderPrewriteError("No TEE provider discovered for this request");
       }
-      const entry = entryForOrigin(origin, admissionFor(mode));
+      const entry = entryForOrigin(origin);
       if (!entry || !isRegistered(origin)) {
         throw new ProviderPrewriteError("No TEE provider discovered for this request");
       }
@@ -352,10 +349,8 @@ export function createEnclavaTransport({ pins = [], modelManager, discoveryAdapt
       // the client may never contact. Primed entries are exactly the origins
       // this client already contacted (or pinned explicitly).
       const entries = [...providers.entries()];
-      // One result per origin: both policies prime the same relay evidence, so
-      // the map is keyed by origin and reports the first entry's outcome.
-      const results = await Promise.allSettled(entries.map(([, byPolicy]) =>
-        [...byPolicy.values()][0]!.prime(forceRefresh)));
+      const results = await Promise.allSettled(entries.map(([, entry]) =>
+        entry.prime(forceRefresh)));
       // A successful prime here *is* the cold prime for that origin, so the
       // first request after it must not repeat the relay work.
       results.forEach((result, index) => {

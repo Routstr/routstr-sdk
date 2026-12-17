@@ -83,9 +83,12 @@ export const DEFAULT_ENABLED_REVIEW_LABELS = [
  * How an Enclava listing earns admission to the candidate set.
  *
  * - `attested`: a valid signed claim is enough; the live appraisal decides.
+ *   The enclave transport (`auto` and `required` modes) always reads this
+ *   policy: a missing review label never refuses an origin that publishes a
+ *   claim.
  * - `reviewed`: a positive review label (or an explicit manual enable) is also
- *   required. This is the default, so nothing outside `required` mode starts
- *   treating an unreviewed claim as usable.
+ *   required. This stays the default of the manager's read methods for callers
+ *   that want the review-gated view; the transport does not use it.
  */
 export type EnclavaAdmissionPolicy = "attested" | "reviewed";
 
