@@ -169,7 +169,7 @@ describe("RoutstrClient proactive (pre-request) topup", () => {
       signal: expect.any(AbortSignal),
       mintUrl: MINT_URL,
       baseUrl: BASE_URL,
-      amount: 120,
+      amount: 80,
       token: API_KEY,
       sizing: expect.objectContaining({ requiredSats: 100, providerKeyAvailableSats: 20 }),
     }));

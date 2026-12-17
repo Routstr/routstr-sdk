@@ -512,6 +512,35 @@ describe("LightningFunding coordinator", () => {
     expect(provider.calls.filter((call) => call.url.endsWith("/v2/lightning/invoice"))).toHaveLength(2);
   });
 
+  it("scales the fee reserve cap for larger sized invoices", async () => {
+    const storage = (await setupStorage()).storage;
+    const { wallet, sendBolt11 } = setupWallet({
+      getBalances: async () => ({ [mintUrl]: 10_000 }),
+    });
+    const provider = queueFetch([
+      invoiceFor("inv-large", { amount_sats: 1500 }),
+      paidStatus("sk-large", { amount_sats: 1500 }),
+      { balance: 1_500_000, reserved: 0 },
+    ]);
+
+    const result = await funding(wallet, storage, provider.fetcher).fund({
+      baseUrl,
+      purpose: "create",
+      sizing: {
+        requiredSats: 500,
+        providerKeyAvailableSats: 0,
+        policy: PROPORTIONAL_TOPUP_POLICY,
+      },
+    });
+
+    expect(result).toMatchObject({ state: "funded", invoice: invoiceFor("inv-large", { amount_sats: 1500 }) });
+    expect(sendBolt11).toHaveBeenCalledWith(bolt11Fixture("inv-large", 1500), {
+      mintUrl,
+      maxFee: 45,
+      expectedAmountSats: 1500,
+    });
+  });
+
   it("does not try another mint after a pending melt", async () => {
     const otherMint = "https://mint-b.example/";
     const storage = (await setupStorage()).storage;

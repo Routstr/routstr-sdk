@@ -170,6 +170,13 @@ describe("automatic ensure-balance funding", () => {
     };
     ctx.storage.setApiKey(other, "key-old");
     ctx.storage.updateApiKeyBalance(other, 60);
+    const originalGetApiKey = ctx.storage.getApiKey.bind(ctx.storage);
+    vi.spyOn(ctx.storage, "getApiKey").mockImplementation((url) => {
+      const entry = originalGetApiKey(url);
+      return url === other && entry
+        ? { ...entry, lastUsed: Date.now() - 120_000 }
+        : entry;
+    });
     const manager = ctx.manager();
     vi.spyOn(manager, "getTokenBalance").mockResolvedValue(balance(0));
     vi.spyOn(manager as any, "_postTopUp").mockResolvedValue({ success: true });
@@ -197,6 +204,66 @@ describe("automatic ensure-balance funding", () => {
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+
+  it("does not force-refund other providers when a rate-limited mint already covers the request", async () => {
+    const ctx = await setup();
+    const other = "https://other-provider.invalid/";
+    ctx.wallet.getBalances = async () => ({ [mintUrl]: 130 });
+    ctx.storage.setApiKey(other, "key-old");
+    ctx.storage.updateApiKeyBalance(other, 60);
+    const originalGetApiKey = ctx.storage.getApiKey.bind(ctx.storage);
+    vi.spyOn(ctx.storage, "getApiKey").mockImplementation((url) => {
+      const entry = originalGetApiKey(url);
+      return url === other && entry
+        ? { ...entry, lastUsed: Date.now() - 120_000 }
+        : entry;
+    });
+    const manager = ctx.manager();
+    manager.recordMintRateLimit(baseUrl, mintUrl);
+    vi.spyOn(manager, "getTokenBalance").mockResolvedValue(balance(0));
+    const refund = vi.spyOn(manager, "refundApiKey");
+    const result = await manager.ensureBalance(ensure({
+      requiredSats: 100,
+      targetSats: 140,
+      minimumFraction: 0.21,
+      sizingPolicy: PROPORTIONAL_TOPUP_POLICY,
+    }));
+    expect(refund).not.toHaveBeenCalled();
+    expect(ctx.storage.getApiKey(other)).not.toBeNull();
+    expect(ctx.sendToken).not.toHaveBeenCalled();
+    expect(result).toMatchObject({ success: false, fundingUnavailable: "rate-limited-mint" });
+  });
+
+  it("does not force-refund other providers for a proactive margin top-up with under 7 sats", async () => {
+    const ctx = await setup();
+    const other = "https://other-provider.invalid/";
+    ctx.wallet.getBalances = async () => ({ [mintUrl]: 5 });
+    ctx.storage.setApiKey(other, "key-old");
+    ctx.storage.updateApiKeyBalance(other, 60);
+    const originalGetApiKey = ctx.storage.getApiKey.bind(ctx.storage);
+    vi.spyOn(ctx.storage, "getApiKey").mockImplementation((url) => {
+      const entry = originalGetApiKey(url);
+      return url === other && entry
+        ? { ...entry, lastUsed: Date.now() - 120_000 }
+        : entry;
+    });
+    const manager = ctx.manager();
+    // Provider key covers the request (100) but not the 1.4x proactive margin.
+    vi.spyOn(manager, "getTokenBalance").mockResolvedValue(balance(120));
+    const refund = vi.spyOn(manager, "refundApiKey");
+    const topUp = vi.spyOn(manager as any, "_topUpImpl").mockResolvedValue({
+      success: true, toppedUpAmount: 21, message: "ok",
+    });
+    await manager.ensureBalance(ensure({
+      requiredSats: 100,
+      targetSats: 140,
+      minimumFraction: 0.21,
+      sizingPolicy: PROPORTIONAL_TOPUP_POLICY,
+    }));
+    expect(refund).not.toHaveBeenCalled();
+    expect(ctx.storage.getApiKey(other)).not.toBeNull();
+    expect(topUp).toHaveBeenCalledWith(expect.objectContaining({ amount: 21 }));
   });
 
   it("does not refund other providers just to fill the optional buffer", async () => {

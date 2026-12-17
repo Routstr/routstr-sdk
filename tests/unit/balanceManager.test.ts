@@ -690,6 +690,34 @@ describe("BalanceManager force-refund escalation", () => {
     }
   });
 
+  it("does not refund a provider key used within the last minute", async () => {
+    let walletBalance = 50;
+    const wallet = createWallet({
+      getBalances: async () => ({ [Mint]: walletBalance }),
+      getMintUnits: () => ({ [Mint]: "sat" }),
+      sendToken: async () => "token-never",
+    });
+    const storage = createStatefulStorage({
+      apiKeys: {
+        [ProviderA]: {
+          key: "key-recent",
+          balance: 1_500,
+          lastUsed: Date.now() - 30_000,
+        },
+      },
+    });
+    const manager = new BalanceManager(wallet, storage);
+    const refund = vi.spyOn(manager, "refundApiKey");
+    const result = await manager.createProviderToken({
+      mintUrl: Mint,
+      baseUrl: ProviderB,
+      amount: 100,
+    });
+    expect(result.success).toBe(false);
+    expect(refund).not.toHaveBeenCalled();
+    expect(storage.getApiKey(ProviderA)).not.toBeNull();
+  });
+
   it("does not force-refund if soft refund from a naturally-expired provider frees enough balance", async () => {
     let walletBalance = 500;
     let refundCalls = 0;

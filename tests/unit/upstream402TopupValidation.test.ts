@@ -182,8 +182,8 @@ describe("RoutstrClient 402 top-up validation", () => {
       signal: expect.any(AbortSignal),
       mintUrl: MINT_URL,
       baseUrl: BASE_URL,
-      // total target 100 × 1.4 = 140, minus 20 available = 120
-      amount: 120,
+      // minimum needed to cover the request: 100 − 20 available = 80
+      amount: 80,
       token: API_KEY,
       sizing: expect.objectContaining({ requiredSats: 100, providerKeyAvailableSats: 20 }),
     }));
@@ -251,7 +251,7 @@ describe("RoutstrClient 402 top-up validation", () => {
     });
     vi.spyOn(client as any, "_makeRequest").mockResolvedValue(Response.json({}));
     await handle402(client, JSON.stringify({ error: structuredError }));
-    expect(topUp).toHaveBeenCalledWith(expect.objectContaining({ amount: 20 }));
+    expect(topUp).toHaveBeenCalledWith(expect.objectContaining({ amount: 8 }));
   });
 
   it("retains fresh balance validation rather than trusting stale 402 available_msats", async () => {

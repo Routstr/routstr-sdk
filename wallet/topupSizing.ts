@@ -29,11 +29,17 @@ export const PROACTIVE_TOPUP_MIN_FRACTION = 0.21;
 export const REACTIVE_TOPUP_MIN_FRACTION = 0.21 * TOPUP_MARGIN;
 export const MIN_DEPOSIT_SATS = 7;
 /**
- * Explicit Lightning melt fee reserve. The wallet must hold the invoice amount
- * plus this reserve; sizing subtracts it before computing the wallet fraction
- * and cap.
+ * Lightning melt fee reserve/cap policy. Standard NUT-05 mints quote a
+ * fee_reserve proportional to the invoice amount, so automatic sizing scales
+ * it instead of using a flat cap that rejects larger melts.
  */
-export const DEFAULT_LIGHTNING_MAX_FEE_SATS = 10;
+export const LIGHTNING_FEE_RESERVE_RATE = 0.03;
+export const LIGHTNING_MIN_FEE_RESERVE_SATS = 2;
+
+export function lightningFeeReserveSats(amountSats: number): number {
+  const amount = Number.isFinite(amountSats) ? Math.max(0, amountSats) : 0;
+  return Math.max(LIGHTNING_MIN_FEE_RESERVE_SATS, Math.ceil(amount * LIGHTNING_FEE_RESERVE_RATE));
+}
 
 export const PROPORTIONAL_TOPUP_POLICY: TopupSizingPolicy = {
   margin: TOPUP_MARGIN,
@@ -71,6 +77,13 @@ export interface TopupSizingResult {
   desiredDepositSats: number;
   /** Deposit to use when `sufficient`; otherwise `desiredDepositSats`. */
   depositSats: number;
+  /**
+   * Amount to probe on the Cashu rail. When sufficient it equals the clamped
+   * deposit; when insufficient and the request still needs funds it is the
+   * minimum useful requirement so mint classification can report
+   * rate-limited-mint / no-compatible-mint instead of early plain exhaustion.
+   */
+  cashuAttemptSats: number;
   /** Minimum deposit that covers this request (required − key available). */
   neededDepositSats: number;
   /** True when the wallet can cover the needed deposit and minimum deposit. */
@@ -113,6 +126,7 @@ export function computeTopupSizing(input: TopupSizingInput): TopupSizingResult {
       targetTotalSats,
       desiredDepositSats: 0,
       depositSats: 0,
+      cashuAttemptSats: 0,
       neededDepositSats,
       sufficient: true,
     };
@@ -126,11 +140,17 @@ export function computeTopupSizing(input: TopupSizingInput): TopupSizingResult {
   const depositSats = sufficient
     ? Math.min(desiredDepositSats, spendable)
     : desiredDepositSats;
+  const cashuAttemptSats = sufficient
+    ? depositSats
+    : neededDepositSats > 0
+      ? minimumUseful
+      : desiredDepositSats;
 
   return {
     targetTotalSats,
     desiredDepositSats,
     depositSats,
+    cashuAttemptSats,
     neededDepositSats,
     sufficient,
   };

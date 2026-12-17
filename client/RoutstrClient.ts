@@ -49,7 +49,6 @@ import { BalanceManager, ProviderTopUpUnresolvedError, isProviderTopUpUnresolved
 import { LightningFunding } from "../wallet/LightningFunding";
 import {
   computeTopupSizing,
-  DEFAULT_LIGHTNING_MAX_FEE_SATS,
   MIN_DEPOSIT_SATS,
   PROPORTIONAL_TOPUP_POLICY,
   PROACTIVE_TOPUP_MIN_FRACTION,
@@ -4448,7 +4447,6 @@ export class RoutstrClient {
         baseUrl,
         purpose: "create",
         sizing,
-        maxFee: DEFAULT_LIGHTNING_MAX_FEE_SATS,
         signal,
         fetcher: this._lightningFetcher(baseUrl, mode),
       });
@@ -4617,22 +4615,25 @@ export class RoutstrClient {
       if (reconciled) parentApiKey = this.storageAdapter.getApiKey(baseUrl);
 
       if (!parentApiKey) {
-        let spendable = await this.balanceManager.getCashuSpendableWalletSats(baseUrl);
+        const refundTimedOut = new Set<string>();
+        let spendable = await this.balanceManager.getCashuSpendableWalletSats(baseUrl, excludeMints);
         let sizing = computeTopupSizing({
           requiredSats: amount,
           providerKeyAvailableSats: 0,
           walletSpendableSats: spendable,
           policy,
         });
-        if (!sizing.sufficient) {
+        if (!sizing.sufficient && sizing.neededDepositSats > 0) {
           await this.balanceManager.raiseCashuLiquidity(
             baseUrl,
             mintUrl,
             Math.max(sizing.neededDepositSats, Math.floor(policy.minimumDeposit)),
             params.signal,
             params.mode,
+            excludeMints,
+            refundTimedOut,
           );
-          spendable = await this.balanceManager.getCashuSpendableWalletSats(baseUrl);
+          spendable = await this.balanceManager.getCashuSpendableWalletSats(baseUrl, excludeMints);
           sizing = computeTopupSizing({
             requiredSats: amount,
             providerKeyAvailableSats: 0,
@@ -4641,7 +4642,7 @@ export class RoutstrClient {
           });
         }
         throwIfFundingAborted(params.signal);
-        const initialAmount = sizing.depositSats;
+        const initialAmount = sizing.cashuAttemptSats;
         const fundingRequired = sizing.desiredDepositSats || initialAmount;
 
         this._log(params.logger,
@@ -4660,6 +4661,7 @@ export class RoutstrClient {
             excludeMints: [...new Set([...excludeMints, ...rateLimitedMints])],
             rateLimitedMints,
             signal: params.signal,
+            refundTimedOut,
           });
         } catch (error) {
           if (!fundingUnavailableReason(error)) throw error;

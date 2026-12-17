@@ -16,6 +16,7 @@ import { runWalletSend } from "./walletSendQueue";
 import { isProviderPrewriteError } from "../client/ProviderFetch";
 import {
   computeTopupSizing,
+  lightningFeeReserveSats,
   type LightningSizingRequest,
 } from "./topupSizing";
 
@@ -40,7 +41,11 @@ export interface LightningFundingOptions {
    * confirms stored invoices using their own recorded amount.
    */
   sizing?: LightningSizingRequest;
-  /** Optional cap passed through to `sendBolt11`; no default cap is invented. */
+  /**
+   * Optional cap passed through to `sendBolt11`. When sizing is used and this
+   * is omitted, a reserve/cap scaled to the invoice amount is derived instead
+   * of a flat cap.
+   */
   maxFee?: number;
   /** Optional per-call provider transport (Enclava attested fetch or guarded provider fetch). */
   fetcher?: LightningFetcher;
@@ -81,8 +86,6 @@ export type LightningFundingResult =
       reason?: string;
       /** True when the invoice record was kept for a later retry/recovery. */
       recoverable?: boolean;
-      /** Internal: the adapter refused or failed before settling; another mint is safe. */
-      mintFailure?: boolean;
     }
   | {
       state: "unavailable";
@@ -274,17 +277,17 @@ export class LightningFunding {
           ? { targetKeyFingerprint: keyFingerprint(stored.key) }
           : {}),
       };
-      const result = await this.payEntry(baseUrl, purpose, entry, {
+      const outcome = await this.payEntry(baseUrl, purpose, entry, {
         mintUrl: attempt.mintUrl,
-        maxFee,
+        maxFee: attempt.maxFee,
         signal,
         fetcher,
       });
-      if (result.state === "failed" && result.mintFailure) {
-        lastFailure = result;
+      if (outcome.retryNextMint) {
+        lastFailure = outcome.result as Extract<LightningFundingResult, { state: "failed" }>;
         continue;
       }
-      return result;
+      return outcome.result;
     }
     return lastFailure ?? this.unavailable(baseUrl, purpose, "insufficient-balance");
   }
@@ -408,7 +411,7 @@ export class LightningFunding {
     sizing: LightningSizingRequest | undefined,
     signal?: AbortSignal,
   ): Promise<
-    | { attempts: Array<{ mintUrl: string; amountSats: number }> }
+    | { attempts: Array<{ mintUrl: string; amountSats: number; maxFee?: number }> }
     | LightningFundingResult
   > {
     let balances: Record<string, number>;
@@ -439,29 +442,43 @@ export class LightningFunding {
       return this.unavailable(baseUrl, purpose, active ? "insufficient-balance" : "no-active-mint");
     }
 
-    const feeReserve = maxFee ?? 0;
-    const attempts: Array<{ mintUrl: string; amountSats: number }> = [];
+    const attempts: Array<{ mintUrl: string; amountSats: number; maxFee?: number }> = [];
     for (const mintUrl of mintUrls) {
       const balanceSats = Math.floor(
         getBalanceInSats(balances[mintUrl] ?? 0, units[mintUrl]),
       );
-      const spendableSats = Math.max(0, balanceSats - feeReserve);
-      let depositSats: number;
       if (sizing) {
-        const computed = computeTopupSizing({
+        // Converge sizing and the amount-scaled fee reserve. An explicit
+        // maxFee override pins both; otherwise the reserve scales with the
+        // invoice instead of using a flat cap that rejects larger melts.
+        let feeReserve = maxFee ?? 0;
+        let computed = computeTopupSizing({
           requiredSats: sizing.requiredSats,
           providerKeyAvailableSats: sizing.providerKeyAvailableSats,
-          walletSpendableSats: spendableSats,
+          walletSpendableSats: Math.max(0, balanceSats - feeReserve),
           policy: sizing.policy,
         });
+        for (let i = 0; i < 4 && computed.sufficient && computed.depositSats > 0; i++) {
+          const nextFee = maxFee ?? lightningFeeReserveSats(computed.depositSats);
+          if (nextFee === feeReserve) break;
+          feeReserve = nextFee;
+          computed = computeTopupSizing({
+            requiredSats: sizing.requiredSats,
+            providerKeyAvailableSats: sizing.providerKeyAvailableSats,
+            walletSpendableSats: Math.max(0, balanceSats - feeReserve),
+            policy: sizing.policy,
+          });
+        }
         if (!computed.sufficient || computed.depositSats <= 0) continue;
-        depositSats = computed.depositSats;
+        const depositSats = computed.depositSats;
+        if (balanceSats < depositSats + feeReserve) continue;
+        attempts.push({ mintUrl, amountSats: depositSats, maxFee: feeReserve });
       } else {
-        depositSats = Math.ceil(amountSats as number);
-        if (spendableSats < depositSats) continue;
+        const depositSats = Math.ceil(amountSats as number);
+        const feeReserve = maxFee ?? 0;
+        if (depositSats <= 0 || balanceSats < depositSats + feeReserve) continue;
+        attempts.push({ mintUrl, amountSats: depositSats, maxFee });
       }
-      if (depositSats <= 0 || balanceSats < depositSats + feeReserve) continue;
-      attempts.push({ mintUrl, amountSats: depositSats });
     }
 
     if (attempts.length === 0) {
@@ -471,7 +488,7 @@ export class LightningFunding {
       return this.unavailable(
         baseUrl,
         purpose,
-        active === null && !hasFundedMint ? "no-active-mint" : "insufficient-balance",
+        !active && !hasFundedMint ? "no-active-mint" : "insufficient-balance",
       );
     }
     return { attempts };
@@ -482,11 +499,15 @@ export class LightningFunding {
     purpose: LightningFundingPurpose,
     entry: LightningInvoiceEntry,
     options: { mintUrl: string; maxFee?: number; signal?: AbortSignal; fetcher?: LightningFetcher },
-  ): Promise<LightningFundingResult> {
+  ): Promise<{ result: LightningFundingResult; retryNextMint: boolean }> {
+    const done = (result: LightningFundingResult, retryNextMint = false) => ({
+      result,
+      retryNextMint,
+    });
     if (!this.walletAdapter.sendBolt11) {
-      return this.unavailable(baseUrl, purpose, "adapter-cannot-pay");
+      return done(this.unavailable(baseUrl, purpose, "adapter-cannot-pay"));
     }
-    if (options.signal?.aborted) return this.aborted(baseUrl, purpose);
+    if (options.signal?.aborted) return done(this.aborted(baseUrl, purpose));
 
     // Re-check the key binding and refund quarantine at the dispatch boundary:
     // a key could have been removed, replaced, or quarantined while this call
@@ -494,33 +515,33 @@ export class LightningFunding {
     if (purpose === "topup") {
       const stored = this.storageAdapter.getApiKey(baseUrl);
       if (!stored?.key) {
-        return this.unavailable(baseUrl, purpose, "no-stored-key");
+        return done(this.unavailable(baseUrl, purpose, "no-stored-key"));
       }
       if (!this.matchesTargetKey(entry, stored.key)) {
-        return {
+        return done({
           state: "failed",
           baseUrl,
           purpose,
           invoice: entryToInvoice(entry),
           reason: "Stored provider key changed before the top-up melt was dispatched",
           recoverable: false,
-        };
+        });
       }
       if (stored.refundPendingAt !== undefined) {
-        return this.unavailable(baseUrl, purpose, "refund-pending");
+        return done(this.unavailable(baseUrl, purpose, "refund-pending"));
       }
     }
 
     // Recheck the new invoice against this request before marking it pending.
     const { bolt11, amountSats } = entry;
     if (!bolt11MatchesAmount(bolt11, amountSats)) {
-      return {
+      return done({
         state: "failed",
         baseUrl,
         purpose,
         reason: INVALID_BOLT11_AMOUNT,
         recoverable: false,
-      };
+      });
     }
 
     // Mark before dispatch and flush it, so a crash mid-melt cannot lead to a
@@ -533,14 +554,14 @@ export class LightningFunding {
       this.removeEntry(baseUrl, entry.invoiceId);
       await this.flushStorageQuietly();
       this.logger.warn("LightningFunding: could not persist the pending-payment marker; refusing to melt");
-      return {
+      return done({
         state: "failed",
         baseUrl,
         purpose,
         invoice: entryToInvoice(entry),
         reason: "Could not persist the pending-payment marker before melting",
         recoverable: false,
-      };
+      });
     }
 
     let result: Bolt11PaymentResult;
@@ -559,16 +580,18 @@ export class LightningFunding {
       // By contract a throw means the melt did not execute and no proofs remain reserved.
       this.removeEntry(baseUrl, entry.invoiceId);
       await this.flushStorageQuietly();
+      if (error instanceof Error && error.message === "Aborted before Lightning payment dispatch") {
+        return done(this.aborted(baseUrl, purpose));
+      }
       this.logger.warn("LightningFunding: wallet adapter refused the Lightning payment before melting");
-      return {
+      return done({
         state: "failed",
         baseUrl,
         purpose,
         invoice: entryToInvoice(entry),
         reason: describeError(error),
         recoverable: false,
-        mintFailure: true,
-      };
+      }, true);
     }
 
     if (result.state === "paid") {
@@ -582,25 +605,25 @@ export class LightningFunding {
       const lookup = await this.lookupStatus(baseUrl, paidEntry, false, options.fetcher);
       if (!lookup.ok) {
         this.logger.warn("LightningFunding: paid melt could not be confirmed at the provider; keeping invoice pending");
-        return {
+        return done({
           state: "pending",
           baseUrl,
           purpose,
           invoice: entryToInvoice(entry),
           reason: "Paid melt could not be confirmed at the provider yet",
-        };
+        });
       }
       if (lookup.status.status !== "paid") {
         this.logger.log("LightningFunding: paid melt reported, provider has not settled the invoice yet");
-        return {
+        return done({
           state: "pending",
           baseUrl,
           purpose,
           invoice: entryToInvoice(entry),
           reason: `Provider reports invoice status "${lookup.status.status}" after a paid melt`,
-        };
+        });
       }
-      return this.settle(baseUrl, purpose, paidEntry, lookup.status, result, options.fetcher);
+      return done(await this.settle(baseUrl, purpose, paidEntry, lookup.status, result, options.fetcher));
     }
 
     if (result.state === "pending") {
@@ -611,26 +634,25 @@ export class LightningFunding {
         this.updateEntry(baseUrl, pendingEntry, patch);
         await this.flushStorageQuietly();
       }
-      return {
+      return done({
         state: "pending",
         baseUrl,
         purpose,
         invoice: entryToInvoice(entry),
-      };
+      });
     }
 
     // `failed`: the mint ended the quote UNPAID and proofs were reclaimed.
     this.removeEntry(baseUrl, entry.invoiceId);
     await this.flushStorageQuietly();
-    return {
+    return done({
       state: "failed",
       baseUrl,
       purpose,
       invoice: entryToInvoice(entry),
       reason: result.reason,
       recoverable: false,
-      mintFailure: true,
-    };
+    }, true);
   }
 
   private async settle(

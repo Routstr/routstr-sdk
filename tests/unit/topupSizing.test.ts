@@ -57,6 +57,8 @@ describe("proportional top-up sizing", () => {
     expect(sizing.sufficient).toBe(false);
     expect(sizing.depositSats).toBe(sizing.desiredDepositSats);
     expect(sizing.depositSats).toBeGreaterThan(50);
+    // The Cashu probe uses the minimum useful requirement, not the 1.4x target.
+    expect(sizing.cashuAttemptSats).toBe(100);
   });
 
   it("accounts for an existing provider-key balance when targeting the total", () => {

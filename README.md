@@ -732,8 +732,9 @@ mint with a fresh invoice; a pending melt never retries), confirms settlement
 with the provider, and stores the new key (`create`) or refreshes the existing
 key's balance (`topup`). Automatic funding sizes its deposit proportionally:
 the total provider-key target is capped at 3× the request price, aims for 20%
-of the chosen mint's spendable balance (after the Lightning fee reserve), and
-still honours the request minimum and the 7-sat node minimum. Before marking or dispatching a melt, it rechecks the
+of the chosen mint's spendable balance after an amount-scaled Lightning fee
+reserve (used as the `sendBolt11` cap), and still honours the request minimum
+and the 7-sat node minimum. Before marking or dispatching a melt, it rechecks the
 BOLT11 against the authorized amount and passes that amount as
 `expectedAmountSats`. Each new payment uses an invoice created for that request,
 even if an earlier request authorized the same amount. An abort before dispatch
