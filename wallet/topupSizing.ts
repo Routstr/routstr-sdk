@@ -41,6 +41,28 @@ export function lightningFeeReserveSats(amountSats: number): number {
   return Math.max(LIGHTNING_MIN_FEE_RESERVE_SATS, Math.ceil(amount * LIGHTNING_FEE_RESERVE_RATE));
 }
 
+/**
+ * Largest invoice amount whose amount + fee reserve fits in `walletBalanceSats`.
+ * With a fixed `maxFee`, that cap is reserved up front; otherwise binary-search
+ * the amount-scaled reserve so exact boundaries (e.g. 100 + 3 = 103) fit and
+ * the fee/deposit calculation cannot oscillate.
+ */
+export function maxLightningInvoiceSats(
+  walletBalanceSats: number,
+  maxFee?: number,
+): number {
+  const balance = wholeSats(walletBalanceSats);
+  if (maxFee !== undefined) return Math.max(0, balance - wholeSats(maxFee));
+  let low = 0;
+  let high = balance;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (mid + lightningFeeReserveSats(mid) <= balance) low = mid;
+    else high = mid - 1;
+  }
+  return low;
+}
+
 export const PROPORTIONAL_TOPUP_POLICY: TopupSizingPolicy = {
   margin: TOPUP_MARGIN,
   maxMultiplier: MAX_TOPUP_MULTIPLIER,

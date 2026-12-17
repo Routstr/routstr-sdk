@@ -235,6 +235,55 @@ describe("automatic ensure-balance funding", () => {
     expect(result).toMatchObject({ success: false, fundingUnavailable: "rate-limited-mint" });
   });
 
+  it("still raises liquidity when the funded accepted mint is only locally excluded", async () => {
+    const ctx = await setup();
+    const other = "https://other-provider.invalid/";
+    const mintB = "https://mint-b.invalid";
+    let bBalance = 0;
+    ctx.wallet.getBalances = async () => ({ [mintUrl]: 130, [mintB]: bBalance });
+    ctx.wallet.receiveToken = async () => {
+      bBalance += 120;
+      return { success: true, amount: 120, unit: "sat" };
+    };
+    ctx.storage.setApiKey(other, "key-old");
+    ctx.storage.updateApiKeyBalance(other, 120);
+    const originalGetApiKey = ctx.storage.getApiKey.bind(ctx.storage);
+    vi.spyOn(ctx.storage, "getApiKey").mockImplementation((url) => {
+      const entry = originalGetApiKey(url);
+      return url === other && entry
+        ? { ...entry, lastUsed: Date.now() - 120_000 }
+        : entry;
+    });
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("other-provider.invalid/v1/wallet/refund")) {
+        return new Response(JSON.stringify({ token: "refunded-token" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    };
+    try {
+      const manager = ctx.manager();
+      const timedOut = new Set<string>();
+      const spendable = await manager.raiseCashuLiquidity(
+        baseUrl,
+        mintUrl,
+        100,
+        undefined,
+        "off",
+        [mintUrl],
+        timedOut,
+      );
+      expect(spendable).toBe(120);
+      expect(ctx.storage.getApiKey(other)).toBeNull();
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("does not force-refund other providers for a proactive margin top-up with under 7 sats", async () => {
     const ctx = await setup();
     const other = "https://other-provider.invalid/";

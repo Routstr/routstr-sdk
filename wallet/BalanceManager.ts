@@ -594,10 +594,8 @@ export class BalanceManager {
           ] || []
         : [];
     const supportedMintsOnly = providerMints.length > 0;
-    const excluded = new Set([
-      ...excludeMints,
-      ...this.getRateLimitedMints(baseUrl),
-    ]);
+    const rateLimited = new Set(this.getRateLimitedMints(baseUrl));
+    const excluded = new Set([...excludeMints, ...rateLimited]);
     let spendableSats = 0;
     let blockedSats = 0;
     for (const url in balances) {
@@ -606,8 +604,11 @@ export class BalanceManager {
       const accepted = !supportedMintsOnly || providerMints.includes(url);
       if (accepted && !excluded.has(url)) {
         if (sats > spendableSats) spendableSats = sats;
-      } else if (sats > blockedSats) {
-        blockedSats = sats;
+      } else if (!accepted || rateLimited.has(url)) {
+        // Only rate-limited or incompatible mints take the Lightning/failover
+        // path. A locally excluded accepted mint (e.g. retry exclusion) does
+        // not, so it must not suppress liquidity raising/refunds.
+        if (sats > blockedSats) blockedSats = sats;
       }
     }
     return { spendableSats, blockedSats };
@@ -1978,7 +1979,8 @@ export class BalanceManager {
         allowedMints: supportedMintsOnly ? providerMints : undefined,
       }).length > 0;
 
-    const excludedForSizing = new Set([...excludeMints, ...rateLimitedMints]);
+    const rateLimitedSet = new Set(rateLimitedMints);
+    const excludedForSizing = new Set([...excludeMints, ...rateLimitedSet]);
     let eligibleMaxBalance = 0;
     let blockedMaxBalance = 0;
     for (const url in balances) {
@@ -1987,8 +1989,8 @@ export class BalanceManager {
       const accepted = !supportedMintsOnly || providerMints.includes(url);
       if (accepted && !excludedForSizing.has(url)) {
         if (sats > eligibleMaxBalance) eligibleMaxBalance = sats;
-      } else if (sats > blockedMaxBalance) {
-        blockedMaxBalance = sats;
+      } else if (!accepted || rateLimitedSet.has(url)) {
+        if (sats > blockedMaxBalance) blockedMaxBalance = sats;
       }
     }
 

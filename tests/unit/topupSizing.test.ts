@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   computeTopupSizing,
+  maxLightningInvoiceSats,
   PROPORTIONAL_TOPUP_POLICY,
   REACTIVE_TOPUP_POLICY,
 } from "../../wallet/topupSizing";
@@ -79,6 +80,13 @@ describe("proportional top-up sizing", () => {
       walletSpendableSats: 0,
     });
     expect(sizing.depositSats).toBe(147); // ceil(140 - (-6.297))
+  });
+
+  it("computes the largest Lightning invoice that fits balance plus fee", () => {
+    expect(maxLightningInvoiceSats(103)).toBe(100); // 100 + 3 = 103
+    expect(maxLightningInvoiceSats(130)).toBe(126); // 126 + 4 = 130
+    expect(maxLightningInvoiceSats(1_000, 10)).toBe(990);
+    expect(maxLightningInvoiceSats(0)).toBe(0);
   });
 
   it("uses the reactive policy's 0.21 × 1.4 small-deposit floor", () => {

@@ -163,7 +163,7 @@ describe("RoutstrClient proactive (pre-request) topup", () => {
     topUpIfNeeded(client);
 
     await vi.waitFor(() => expect(topUp).toHaveBeenCalledOnce());
-    // target = 100 * 1.4 = 140; shortfall = 140 - 20 = 120 (floor 21)
+    // wallet is empty → minimum useful Cashu probe = 100 - 20 = 80
     expect(topUp).toHaveBeenCalledWith(expect.objectContaining({
       mode: "off",
       signal: expect.any(AbortSignal),

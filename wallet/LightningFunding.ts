@@ -17,6 +17,7 @@ import { isProviderPrewriteError } from "../client/ProviderFetch";
 import {
   computeTopupSizing,
   lightningFeeReserveSats,
+  maxLightningInvoiceSats,
   type LightningSizingRequest,
 } from "./topupSizing";
 
@@ -448,29 +449,19 @@ export class LightningFunding {
         getBalanceInSats(balances[mintUrl] ?? 0, units[mintUrl]),
       );
       if (sizing) {
-        // Converge sizing and the amount-scaled fee reserve. An explicit
-        // maxFee override pins both; otherwise the reserve scales with the
-        // invoice instead of using a flat cap that rejects larger melts.
-        let feeReserve = maxFee ?? 0;
-        let computed = computeTopupSizing({
+        // Size against the largest invoice this mint can settle including its
+        // fee reserve. A fixed maxFee reserves that cap up front; otherwise
+        // the reserve scales with the invoice and is solved exactly.
+        const maxInvoiceSats = maxLightningInvoiceSats(balanceSats, maxFee);
+        const computed = computeTopupSizing({
           requiredSats: sizing.requiredSats,
           providerKeyAvailableSats: sizing.providerKeyAvailableSats,
-          walletSpendableSats: Math.max(0, balanceSats - feeReserve),
+          walletSpendableSats: maxInvoiceSats,
           policy: sizing.policy,
         });
-        for (let i = 0; i < 4 && computed.sufficient && computed.depositSats > 0; i++) {
-          const nextFee = maxFee ?? lightningFeeReserveSats(computed.depositSats);
-          if (nextFee === feeReserve) break;
-          feeReserve = nextFee;
-          computed = computeTopupSizing({
-            requiredSats: sizing.requiredSats,
-            providerKeyAvailableSats: sizing.providerKeyAvailableSats,
-            walletSpendableSats: Math.max(0, balanceSats - feeReserve),
-            policy: sizing.policy,
-          });
-        }
         if (!computed.sufficient || computed.depositSats <= 0) continue;
         const depositSats = computed.depositSats;
+        const feeReserve = maxFee ?? lightningFeeReserveSats(depositSats);
         if (balanceSats < depositSats + feeReserve) continue;
         attempts.push({ mintUrl, amountSats: depositSats, maxFee: feeReserve });
       } else {
