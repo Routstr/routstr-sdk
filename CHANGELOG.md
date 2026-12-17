@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+### `auto` and `required` admit enclave origins by their signed claim
+
+An origin that publishes an enclave listing is now admitted by its signed
+listing and live appraisal in `auto` as well as `required`; a missing kind-38425
+review label is not a refusal. Previously `auto` used the review-gated policy
+for both inference and wallet traffic, so a claiming node with no review label
+refused balance reads, top-ups and refunds — an existing balance could not be
+recovered in `auto`.
+
+- `createEnclavaTransport` reads the `attested` admission policy in every active
+  mode (`auto`, `required`), so one entry and one appraisal per origin cover
+  wallet and inference.
+- `auto` re-admits a review-sync-disabled provider whose only issue is a
+  missing positive label, scoped to origins the transport covers; plain
+  providers keep the review gate. `off` is unchanged.
+- A negative review label on any current claimant, an explicit manual disable, a
+  discovery exclusion, a withdrawn listing and a failed proof still refuse the
+  node in every mode.
+- A wrapped `ENCLAVA_IDENTITY_UNAVAILABLE` now includes the underlying
+  discovery refusal reason instead of only the generic message.
+- `checkEnclavaPinListing` defaults to the `attested` policy to match.
+
 ### The automatic funding paths can now fall back to Lightning
 
 `BalanceManager._topUpImpl` and `RoutstrClient._spendToken` call

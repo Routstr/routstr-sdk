@@ -179,17 +179,18 @@ export async function resolveRequestContext(
   const noProvider = () => providerEligible ? new EnclavaNotEligibleError(enclavaMode, "no-eligible-provider")
     : new Error(`No providers found for model: ${modelId}`);
   /**
-   * Whether a review-disabled origin may still serve **under `required` only**.
+   * Whether a review-disabled origin may still serve in `auto` or `required`.
    *
-   * `required` is the mode whose contract is "prove it": a node that publishes
-   * an enclave claim is a candidate and the live appraisal decides, so a
-   * missing positive review is not a refusal. Every other mode keeps the review
-   * gate untouched — `off` routes over plain HTTPS and `auto` only appraises
-   * vetted nodes, so in neither of them may this override a disabled provider.
+   * Both modes treat an origin that publishes an enclave claim as a candidate
+   * whose signed listing and live appraisal decide: a missing positive review
+   * label is not a refusal for an enclave. `off` routes over plain HTTPS and
+   * keeps the review gate untouched, so there is no bypass to grant.
    *
-   * The model manager answers the underlying question, and it refuses a manual
-   * disable, a negative review on any node advertising the URL, and any
-   * discovery exclusion. Assigned once the manager exists.
+   * The predicate is scoped to enclave origins where it is consumed (the
+   * ranking checks `isEnclavaPinned`), so a disabled plain provider is never
+   * re-admitted. The model manager answers the underlying question, and it
+   * refuses a manual disable, a negative review on any node advertising the
+   * URL, and any discovery exclusion. Assigned once the manager exists.
    */
   let reviewReAdmitted: ((baseUrl: string) => boolean) | undefined;
 
@@ -223,11 +224,12 @@ export async function resolveRequestContext(
     await modelManager.fetchModels(providers, forceRefresh);
   }
 
-  // Discovery owns the review index, so it answers the one question `required`
-  // mode is allowed to override. Nothing outside `required` may ask it: in
-  // `off` and `auto` a disabled provider stays disabled, and a mode that never
-  // gates on review state must not acquire a review bypass by accident.
-  const scopedReAdmission = enclavaMode === "required"
+  // Discovery owns the review index, so it answers the one question `auto` and
+  // `required` are allowed to override for an enclave origin. Nothing outside
+  // them may ask it: in `off` a disabled provider stays disabled, and a mode
+  // that never gates on review state must not acquire a review bypass by
+  // accident.
+  const scopedReAdmission = enclavaMode === "auto" || enclavaMode === "required"
     ? (baseUrl: string) => modelManager.enclavaReviewDisableIsOverridable(baseUrl)
     : undefined;
   reviewReAdmitted = scopedReAdmission;
@@ -291,10 +293,10 @@ export async function resolveRequestContext(
 
     // Honor disabled providers list even for forced providers. This includes
     // manually-disabled providers that must never be re-enabled by a Nostr
-    // review sync cycle. The one exception is `required` mode's scoped
-    // re-admission, which `reviewReAdmitted` grants only when the disable is
-    // nothing but a missing positive review. Outside `required` it is
-    // undefined, so a forced provider is refused exactly as before.
+    // review sync cycle. The one exception is the scoped re-admission that
+    // `reviewReAdmitted` grants in `auto` and `required` when the disable is
+    // nothing but a missing positive review for an enclave origin. In `off` it
+    // is undefined, so a forced provider is refused exactly as before.
     const disabledProviders = discoveryAdapter.getDisabledProviders();
     if (disabledProviders.includes(normalizedProvider) && reviewReAdmitted?.(normalizedProvider) !== true) {
       throw new Error(

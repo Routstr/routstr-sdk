@@ -220,14 +220,15 @@ describe("Enclava discovery/client identity", () => {
     expect(relay.queries).toEqual([]);
   });
 
-  it("lets an explicit manual enable stand in for a missing review, but not a negative one", async () => {
-    const signedRelease = release();
-    const { manager, transport, eventStore, discovery } = await setup([announce(), review(other)]);
+  it("admits an attested claim with no review label, but not a negative one", async () => {
+    const { manager, transport, eventStore } = await setup([announce(), review(other)]);
+    // The signed claim is the admission in `auto`: no review label and no
+    // manual enable are needed. The review-gated view still refuses it.
     expect(() => manager.readEnclavaIdentity(origin, signer)).toThrow(/missing an enabled review/);
-    discovery.setManuallyEnabledProviders?.([`${origin}/`]);
     await expect(transport.assertReady(origin, "auto")).resolves.toBeUndefined();
     eventStore.add(review(author, "avoid", now + 1));
-    expect(() => manager.readEnclavaIdentity(origin, signer)).toThrow(/negative review/);
+    await expect(transport.assertReady(origin, "auto")).rejects.toMatchObject({ code: "ENCLAVA_IDENTITY_UNAVAILABLE" });
+    expect(() => manager.readEnclavaIdentity(origin, signer, "attested")).toThrow(/negative review/);
     expect(relay.queries).toEqual([]);
   });
 

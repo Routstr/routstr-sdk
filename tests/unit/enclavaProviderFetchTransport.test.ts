@@ -485,6 +485,18 @@ describe("Enclava attested fetch over loopback TLS", () => {
     });
   });
 
+  it("reports why no advertised identity was admitted", async () => {
+    const providerFetch = createEnclavaProviderFetch({
+      ...options(),
+      resolveIdentities: () => { throw new Error("Enclava provider is missing an enabled review or has a negative review"); },
+    });
+    await expect(providerFetch(`${origin}/`, paid)).rejects.toMatchObject({
+      code: "ENCLAVA_IDENTITY_UNAVAILABLE",
+      message: expect.stringContaining("missing an enabled review"),
+    });
+    expect(connections).toHaveLength(0);
+  });
+
   it("checks final origin, policy and release signer before opening TLS", async () => {
     await expect(createEnclavaProviderFetch(options())("https://elsewhere.example/", paid)).rejects.toBeInstanceOf(ProviderPrewriteError);
     // A different origin fails before any connection is opened.

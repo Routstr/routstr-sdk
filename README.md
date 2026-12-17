@@ -118,11 +118,15 @@ selects `auto`; an empty options object warns and defaults to `off`. `required`
 needs a transport at construction and when switching modes. `off` retains the
 transport for a later switch but does not use it for provider requests.
 
-`required` means "prove it", not "someone reviewed it": a signed claim is enough
-to become a candidate, and the appraisal decides. No review label, manual enable
-or pin is needed. A negative review label, an explicit manual disable, a
-withdrawn listing or a failed proof still refuse the node. `auto` keeps the
-review gate, so nothing starts appraising nodes nobody vetted.
+`auto` and `required` share one admission rule for enclave origins: "prove it",
+not "someone reviewed it". A signed claim is enough to become a candidate, and
+the live appraisal decides. No review label, manual enable or pin is needed, and
+wallet traffic (balance reads, top-ups, refunds) uses the same attested
+admission as inference. A negative review label, an explicit manual disable, a
+withdrawn listing or a failed proof still refuse the node. Review labels still
+govern which ordinary providers the review sync offers; they are not a
+precondition for an enclave origin. The two modes differ only for an origin that
+publishes no claim: `auto` routes it over ordinary HTTPS, `required` refuses it.
 **`exclude` has been removed**: node identity no longer comes from a host pin
 list, so "unpinned nodes only" no longer names a set. Passing it is an error.
 
