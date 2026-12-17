@@ -52,6 +52,8 @@ async function setup(failProof?: number, refreshOnProof?: number, ttlMs = 30_000
   reviews?: Array<"lgtm" | "avoid">;
   /** Omit the node's review entirely: no operator action, no label. */
   reviewless?: boolean;
+  /** Advertise the URL without an enclave claim. */
+  plain?: boolean;
   /** The operator disabled this URL by hand. */
   manuallyDisabled?: boolean;
   /** No pins: the transport covers whatever discovery admits. */
@@ -128,7 +130,8 @@ async function setup(failProof?: number, refreshOnProof?: number, ttlMs = 30_000
   }, releaseKey);
   eventStore.add(release);
   const announcement = finalizeEvent({ kind: 38421, created_at, content: "", tags: [
-    ["d", "loopback"], ["u", origin], nodeTag(origin), listingTag(origin),
+    ["d", "loopback"], ["u", origin],
+    ...(admission.plain ? [] : [nodeTag(origin), listingTag(origin)]),
   ] }, providerKey);
   eventStore.add(announcement);
   const reviews: NostrEvent[] = [];
@@ -559,11 +562,11 @@ describe("required re-admission is scoped to a missing positive review", () => {
 });
 
 /**
- * Astra follow-ups: the scoped re-admission must be *reachable in exactly one
- * mode*, must lose to a negative review from any signer at the URL, and must
+ * Re-admission must be scoped to enclave origins in active modes,
+ * must lose to a negative review from any signer at the URL, and must
  * travel with the request rather than with the client.
  */
-describe("required re-admission scope and propagation", () => {
+describe("enclave re-admission scope and propagation", () => {
   const publicRoute = async (t: Awaited<ReturnType<typeof setup>>, forcedProvider?: string) =>
     routeRequests({
       client: t.client, modelManager: t.modelManager, modelId, forcedProvider,
@@ -582,6 +585,19 @@ describe("required re-admission scope and propagation", () => {
     expect(error).toBeInstanceOf(Error);
     expect(String(error.message)).toMatch(/disabled/i);
     expect(t.appraised).toEqual([]);
+  });
+
+  it.each([false, true])("auto refuses a review-disabled plain provider (forced=%s)", async forced => {
+    const t = await setup(undefined, undefined, undefined, { reviewless: true, unpinned: true, plain: true });
+    await t.modelManager.syncReviewedProvidersFromNostr([t.baseUrl]);
+    t.client.setEnclavaMode("auto");
+    expect(t.discovery.getDisabledProviders()).toContain(t.baseUrl);
+    expect(t.client.isEnclavaPinned(t.baseUrl)).toBe(false);
+    await expect(publicRoute(t, forced ? t.baseUrl : undefined)).rejects.toThrow(
+      forced ? /is disabled/i : /no providers found/i,
+    );
+    expect(t.appraised).toEqual([]);
+    expect(t.ambient).not.toHaveBeenCalled();
   });
 
   it("auto re-admits an unreviewed provider after the review sync", async () => {
