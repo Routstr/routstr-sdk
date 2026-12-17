@@ -1,4 +1,4 @@
-import { lightningFeeReserveSats, maxLightningInvoiceSats } from "./topupSizing";
+import { validFeeCap, lightningFeeReserveSats, maxLightningInvoiceSats } from "./topupSizing";
 
 /** Plan pinned deposits without wallet I/O. Only split for a real shortfall. */
 /** How a deposit reaches the provider key. */
@@ -155,15 +155,16 @@ export function planFunding(input: FundingPlanInput): FundingPlan {
   });
   if (!Number.isSafeInteger(required) || required < 1 || !Number.isSafeInteger(preferred) ||
       !Number.isSafeInteger(limit) || limit < 1 || !Number.isSafeInteger(minimum) ||
-      (maxFee !== undefined && (!Number.isSafeInteger(maxFee) || maxFee < 0))) return failure("invalid-request");
+      !validFeeCap(maxFee)) return failure("invalid-request");
   if (!available.length) return failure("no-fundable-source");
 
   const leg = ({ rail, mintUrl }: Candidate, amountSats: number): FundingLeg => ({
     rail, mintUrl, amountSats,
     ...(rail === "lightning" ? { maxFeeSats: maxFee ?? lightningFeeReserveSats(amountSats) } : {}),
   });
-  for (const target of [preferred, required]) {
-    for (const group of [cashu, lightning]) {
+  // Never pay a melt fee solely to reach the optional buffer.
+  for (const group of [cashu, lightning]) {
+    for (const target of [preferred, required]) {
       const mint = group.find(m => m.mintUrl === input.preferredMintUrl && m.capacity >= preferred)
         ?? group.find(m => m.capacity >= target);
       if (mint) {

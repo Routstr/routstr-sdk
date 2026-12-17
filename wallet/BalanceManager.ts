@@ -56,7 +56,7 @@ import {
   selectMintWithBalance,
 } from "./tokenUtils";
 import {
-  computeTopupSizing,
+  computeTopupSizing, validFeeCap,
   type LightningSizingRequest,
   type TopupSizingPolicy,
 } from "./topupSizing";
@@ -1401,8 +1401,25 @@ export class BalanceManager {
    * automatic top-ups for the same wallet and provider. Do not call this from
    * inside another barrier for the same provider: it would wait on itself.
    */
-  settleProviderFunding<T>(baseUrl: string, task: () => Promise<T>): Promise<T> {
-    return this._settleTopUp(baseUrl, task);
+  settleProviderFunding<T>(baseUrl: string, task: (
+    continuePlan: (options: PlannedTopUpOptions) => Promise<TopUpResult>,
+  ) => Promise<T>): Promise<T> {
+    return this._settleTopUp(baseUrl, async () => {
+      // Creation can continue its own plan once without re-entering the queue.
+      let active = true;
+      let continuation: Promise<TopUpResult> | undefined;
+      try {
+        return await task(options => {
+          if (!active || continuation || options.baseUrl !== baseUrl) throw new Error("Invalid funding scope");
+          continuation = this._plannedTopUpLocked(options);
+          return continuation;
+        });
+      } finally {
+        active = false;
+        // Do not release the barrier if a caller forgot to await the continuation.
+        await continuation?.catch(() => {});
+      }
+    });
   }
 
   /** Ensure available balance for automatic inference funding. Manual topUp stays additive. */
@@ -1414,7 +1431,7 @@ export class BalanceManager {
     // payout the node may already have issued for it.
     const refundPending = this._refundPendingTopUp(options.baseUrl, options.token);
     if (refundPending) return refundPending;
-    if (![options.requiredSats, options.targetSats, options.minimumDeposit,
+    if (!validFeeCap(options.lightningMaxFeeSats) || ![options.requiredSats, options.targetSats, options.minimumDeposit,
       options.minimumFraction, options.shortfallMultiplier ?? 1].every(Number.isFinite) ||
       options.requiredSats <= 0 || options.targetSats < options.requiredSats ||
       options.minimumDeposit < 0 || options.minimumFraction < 0 ||
@@ -1513,6 +1530,7 @@ export class BalanceManager {
     throwIfFundingAborted(options.signal);
     const { mintUrl, baseUrl, amount, token: providedToken } = options;
 
+    if (!validFeeCap(options.lightningMaxFeeSats)) return { success: false, message: "Invalid fee cap" };
     // Resolve before batching, and pin this destination even if storage changes
     // while the top-up waits behind a wallet send.
     const apiKey = providedToken || this.storageAdapter.getApiKey(baseUrl)?.key;
@@ -1865,10 +1883,15 @@ export class BalanceManager {
    * that fails stops the run: the sats already credited stay credited and are
    * reported, instead of being retried blindly or refunded away.
    *
-   * The caller owns the settlement barrier (`_settleTopUp`) when it is not
-   * already inside one, and must have verified that `token` is the stored key.
+   * Direct callers queue behind creation and other deposits. Only the creation
+   * continuation may reuse a balance read inside the current settlement.
    */
   async plannedTopUp(options: PlannedTopUpOptions): Promise<TopUpResult> {
+    const queued = { ...options, mode: options.mode ?? this.readMode(), startAvailableSats: undefined };
+    return this._settleTopUp(options.baseUrl, () => this._plannedTopUpLocked(queued));
+  }
+
+  private async _plannedTopUpLocked(options: PlannedTopUpOptions): Promise<TopUpResult> {
     const mode = options.mode ?? this.readMode();
     throwIfFundingAborted(options.signal);
     const refundPending = this._refundPendingTopUp(options.baseUrl, options.token);
@@ -1876,7 +1899,8 @@ export class BalanceManager {
     const legs = options.legs ?? [];
     if (
       legs.length === 0 ||
-      !legs.every((leg) => Number.isFinite(leg.amountSats) && leg.amountSats > 0 &&
+      !legs.every((leg) => typeof leg.mintUrl === "string" && leg.mintUrl.trim().length > 0 &&
+        Number.isSafeInteger(leg.amountSats) && leg.amountSats > 0 && validFeeCap(leg.maxFeeSats) &&
         (leg.rail === "cashu" || leg.rail === "lightning")) ||
       !Number.isFinite(options.requiredSats) || options.requiredSats <= 0
     ) {
@@ -1932,80 +1956,88 @@ export class BalanceManager {
       ...(credited > 0 ? { creditedSats: credited, partial: true as const } : {}),
     });
 
-    for (const leg of options.legs) {
-      if (options.signal?.aborted) {
-        // Nothing is in flight between legs. Stop spending, but never throw
-        // away sats a previous leg already credited.
-        if (credited === 0) throwIfFundingAborted(options.signal);
-        return {
-          success: false,
-          message: `Multi-mint funding cancelled after crediting ${credited} of ${required} sats`,
-          creditedSats: credited,
-          partial: true,
-        };
-      }
-      if (this.storageAdapter.getApiKey(baseUrl)?.key !== key || this.isApiKeyRefundPending(baseUrl, key)) {
-        return partial({ success: false, message: "Provider key changed or is being refunded" });
-      }
-      const remaining = planned - Math.max(dispatched, credited);
-      if (remaining <= 0) break;
-      const amount = Math.min(Math.ceil(leg.amountSats), remaining);
-      if (amount < 1) continue;
-
-      if (leg.rail === "cashu") {
-        const result = await this._topUpImpl({
-          baseUrl,
-          mintUrl: leg.mintUrl,
-          token: key,
-          amount,
-          pinnedMintUrl: leg.mintUrl,
-          lightningFallback: "never",
-          signal: options.signal,
-          mode: options.mode,
-        }, options.excludeMints ?? []);
-        if (!result.success) return partial(result);
-        dispatched += amount;
-      } else {
-        if (!key.startsWith("sk-")) {
-          // A melt can only credit the canonical key. Refuse rather than pay
-          // an invoice the bootstrap credential cannot claim.
-          const promoted = await this.canonicalKeyForLightning(
-            baseUrl, key, options.mode, options.signal,
-          );
-          if (!promoted) {
-            return partial({
-              success: false,
-              message: "Cannot confirm a canonical API key for a Lightning top-up",
-            });
-          }
-          key = promoted.key;
+    let availableGain = 0;
+    try {
+      for (const leg of options.legs) {
+        if (options.signal?.aborted) {
+          // Nothing is in flight between legs. Stop spending, but never throw
+          // away sats a previous leg already credited.
+          if (credited === 0) throwIfFundingAborted(options.signal);
+          return {
+            success: false,
+            message: `Multi-mint funding cancelled after crediting ${credited} of ${required} sats`,
+            creditedSats: credited,
+            partial: true,
+          };
         }
-        const failure: TopUpResult = {
-          success: false,
-          message: "Lightning top-up did not settle",
-        };
-        const result = await this._lightningTopUp(
-          baseUrl, key, amount, options.mode, failure, options.signal,
-          { mintUrl: leg.mintUrl, maxFee: leg.maxFeeSats },
-        );
-        if (!result) return partial(failure, "Lightning top-up could not be dispatched");
-        if (!result.success) return partial(result);
-        dispatched += amount;
-      }
+        if (this.storageAdapter.getApiKey(baseUrl)?.key !== key || this.isApiKeyRefundPending(baseUrl, key)) {
+          return partial({ success: false, message: "Provider key changed or is being refunded" });
+        }
+        const remaining = planned - Math.max(dispatched, credited);
+        if (remaining <= 0) break;
+        const amount = Math.min(Math.ceil(leg.amountSats), remaining);
+        if (amount < 1) continue;
 
-      // A sent token is not evidence of provider credit. Do not retry an
-      // ambiguous payment or compensate a reservation with unplanned spending.
-      const fresh = await this.getTokenBalance(key, baseUrl, options.mode);
-      const delta = getAvailableBalanceInSats(fresh.amount, fresh.unit) - startAvailable;
-      if (fresh.balanceUnknown || fresh.isInvalidApiKey || !Number.isFinite(delta)) {
-        return partial({ success: false, message: "Cannot confirm provider credit after deposit" });
+        if (leg.rail === "cashu") {
+          const result = await this._topUpImpl({
+            baseUrl,
+            mintUrl: leg.mintUrl,
+            token: key,
+            amount,
+            pinnedMintUrl: leg.mintUrl,
+            lightningFallback: "never",
+            signal: options.signal,
+            mode: options.mode,
+          }, options.excludeMints ?? []);
+          if (!result.success) return partial(result);
+          dispatched += amount;
+        } else {
+          if (!key.startsWith("sk-")) {
+            // A melt can only credit the canonical key. Refuse rather than pay
+            // an invoice the bootstrap credential cannot claim.
+            const promoted = await this.canonicalKeyForLightning(
+              baseUrl, key, options.mode, options.signal,
+            );
+            if (!promoted) {
+              return partial({
+                success: false,
+                message: "Cannot confirm a canonical API key for a Lightning top-up",
+              });
+            }
+            key = promoted.key;
+          }
+          const failure: TopUpResult = {
+            success: false,
+            message: "Lightning top-up did not settle",
+          };
+          const result = await this._lightningTopUp(
+            baseUrl, key, amount, options.mode, failure, options.signal,
+            { mintUrl: leg.mintUrl, maxFee: leg.maxFeeSats },
+          );
+          if (!result) return partial(failure, "Lightning top-up could not be dispatched");
+          if (!result.success) return partial(result);
+          dispatched += amount;
+        }
+
+        // A sent token is not evidence of provider credit. Do not retry an
+        // ambiguous payment or compensate a reservation with unplanned spending.
+        const fresh = await this.getTokenBalance(key, baseUrl, options.mode);
+        const delta = getAvailableBalanceInSats(fresh.amount, fresh.unit) - startAvailable;
+        if (fresh.balanceUnknown || fresh.isInvalidApiKey || !Number.isFinite(delta)) {
+          return partial({ success: false, message: "Cannot confirm provider credit after deposit" });
+        }
+        persistApiKeyBalance(this.storageAdapter, baseUrl, key, fresh);
+        credited = Math.max(0, Math.min(dispatched, delta));
+        // Reservation releases can cover the request without being our credit.
+        availableGain = delta;
+        if (delta >= required) break;
       }
-      persistApiKeyBalance(this.storageAdapter, baseUrl, key, fresh);
-      credited = Math.max(0, Math.min(dispatched, delta));
-      if (delta >= planned) break;
+    } catch (error) {
+      if ((error as Error)?.name !== "AbortError" || credited === 0 || isProviderPrewriteError(error)) throw error;
+      return partial({ success: false, message: `Funding cancelled after crediting ${credited} sats` });
     }
 
-    if (required - credited > 0) {
+    if (availableGain < required) {
       return partial({
         success: false,
         message: `Multi-mint funding credited ${credited} of ${required} sats`,
@@ -2200,14 +2232,27 @@ export class BalanceManager {
           ];
           let nextOptions = options;
           if (options.sizing) {
-            const spendable = await this.getCashuSpendableWalletSats(baseUrl, nextExcludeMints);
-            const computed = computeTopupSizing({
-              requiredSats: options.sizing.requiredSats,
-              providerKeyAvailableSats: options.sizing.providerKeyAvailableSats,
-              walletSpendableSats: spendable,
-              policy: options.sizing.policy,
+            // Recovery is confirmed. Re-read both balances and exclude failed
+            // mints on both rails, including any subsequent Lightning fallback.
+            const fresh = await this.getTokenBalance(apiKey, baseUrl, options.mode);
+            const available = getAvailableBalanceInSats(fresh.amount, fresh.unit);
+            if (fresh.balanceUnknown || fresh.isInvalidApiKey || !Number.isFinite(available)) {
+              return { success: false, message: "Cannot confirm provider balance after mint failure" };
+            }
+            const shortfall = Math.ceil(options.sizing.requiredSats - available);
+            if (shortfall <= 0) return { success: true, toppedUpAmount: 0 };
+            const sizing = { ...options.sizing, providerKeyAvailableSats: available, excludeMints: nextExcludeMints };
+            const { plan, spendable, computed } = await this.planProviderFunding({
+              baseUrl, mintUrl, sizing, requiredSats: shortfall, excludeMints: nextExcludeMints,
+              lightningFeeReserveSats: options.lightningMaxFeeSats, signal: options.signal,
             });
-            nextOptions = { ...options, amount: computed.cashuAttemptSats };
+            if (plan.feasible && plan.legs.length > 1) {
+              return this._executePlannedLegs({ baseUrl, token: apiKey, mode: options.mode,
+                signal: options.signal, legs: plan.legs, startAvailableSats: available,
+                requiredSats: shortfall, excludeMints: nextExcludeMints });
+            }
+            nextOptions = { ...options, sizing: { ...sizing, walletSpendableSats: spendable },
+              amount: plan.feasible ? plan.totalSats : computed!.cashuAttemptSats };
           }
           return this._topUpImpl(nextOptions, nextExcludeMints);
         }

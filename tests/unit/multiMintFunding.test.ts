@@ -500,7 +500,7 @@ describe("provider key creation across mints", () => {
     });
     ctx.storage.removeApiKey(BASE);
 
-    const continuation = vi.spyOn((ctx.client as any).balanceManager as BalanceManager, "plannedTopUp");
+    const continuation = vi.spyOn(ctx.client.getBalanceManager() as any, "_plannedTopUpLocked");
     const result = await createKey(ctx);
     expect(continuation).toHaveBeenCalledWith(expect.objectContaining({ requiredSats: 40, startAvailableSats: 60 }));
     await expect(continuation.mock.results[0].value).resolves.toMatchObject({ success: true, creditedSats: 40 });
@@ -645,5 +645,79 @@ describe("funding review regressions", () => {
     const results = await Promise.all([send(MINT_A), send(MINT_A, 0), send(MINT_A, 0, "never"), send(MINT_B, 0, "never")]);
     expect(results.every(r => r.success)).toBe(true);
     expect(ctx.deposits).toEqual([MINT_A, MINT_A, MINT_A, MINT_B].map(mintUrl => ({ mintUrl, amount: 20 })));
+  });
+});
+
+describe("settlement and recovery boundaries", () => {
+  const setup = () => harness({ balances: { [MINT_A]: 60, [MINT_B]: 60 }, acceptedMints: [MINT_A, MINT_B] });
+  const plan = { baseUrl: BASE, token: API_KEY, requiredSats: 100, legs: [
+    { rail: "cashu" as const, mintUrl: MINT_A, amountSats: 60 },
+    { rail: "cashu" as const, mintUrl: MINT_B, amountSats: 40 },
+  ] };
+
+  it("returns partial credit on cancellation inside the second leg", async () => {
+    const ctx = await setup();
+    const controller = new AbortController();
+    const create = ctx.manager.createProviderToken.bind(ctx.manager);
+    vi.spyOn(ctx.manager, "createProviderToken").mockImplementation((options, ...args) => {
+      if (options.pinnedMintUrl === MINT_B) controller.abort();
+      return create(options, ...args);
+    });
+    const result = await ctx.manager.plannedTopUp({ ...plan, signal: controller.signal });
+    expect(result).toMatchObject({ success: false, partial: true, creditedSats: 60 });
+    expect(ctx.deposits).toHaveLength(1);
+  });
+
+  it("retains the funded bootstrap when its continuation is cancelled", async () => {
+    const ctx = await setup();
+    ctx.storage.removeApiKey(BASE);
+    vi.spyOn(ctx.client.getBalanceManager() as any, "_plannedTopUpLocked")
+      .mockRejectedValueOnce(new DOMException("Cancelled", "AbortError"));
+    const result = await (ctx.client as any)._spendToken({ baseUrl: BASE, amount: 100, mintUrl: MINT_A, mode: "off" });
+    expect(result.token).toBe("cashu_60");
+    expect(ctx.storage.getApiKey(BASE)?.key).toBe(result.token);
+    expect(ctx.deposits).toHaveLength(1);
+  });
+
+  it("waits for the existing provider settlement before a public plan reads or pays", async () => {
+    const ctx = await setup();
+    let release!: () => void;
+    const held = ctx.manager.settleProviderFunding(BASE, () => new Promise<void>(r => { release = r; }));
+    const read = vi.spyOn(ctx.manager, "getTokenBalance");
+    const run = ctx.manager.plannedTopUp(plan);
+    await vi.waitFor(() => expect(release).toBeDefined());
+    expect(read).not.toHaveBeenCalled();
+    release();
+    await held;
+    expect((await run).success).toBe(true);
+  });
+
+  it("stops on released reservations without claiming them as deposit credit", async () => {
+    const ctx = await harness({ balances: { [MINT_A]: 60, [MINT_B]: 60 }, acceptedMints: [MINT_A, MINT_B],
+      creditToken: amount => amount + 50 });
+    expect(await ctx.manager.plannedTopUp(plan)).toMatchObject({ success: true, creditedSats: 60, toppedUpAmount: 60 });
+    expect(ctx.providerBalance()).toBe(110_000);
+    expect(ctx.deposits).toHaveLength(1);
+  });
+
+  it("validates every leg before the first payment", async () => {
+    const ctx = await setup();
+    for (const invalid of [{ mintUrl: "" }, { mintUrl: "  " }, { amountSats: 1.5 }, { maxFeeSats: -1 }]) {
+      const result = await ctx.manager.plannedTopUp({ ...plan, legs: [plan.legs[0], { ...plan.legs[1], ...invalid }] });
+      expect(result.success).toBe(false);
+    }
+    expect(ctx.deposits).toHaveLength(0);
+  });
+
+  it("replans with both remaining mints after a recovered Cashu failure", async () => {
+    const ctx = await harness({ balances: { [MINT_A]: 1000, [MINT_B]: 400, [MINT_C]: 400 },
+      acceptedMints: [MINT_A, MINT_B, MINT_C] });
+    vi.spyOn(ctx.manager as any, "_recoverFailedTopUp").mockResolvedValue(true);
+    vi.spyOn(ctx.manager as any, "_postTopUp").mockResolvedValueOnce({ success: false,
+      parsedError: { type: "untrusted_mint", code: "cashu_untrusted_source_mint", raw: false } });
+    const result = await ctx.manager.ensureBalance(ensure({ sizingPolicy: PROPORTIONAL_TOPUP_POLICY }));
+    expect(result).toMatchObject({ success: true, toppedUpAmount: 160 });
+    expect(ctx.deposits.map(d => d.amount)).toEqual([300, 160]);
+    expect(ctx.deposits[1].mintUrl).not.toBe(MINT_A);
   });
 });

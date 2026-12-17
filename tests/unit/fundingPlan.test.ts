@@ -300,3 +300,9 @@ it("counts each eligible mint once and subtracts Lightning reserves", () => {
   expect(combinedSpendableSats(sources)).toBe(700);
   expect(combinedSpendableSats(sources, 0)).toBe(703);
 });
+
+it("does not pay a Lightning fee solely for a larger optional buffer", () => {
+  const plan = planFunding({ requiredSats: 100, preferredSats: 140,
+    sources: [cashu("a", 120), melt("b", 200)] });
+  expect(plan.feasible && plan.legs).toEqual([{ rail: "cashu", mintUrl: "a", amountSats: 120 }]);
+});

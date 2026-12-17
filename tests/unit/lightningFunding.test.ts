@@ -1074,7 +1074,7 @@ describe("LightningFunding coordinator", () => {
     const storage = (await setupStorage()).storage;
     const { wallet, sendBolt11 } = setupWallet();
     const provider = queueFetch();
-    for (const maxFee of [NaN, -1, Infinity]) {
+    for (const maxFee of [NaN, -1, Infinity, 1.5]) {
       const result = await funding(wallet, storage, provider.fetcher).fund({
         baseUrl,
         purpose: "create",

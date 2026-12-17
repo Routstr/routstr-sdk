@@ -152,9 +152,12 @@ deposits fund the request; `plannedTopUp` executes them in order.
   explicit `0` stays a real cap. A melt that leaves an open invoice stops
   funding (`lightningPending`), as before.
 - **One source for the requirement beats a split.** When no mint can carry the
-  preferred total, a single deposit that covers the sats the request actually
-  needs wins over two smaller ones (Cashu first, then one melt). Splitting is
-  the last resort.
+  preferred total, a single deposit covering the request wins over a split.
+  A sufficient Cashu deposit also beats paying a Lightning fee just for the
+  optional buffer. Fee caps must be non-negative whole sats.
+- Creation and top-ups share one settlement queue per provider. Cancellation
+  after a confirmed deposit preserves partial credit. Recovered mint failures
+  trigger fresh sizing without the excluded mint.
 - **The canonical key is promoted first.** A bootstrap Cashu credential cannot
   claim a melt, so the provider's `sk-` key is swapped in before the first
   Lightning leg, carrying an unresolved refund marker across the swap.

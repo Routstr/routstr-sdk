@@ -36,6 +36,10 @@ export const MIN_DEPOSIT_SATS = 7;
 export const LIGHTNING_FEE_RESERVE_RATE = 0.03;
 export const LIGHTNING_MIN_FEE_RESERVE_SATS = 2;
 
+export function validFeeCap(value: number | undefined): boolean {
+  return value === undefined || (Number.isSafeInteger(value) && value >= 0);
+}
+
 export function lightningFeeReserveSats(amountSats: number): number {
   const amount = Number.isFinite(amountSats) ? Math.max(0, amountSats) : 0;
   return Math.max(LIGHTNING_MIN_FEE_RESERVE_SATS, Math.ceil(amount * LIGHTNING_FEE_RESERVE_RATE));

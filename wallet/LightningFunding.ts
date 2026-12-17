@@ -15,7 +15,7 @@ import { getBalanceInSats } from "./tokenUtils";
 import { runWalletSend } from "./walletSendQueue";
 import { isProviderPrewriteError } from "../client/ProviderFetch";
 import {
-  computeTopupSizing,
+  computeTopupSizing, validFeeCap,
   lightningFeeReserveSats,
   maxLightningInvoiceSats,
   type LightningSizingRequest,
@@ -199,12 +199,12 @@ export class LightningFunding {
     if (signal?.aborted) {
       return this.aborted(baseUrl, purpose);
     }
-    if (!this.validMaxFee(maxFee)) {
+    if (!validFeeCap(maxFee)) {
       return {
         state: "failed",
         baseUrl,
         purpose,
-        reason: "maxFee must be a finite non-negative number",
+        reason: "maxFee must be a non-negative integer in sats",
       };
     }
     if (sizing === undefined && (!Number.isFinite(amountSats) || (amountSats as number) <= 0)) {
@@ -409,11 +409,6 @@ export class LightningFunding {
   private matchesTargetKey(entry: LightningInvoiceEntry, key: string): boolean {
     if (!entry.targetKeyFingerprint) return false;
     return entry.targetKeyFingerprint === keyFingerprint(key);
-  }
-
-  private validMaxFee(maxFee: number | undefined): boolean {
-    return maxFee === undefined ||
-      (typeof maxFee === "number" && Number.isFinite(maxFee) && maxFee >= 0);
   }
 
   private async planPayer(

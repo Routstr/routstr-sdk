@@ -45,7 +45,7 @@ import { safeUrl } from "../storage/requestLifecycle/privacy";
 import type { UsageTrackingDriver } from "../storage/usageTracking";
 import type { SdkStore } from "../storage/store";
 import { CashuSpender } from "../wallet/CashuSpender";
-import { BalanceManager, ProviderTopUpUnresolvedError, isProviderTopUpUnresolvedError } from "../wallet/BalanceManager";
+import { BalanceManager, type PlannedTopUpOptions, ProviderTopUpUnresolvedError, isProviderTopUpUnresolvedError } from "../wallet/BalanceManager";
 import type { FundingLeg } from "../wallet/fundingPlan";
 import { LightningFunding } from "../wallet/LightningFunding";
 import {
@@ -54,6 +54,7 @@ import {
   PROACTIVE_TOPUP_MIN_FRACTION,
   REACTIVE_TOPUP_POLICY,
   TOPUP_MARGIN,
+  validFeeCap,
   type LightningSizingRequest,
 } from "../wallet/topupSizing";
 import { ProviderManager, completionCapFromBody } from "./ProviderManager";
@@ -755,6 +756,7 @@ export class RoutstrClient {
     this.requestResponseLogSink = options.requestResponseLogSink;
     this.userCacheSecret = options.userCacheSecret;
     this.tinfoilCacheSecretPath = options.tinfoilCacheSecretPath;
+    if (!validFeeCap(options.lightningMaxFeeSats)) throw new RangeError("lightningMaxFeeSats must be a non-negative integer");
     this.lightningMaxFeeSats = options.lightningMaxFeeSats;
     this.reviewPolicy = options.enclavaReviewOverridable;
     // Use provided ProviderManager or create a new one
@@ -4613,97 +4615,101 @@ export class RoutstrClient {
     baseUrl: string;
     amount: number;
     legs: FundingLeg[];
+    continuePlan: (options: PlannedTopUpOptions) => Promise<TopUpResult>;
     mode: EnclavaMode;
     excludeMints?: string[];
     signal?: AbortSignal;
     logger?: SdkLogger;
   }): Promise<{ key: string; selectedMintUrl?: string } | undefined> {
     const [first, ...rest] = params.legs;
-    return this.balanceManager.settleProviderFunding(params.baseUrl, async () => {
-      throwIfFundingAborted(params.signal);
-      this.balanceManager.assertNoUnresolvedTopUp(params.baseUrl);
-      if (this.getLightningFunding().hasOpenPendingInvoice(params.baseUrl, "create")) {
-        throw this._pendingFundingError(undefined, params.amount);
-      }
-      // Another caller may have created the key while this waited its turn.
-      const existing = this.storageAdapter.getApiKey(params.baseUrl);
-      if (existing) return { key: existing.key };
+    throwIfFundingAborted(params.signal);
+    this.balanceManager.assertNoUnresolvedTopUp(params.baseUrl);
+    if (this.getLightningFunding().hasOpenPendingInvoice(params.baseUrl, "create")) {
+      throw this._pendingFundingError(undefined, params.amount);
+    }
+    // Another caller may have created the key while this waited its turn.
+    const existing = this.storageAdapter.getApiKey(params.baseUrl);
+    if (existing) return { key: existing.key };
 
-      let key: string | undefined;
-      let selectedMintUrl: string | undefined;
-      if (first.rail === "lightning") {
-        const outcome = await this._tryLightningCreate(
-          params.baseUrl,
-          first.amountSats,
-          params.mode,
-          params.signal,
-          params.logger,
-          { mintUrl: first.mintUrl, maxFee: first.maxFeeSats },
-        );
-        if (outcome.state === "pending" || this.getLightningFunding().hasOpenPendingInvoice(params.baseUrl, "create")) {
-          throw this._pendingFundingError(undefined, params.amount, outcome.state === "pending" ? outcome.message : undefined);
-        }
-        key = this.storageAdapter.getApiKey(params.baseUrl)?.key;
-      } else {
-        selectedMintUrl = first.mintUrl;
-        const rateLimitedMints = this.balanceManager.getRateLimitedMints(params.baseUrl);
-        const spend = await this.cashuSpender.spend({
-          enclavaMode: params.mode,
-          mintUrl: first.mintUrl,
-          amount: first.amountSats,
-          baseUrl: params.baseUrl,
-          pinnedMintUrl: first.mintUrl,
-          excludeMints: [...new Set([...(params.excludeMints ?? []), ...rateLimitedMints])],
-          rateLimitedMints,
-          signal: params.signal,
-        });
-        if (spend.token) key = await this._adoptBootstrapCashuKey(params.baseUrl, spend.token, params.logger);
-        // If another key won the storage race, the rest of this plan no longer applies.
-        if (key && key !== spend.token) return { key };
+    let key: string | undefined;
+    let selectedMintUrl: string | undefined;
+    if (first.rail === "lightning") {
+      const outcome = await this._tryLightningCreate(
+        params.baseUrl,
+        first.amountSats,
+        params.mode,
+        params.signal,
+        params.logger,
+        { mintUrl: first.mintUrl, maxFee: first.maxFeeSats },
+      );
+      if (outcome.state === "pending" || this.getLightningFunding().hasOpenPendingInvoice(params.baseUrl, "create")) {
+        throw this._pendingFundingError(undefined, params.amount, outcome.state === "pending" ? outcome.message : undefined);
       }
-      if (!key) return undefined;
-      if (rest.length === 0) return { key, selectedMintUrl };
-      // The key is funded and stored: a cancellation now keeps it rather than
-      // discarding a credential that already cost sats.
-      if (params.signal?.aborted) return { key, selectedMintUrl };
-
-      const bootstrap = await this.balanceManager.getTokenBalance(key, params.baseUrl, params.mode);
-      const available = getAvailableBalanceInSats(bootstrap.amount, bootstrap.unit);
-      if (bootstrap.balanceUnknown || bootstrap.isInvalidApiKey || !Number.isFinite(available)) {
-        return { key, selectedMintUrl };
-      }
-      persistApiKeyBalance(this.storageAdapter, params.baseUrl, key, bootstrap);
-      const shortfall = Math.ceil(params.amount - available);
-      if (shortfall <= 0) return { key, selectedMintUrl };
-      const topped = await this.balanceManager.plannedTopUp({
+      key = this.storageAdapter.getApiKey(params.baseUrl)?.key;
+    } else {
+      selectedMintUrl = first.mintUrl;
+      const rateLimitedMints = this.balanceManager.getRateLimitedMints(params.baseUrl);
+      const spend = await this.cashuSpender.spend({
+        enclavaMode: params.mode,
+        mintUrl: first.mintUrl,
+        amount: first.amountSats,
         baseUrl: params.baseUrl,
-        token: key,
-        legs: rest,
-        requiredSats: shortfall,
-        startAvailableSats: available,
-        excludeMints: params.excludeMints,
+        pinnedMintUrl: first.mintUrl,
+        excludeMints: [...new Set([...(params.excludeMints ?? []), ...rateLimitedMints])],
+        rateLimitedMints,
         signal: params.signal,
-        mode: params.mode,
       });
-      if (topped.lightningPending) {
-        // A melt is in flight: fail over nowhere, or another provider gets
-        // funded for the same request.
-        throw this._pendingFundingError(
-          undefined,
-          params.amount,
-          topped.message,
-        );
-      }
-      if (!topped.success) {
-        // Keep the credit already earned; the caller's request may still be
-        // served, and the reactive top-up can plan again from fresh balances.
-        this._log(params.logger,
-          "WARN",
-          `[RoutstrClient] _spendToken: planned funding for ${params.baseUrl} credited ${topped.creditedSats ?? 0} sats, short of ${shortfall}`,
-        );
-      }
+      if (spend.token) key = await this._adoptBootstrapCashuKey(params.baseUrl, spend.token, params.logger);
+      // If another key won the storage race, the rest of this plan no longer applies.
+      if (key && key !== spend.token) return { key };
+    }
+    if (!key) return undefined;
+    if (rest.length === 0) return { key, selectedMintUrl };
+    // The key is funded and stored: a cancellation now keeps it rather than
+    // discarding a credential that already cost sats.
+    if (params.signal?.aborted) return { key, selectedMintUrl };
+
+    const bootstrap = await this.balanceManager.getTokenBalance(key, params.baseUrl, params.mode);
+    const available = getAvailableBalanceInSats(bootstrap.amount, bootstrap.unit);
+    if (bootstrap.balanceUnknown || bootstrap.isInvalidApiKey || !Number.isFinite(available)) {
       return { key, selectedMintUrl };
+    }
+    persistApiKeyBalance(this.storageAdapter, params.baseUrl, key, bootstrap);
+    const shortfall = Math.ceil(params.amount - available);
+    if (shortfall <= 0) return { key, selectedMintUrl };
+    const topped = await params.continuePlan({
+      baseUrl: params.baseUrl,
+      token: key,
+      legs: rest,
+      requiredSats: shortfall,
+      startAvailableSats: available,
+      excludeMints: params.excludeMints,
+      signal: params.signal,
+      mode: params.mode,
+    }).catch((error): TopUpResult => {
+      if ((error as Error)?.name !== "AbortError" || isProviderPrewriteError(error)) throw error;
+      // Creation already persisted the bootstrap credit. Cancellation must not
+      // cause a new credential to be created or the first deposit to be lost.
+      return { success: false, partial: true, creditedSats: 0, message: "Funding cancelled after bootstrap" };
     });
+    if (topped.lightningPending) {
+      // A melt is in flight: fail over nowhere, or another provider gets
+      // funded for the same request.
+      throw this._pendingFundingError(
+        undefined,
+        params.amount,
+        topped.message,
+      );
+    }
+    if (!topped.success) {
+      // Keep the credit already earned; the caller's request may still be
+      // served, and the reactive top-up can plan again from fresh balances.
+      this._log(params.logger,
+        "WARN",
+        `[RoutstrClient] _spendToken: planned funding for ${params.baseUrl} credited ${topped.creditedSats ?? 0} sats, short of ${shortfall}`,
+      );
+    }
+    return { key, selectedMintUrl };
   }
 
   /**
@@ -4780,134 +4786,138 @@ export class RoutstrClient {
 
     throwIfFundingAborted(params.signal);
     if (!parentApiKey) {
-      this.balanceManager.assertNoUnresolvedTopUp(baseUrl);
-      const policy = PROPORTIONAL_TOPUP_POLICY;
-      const lightningSizing: LightningSizingRequest = {
-        requiredSats: amount,
-        providerKeyAvailableSats: 0,
-        policy,
-      };
-
-      // Confirm or block an already-dispatched Lightning create invoice
-      // before a wallet read or Cashu attempt can strand the open invoice.
-      const reconciled = await this._reconcilePendingLightningCreate(
-        baseUrl,
-        lightningSizing,
-        params.mode,
-        params.signal,
-        params.logger,
-      );
-      if (reconciled) parentApiKey = this.storageAdapter.getApiKey(baseUrl);
-
-      if (!parentApiKey) {
-        const refundTimedOut = new Set<string>();
-        const prepare = () => this.balanceManager.planProviderFunding({
-          baseUrl, mintUrl, requiredSats: amount, excludeMints, signal: params.signal,
-          sizing: lightningSizing, lightningFeeReserveSats: this.lightningMaxFeeSats,
-        });
-        let snapshot = await prepare();
-        if (!snapshot.plan.feasible && amount > 0) {
-          await this.balanceManager.raiseCashuLiquidity(
-            baseUrl, mintUrl, Math.max(Math.ceil(amount), policy.minimumDeposit),
-            params.signal, params.mode, excludeMints, refundTimedOut, this.lightningMaxFeeSats,
-          );
-          snapshot = await prepare();
-        }
+      await this.balanceManager.settleProviderFunding(baseUrl, async continuePlan => {
         throwIfFundingAborted(params.signal);
-        const { plan, spendable, computed } = snapshot;
-        lightningSizing.walletSpendableSats = spendable;
-        lightningSizing.excludeMints = excludeMints;
-        const initialAmount = plan.feasible ? plan.totalSats : computed!.cashuAttemptSats;
-        if (plan.feasible && plan.legs.length > 1) {
-          const planned = await this._createKeyFromPlan({ ...params, legs: plan.legs });
-          if (!planned) throw new InsufficientBalanceError(amount, spendable, 0, "");
-          selectedMintUrl = planned.selectedMintUrl;
-        } else {
-          this._log(params.logger,
-            "DEBUG",
-            `[RoutstrClient] _spendToken: No existing API key for ${baseUrl}, creating new one via Cashu (amount=${initialAmount}, required=${amount}, walletSpendable=${spendable})`
-          );
-          const rateLimitedMints = this.balanceManager.getRateLimitedMints(baseUrl);
-          const excludedForCashu = [...new Set([...excludeMints, ...rateLimitedMints])];
-          let spendResult: Awaited<ReturnType<CashuSpender["spend"]>> | undefined;
-          let createdKey: string | undefined;
-          let cashuFailure: unknown;
-          try {
-            spendResult = await this.cashuSpender.spend({
-              enclavaMode: params.mode,
-              mintUrl: mintUrl,
-              amount: initialAmount,
-              baseUrl,
-              excludeMints: excludedForCashu,
-              rateLimitedMints,
-              signal: params.signal,
-              refundTimedOut,
-            });
-            if (spendResult.token) {
-              selectedMintUrl = spendResult.selectedMintUrl;
-              createdKey = await this._adoptBootstrapCashuKey(
-                baseUrl,
-                spendResult.token,
-                params.logger,
-              );
-            }
-          } catch (error) {
-            cashuFailure = error;
-            // A network, adapter or prewrite failure is not a funding gap: report
-            // it. A plain insufficient-balance result is: no single deposit can
-            // carry the bootstrap amount, but several smaller ones may still
-            // cover the request.
-            if (isProviderPrewriteError(error) || !isInsufficientBalanceError(error)) throw error;
-          }
-
-          const cashuUnavailable = cashuFailure
-            ? fundingUnavailableReason(cashuFailure)
-            : spendResult?.errorDetails?.fundingUnavailable;
-
-          if (!createdKey && cashuUnavailable) {
-            const outcome = await this._tryLightningCreate(
-              baseUrl, lightningSizing, params.mode, params.signal, params.logger
-            );
-            if (outcome.state === "funded") {
-              createdKey = this.storageAdapter.getApiKey(baseUrl)?.key;
-            } else if (
-              outcome.state === "pending" ||
-              this.getLightningFunding().hasOpenPendingInvoice(baseUrl, "create")
-            ) {
-              const fundingError = cashuFailure ??
-                Object.assign(
-                  new Error(`Cashu funding unavailable: ${spendResult?.error ?? "unknown error"}`),
-                  { fundingUnavailable: spendResult?.errorDetails?.fundingUnavailable },
-                );
-              throw this._pendingFundingError(
-                fundingError,
-                initialAmount,
-                outcome.state === "pending"
-                  ? outcome.message
-                  : "A Lightning funding invoice is still open; not starting a second deposit",
-              );
-            }
-          }
-
-          if (!createdKey) {
-            if (cashuFailure) throw cashuFailure;
-            this._log(params.logger,
-              "ERROR",
-              `[RoutstrClient] _spendToken: Failed to create Cashu token for API key creation, error:`,
-              spendResult?.error
-            );
-            throw new Error(
-              `[RoutstrClient] _spendToken: Failed to create Cashu token for API key creation, error: ${spendResult?.error}`
-            );
-          }
-        }
         parentApiKey = this.storageAdapter.getApiKey(baseUrl);
+        if (parentApiKey) return;
+        this.balanceManager.assertNoUnresolvedTopUp(baseUrl);
+        const policy = PROPORTIONAL_TOPUP_POLICY;
+        const lightningSizing: LightningSizingRequest = {
+          requiredSats: amount,
+          providerKeyAvailableSats: 0,
+          policy,
+        };
+
+        // Confirm or block an already-dispatched Lightning create invoice
+        // before a wallet read or Cashu attempt can strand the open invoice.
+        const reconciled = await this._reconcilePendingLightningCreate(
+          baseUrl,
+          lightningSizing,
+          params.mode,
+          params.signal,
+          params.logger,
+        );
+        if (reconciled) parentApiKey = this.storageAdapter.getApiKey(baseUrl);
+
         if (!parentApiKey) {
-          throw new Error(
-            `[RoutstrClient] _spendToken: funding did not store an API key for ${baseUrl}`
-          );
+          const refundTimedOut = new Set<string>();
+          const prepare = () => this.balanceManager.planProviderFunding({
+            baseUrl, mintUrl, requiredSats: amount, excludeMints, signal: params.signal,
+            sizing: lightningSizing, lightningFeeReserveSats: this.lightningMaxFeeSats,
+          });
+          let snapshot = await prepare();
+          if (!snapshot.plan.feasible && amount > 0) {
+            await this.balanceManager.raiseCashuLiquidity(
+              baseUrl, mintUrl, Math.max(Math.ceil(amount), policy.minimumDeposit),
+              params.signal, params.mode, excludeMints, refundTimedOut, this.lightningMaxFeeSats,
+            );
+            snapshot = await prepare();
+          }
+          throwIfFundingAborted(params.signal);
+          const { plan, spendable, computed } = snapshot;
+          lightningSizing.walletSpendableSats = spendable;
+          lightningSizing.excludeMints = excludeMints;
+          const initialAmount = plan.feasible ? plan.totalSats : computed!.cashuAttemptSats;
+          if (plan.feasible && plan.legs.length > 1) {
+            const planned = await this._createKeyFromPlan({ ...params, legs: plan.legs, continuePlan });
+            if (!planned) throw new InsufficientBalanceError(amount, spendable, 0, "");
+            selectedMintUrl = planned.selectedMintUrl;
+          } else {
+            this._log(params.logger,
+              "DEBUG",
+              `[RoutstrClient] _spendToken: No existing API key for ${baseUrl}, creating new one via Cashu (amount=${initialAmount}, required=${amount}, walletSpendable=${spendable})`
+            );
+            const rateLimitedMints = this.balanceManager.getRateLimitedMints(baseUrl);
+            const excludedForCashu = [...new Set([...excludeMints, ...rateLimitedMints])];
+            let spendResult: Awaited<ReturnType<CashuSpender["spend"]>> | undefined;
+            let createdKey: string | undefined;
+            let cashuFailure: unknown;
+            try {
+              spendResult = await this.cashuSpender.spend({
+                enclavaMode: params.mode,
+                mintUrl: mintUrl,
+                amount: initialAmount,
+                baseUrl,
+                excludeMints: excludedForCashu,
+                rateLimitedMints,
+                signal: params.signal,
+                refundTimedOut,
+              });
+              if (spendResult.token) {
+                selectedMintUrl = spendResult.selectedMintUrl;
+                createdKey = await this._adoptBootstrapCashuKey(
+                  baseUrl,
+                  spendResult.token,
+                  params.logger,
+                );
+              }
+            } catch (error) {
+              cashuFailure = error;
+              // Split plans ran above. Only a funding gap can trigger the
+              // single-invoice Lightning fallback, never an ambiguous failure.
+              if (isProviderPrewriteError(error) || !isInsufficientBalanceError(error)) throw error;
+            }
+
+            const cashuUnavailable = cashuFailure
+              ? fundingUnavailableReason(cashuFailure)
+              : spendResult?.errorDetails?.fundingUnavailable;
+
+            if (!createdKey && cashuUnavailable) {
+              const outcome = await this._tryLightningCreate(
+                baseUrl, lightningSizing, params.mode, params.signal, params.logger
+              );
+              if (outcome.state === "funded") {
+                createdKey = this.storageAdapter.getApiKey(baseUrl)?.key;
+              } else if (
+                outcome.state === "pending" ||
+                this.getLightningFunding().hasOpenPendingInvoice(baseUrl, "create")
+              ) {
+                const fundingError = cashuFailure ??
+                  Object.assign(
+                    new Error(`Cashu funding unavailable: ${spendResult?.error ?? "unknown error"}`),
+                    { fundingUnavailable: spendResult?.errorDetails?.fundingUnavailable },
+                  );
+                throw this._pendingFundingError(
+                  fundingError,
+                  initialAmount,
+                  outcome.state === "pending"
+                    ? outcome.message
+                    : "A Lightning funding invoice is still open; not starting a second deposit",
+                );
+              }
+            }
+
+            if (!createdKey) {
+              if (cashuFailure) throw cashuFailure;
+              this._log(params.logger,
+                "ERROR",
+                `[RoutstrClient] _spendToken: Failed to create Cashu token for API key creation, error:`,
+                spendResult?.error
+              );
+              throw new Error(
+                `[RoutstrClient] _spendToken: Failed to create Cashu token for API key creation, error: ${spendResult?.error}`
+              );
+            }
+          }
+          parentApiKey = this.storageAdapter.getApiKey(baseUrl);
+          if (!parentApiKey) {
+            throw new Error(
+              `[RoutstrClient] _spendToken: funding did not store an API key for ${baseUrl}`
+            );
+          }
         }
-      }
+      });
+      parentApiKey = this.storageAdapter.getApiKey(baseUrl);
     } else {
       this._log(params.logger,
         "DEBUG",
