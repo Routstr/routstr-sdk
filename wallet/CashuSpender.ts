@@ -61,6 +61,9 @@ export interface SpendOptions {
 
   /** Specific provider baseUrls to refund (if not provided, refunds all except current) */
   refundBaseUrls?: string[];
+
+  /** Donors that timed out while automatic liquidity raising; shared with mint selection. */
+  refundTimedOut?: Set<string>;
 }
 
 type DebugLevel = "DEBUG" | "WARN" | "ERROR";
@@ -478,7 +481,7 @@ export class CashuSpender {
     let spentAmount = adjustedAmount;
 
     if (this.balanceManager) {
-      const tokenResult = await this.balanceManager.createProviderToken({
+      const tokenOptions = {
         mode: options.enclavaMode,
         mintUrl,
         baseUrl,
@@ -488,7 +491,10 @@ export class CashuSpender {
         rateLimitedMints: options.rateLimitedMints,
         retryCount,
         signal,
-      });
+      };
+      const tokenResult = options.refundTimedOut
+        ? await this.balanceManager.createProviderToken(tokenOptions, false, options.refundTimedOut)
+        : await this.balanceManager.createProviderToken(tokenOptions);
 
       if (!tokenResult.success || !tokenResult.token) {
         if (tokenResult.providerMintsShort) {

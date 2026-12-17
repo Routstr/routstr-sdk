@@ -163,15 +163,16 @@ describe("RoutstrClient proactive (pre-request) topup", () => {
     topUpIfNeeded(client);
 
     await vi.waitFor(() => expect(topUp).toHaveBeenCalledOnce());
-    // target = 100 * 1.4 = 140; shortfall = 140 - 20 = 120 (floor 21)
-    expect(topUp).toHaveBeenCalledWith({
+    // wallet is empty → minimum useful Cashu probe = 100 - 20 = 80
+    expect(topUp).toHaveBeenCalledWith(expect.objectContaining({
       mode: "off",
       signal: expect.any(AbortSignal),
       mintUrl: MINT_URL,
       baseUrl: BASE_URL,
-      amount: 120,
+      amount: 80,
       token: API_KEY,
-    });
+      sizing: expect.objectContaining({ requiredSats: 100, providerKeyAvailableSats: 20 }),
+    }));
     // No optimistic stale snapshot write: only provider reads establish balance.
     expect(updateApiKeyBalance).not.toHaveBeenCalled();
   });
@@ -195,14 +196,15 @@ describe("RoutstrClient proactive (pre-request) topup", () => {
     topUpIfNeeded(client, { tokenBalance: 120, tokenReserved: 30 });
 
     await vi.waitFor(() => expect(topUp).toHaveBeenCalledOnce());
-    expect(topUp).toHaveBeenCalledWith({
+    expect(topUp).toHaveBeenCalledWith(expect.objectContaining({
       mode: "off",
       signal: expect.any(AbortSignal),
       mintUrl: MINT_URL,
       baseUrl: BASE_URL,
       amount: 21,
       token: API_KEY,
-    });
+      sizing: expect.objectContaining({ requiredSats: 100, providerKeyAvailableSats: 120 }),
+    }));
     expect(updateApiKeyBalance).not.toHaveBeenCalled();
   });
 
@@ -223,14 +225,15 @@ describe("RoutstrClient proactive (pre-request) topup", () => {
 
     await vi.waitFor(() => expect(topUp).toHaveBeenCalledOnce());
     // floor = 0.21 * 100 = 21
-    expect(topUp).toHaveBeenCalledWith({
+    expect(topUp).toHaveBeenCalledWith(expect.objectContaining({
       mode: "off",
       signal: expect.any(AbortSignal),
       mintUrl: MINT_URL,
       baseUrl: BASE_URL,
       amount: 21,
       token: API_KEY,
-    });
+      sizing: expect.objectContaining({ requiredSats: 100, providerKeyAvailableSats: 125 }),
+    }));
   });
 
   it("never tops up less than the minimum deposit", async () => {
@@ -247,14 +250,15 @@ describe("RoutstrClient proactive (pre-request) topup", () => {
     topUpIfNeeded(client, { requiredSats: 3, tokenBalance: 3.5 });
 
     await vi.waitFor(() => expect(topUp).toHaveBeenCalledOnce());
-    expect(topUp).toHaveBeenCalledWith({
+    expect(topUp).toHaveBeenCalledWith(expect.objectContaining({
       mode: "off",
       signal: expect.any(AbortSignal),
       mintUrl: MINT_URL,
       baseUrl: BASE_URL,
       amount: 7,
       token: API_KEY,
-    });
+      sizing: expect.objectContaining({ requiredSats: 3, providerKeyAvailableSats: 3.5 }),
+    }));
   });
 
   it("ignores a stale low snapshot when the fresh balance covers the target", async () => {

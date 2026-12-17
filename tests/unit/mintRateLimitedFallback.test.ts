@@ -319,7 +319,7 @@ describe("RoutstrClient._handleErrorResponse — 503 cashu_mint_rate_limited", (
     const requestSpy = vi.spyOn(client as any, "_makeRequest");
 
     // Exercise actual mint selection/spending: B's 20 sats cannot cover the
-    // expensive request's 140-sat bootstrap deposit. Two failures previously
+    // expensive request's minimum 100-sat bootstrap deposit. Two failures previously
     // activated a provider-wide cooldown, removing even the cheap model.
     for (let attempt = 0; attempt < 2; attempt++) {
       const token = `${BOOTSTRAP_TOKEN}_${attempt}`;
@@ -333,7 +333,7 @@ describe("RoutstrClient._handleErrorResponse — 503 cashu_mint_rate_limited", (
         0
       )).rejects.toMatchObject({
         name: "InsufficientBalanceError", fundingUnavailable: "rate-limited-mint",
-        required: 140, available: 1020, maxMintUrl: MINT_URL, maxMintBalance: 1000,
+        required: 100, available: 1020, maxMintUrl: MINT_URL, maxMintBalance: 1000,
       });
       expect(storage.getApiKey(BASE_URL)).toBeNull();
     }

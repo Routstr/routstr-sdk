@@ -47,6 +47,15 @@ import type { SdkStore } from "../storage/store";
 import { CashuSpender } from "../wallet/CashuSpender";
 import { BalanceManager, ProviderTopUpUnresolvedError, isProviderTopUpUnresolvedError } from "../wallet/BalanceManager";
 import { LightningFunding } from "../wallet/LightningFunding";
+import {
+  computeTopupSizing,
+  MIN_DEPOSIT_SATS,
+  PROPORTIONAL_TOPUP_POLICY,
+  PROACTIVE_TOPUP_MIN_FRACTION,
+  REACTIVE_TOPUP_POLICY,
+  TOPUP_MARGIN,
+  type LightningSizingRequest,
+} from "../wallet/topupSizing";
 import { ProviderManager, completionCapFromBody } from "./ProviderManager";
 import { MODEL_PATH_HEADER, canonicalModelPath, modelPathCandidateKey, selectorModelId } from "../utils/modelPaths";
 import type { ModelPathLimits, ModelPathSatsPricing } from "../utils/modelPaths";
@@ -127,8 +136,6 @@ export type AlertLevel = "max" | "min";
  */
 export type RoutstrClientMode = "apikeys";
 export type DebugLevel = "DEBUG" | "WARN" | "ERROR";
-
-const TOPUP_MARGIN = 1.4;
 
 // Inference headers the caller intends the provider to see. Payment and
 // attribution credentials are handled separately and never copied from here.
@@ -368,14 +375,12 @@ function hasImageInput(body: unknown): boolean {
 
 /** Floor for proactive topup amounts as a fraction of the request price,
  *  mirroring the 402 handler's heuristic. */
-const PROACTIVE_TOPUP_MIN_FRACTION = 0.21;
 
 /**
  * Smallest deposit, in sats, for a new API key or a top-up. A cheap request
  * can price well under 1 sat, and a 1-sat token is worth no more than the
  * fee to redeem it at a 100 ppk mint, so the node refuses it.
  */
-const MIN_DEPOSIT_SATS = 7;
 
 // Module-level: `routeRequests` builds a new client per call. Reservations
 // belong to a provider/key, even when callers use different wallet adapters.
@@ -2851,9 +2856,9 @@ export class RoutstrClient {
                   mode: params.mode, signal, mintUrl, baseUrl, token: params.token,
                   requiredSats: params.requiredSats,
                   targetSats: params.requiredSats,
-                  shortfallMultiplier: TOPUP_MARGIN,
                   minimumFraction: 0.21 * TOPUP_MARGIN,
                   minimumDeposit: MIN_DEPOSIT_SATS,
+                  sizingPolicy: REACTIVE_TOPUP_POLICY,
                 }),
               params.signal
             );
@@ -4213,7 +4218,12 @@ export class RoutstrClient {
     const totalBalance = Object.values(balances).reduce((sum, v) => sum + v, 0);
 
     if (totalBalance <= 0) {
-      throw new InsufficientBalanceError(1, 0);
+      // Other provider keys may hold refundable balance that liquidity raising
+      // will pull back before creating this key.
+      const refundable = this.storageAdapter
+        .getApiKeyDistribution()
+        .some((entry) => entry.baseUrl !== baseUrl && entry.amount > 0);
+      if (!refundable) throw new InsufficientBalanceError(1, 0);
     }
   }
 
@@ -4327,6 +4337,7 @@ export class RoutstrClient {
         targetSats: snapshot.requiredSats * TOPUP_MARGIN,
         minimumFraction: PROACTIVE_TOPUP_MIN_FRACTION,
         minimumDeposit: MIN_DEPOSIT_SATS,
+        sizingPolicy: PROPORTIONAL_TOPUP_POLICY,
       });
     } catch (e) {
       // Preserve explicit pre-send cancellation for _topUpOnce's live-newcomer
@@ -4385,10 +4396,6 @@ export class RoutstrClient {
     return awaitWithAbort(entry.promise, signal);
   }
 
-  private _bootstrapDepositAmount(requiredSats: number): number {
-    return Math.max(Math.ceil(requiredSats * TOPUP_MARGIN), MIN_DEPOSIT_SATS);
-  }
-
   private getLightningFunding(): LightningFunding {
     if (!this.lightningFundingCoordinator) {
       this.lightningFundingCoordinator = new LightningFunding(
@@ -4429,7 +4436,7 @@ export class RoutstrClient {
   /** Fund a new provider key over Lightning after Cashu funding failed. */
   private async _tryLightningCreate(
     baseUrl: string,
-    amountSats: number,
+    sizing: LightningSizingRequest,
     mode: EnclavaMode,
     signal?: AbortSignal,
     logger?: SdkLogger,
@@ -4439,7 +4446,7 @@ export class RoutstrClient {
       const result = await coordinator.fund({
         baseUrl,
         purpose: "create",
-        amountSats,
+        sizing,
         signal,
         fetcher: this._lightningFetcher(baseUrl, mode),
       });
@@ -4485,14 +4492,14 @@ export class RoutstrClient {
    */
   private async _reconcilePendingLightningCreate(
     baseUrl: string,
-    amountSats: number,
+    sizing: LightningSizingRequest,
     mode: EnclavaMode,
     signal?: AbortSignal,
     logger?: SdkLogger,
   ): Promise<{ key: string } | undefined> {
     const coordinator = this.getLightningFunding();
     if (!coordinator.hasOpenPendingInvoice(baseUrl, "create")) return undefined;
-    const outcome = await this._tryLightningCreate(baseUrl, amountSats, mode, signal, logger);
+    const outcome = await this._tryLightningCreate(baseUrl, sizing, mode, signal, logger);
     if (outcome.state === "funded") {
       const stored = this.storageAdapter.getApiKey(baseUrl);
       if (!stored) {
@@ -4505,7 +4512,7 @@ export class RoutstrClient {
     if (coordinator.hasOpenPendingInvoice(baseUrl, "create")) {
       throw this._pendingFundingError(
         undefined,
-        amountSats,
+        sizing.requiredSats,
         outcome.state === "pending"
           ? outcome.message
           : "A previous Lightning funding invoice is still open; not starting a second deposit",
@@ -4589,13 +4596,18 @@ export class RoutstrClient {
     throwIfFundingAborted(params.signal);
     if (!parentApiKey) {
       this.balanceManager.assertNoUnresolvedTopUp(baseUrl);
-      const initialAmount = this._bootstrapDepositAmount(amount);
+      const policy = PROPORTIONAL_TOPUP_POLICY;
+      const lightningSizing: LightningSizingRequest = {
+        requiredSats: amount,
+        providerKeyAvailableSats: 0,
+        policy,
+      };
 
       // Confirm or block an already-dispatched Lightning create invoice
-      // before Cashu can store a different key and strand the open invoice.
+      // before a wallet read or Cashu attempt can strand the open invoice.
       const reconciled = await this._reconcilePendingLightningCreate(
         baseUrl,
-        initialAmount,
+        lightningSizing,
         params.mode,
         params.signal,
         params.logger,
@@ -4603,9 +4615,39 @@ export class RoutstrClient {
       if (reconciled) parentApiKey = this.storageAdapter.getApiKey(baseUrl);
 
       if (!parentApiKey) {
+        const refundTimedOut = new Set<string>();
+        let spendable = await this.balanceManager.getCashuSpendableWalletSats(baseUrl, excludeMints);
+        let sizing = computeTopupSizing({
+          requiredSats: amount,
+          providerKeyAvailableSats: 0,
+          walletSpendableSats: spendable,
+          policy,
+        });
+        if (!sizing.sufficient && sizing.neededDepositSats > 0) {
+          await this.balanceManager.raiseCashuLiquidity(
+            baseUrl,
+            mintUrl,
+            Math.max(sizing.neededDepositSats, Math.floor(policy.minimumDeposit)),
+            params.signal,
+            params.mode,
+            excludeMints,
+            refundTimedOut,
+          );
+          spendable = await this.balanceManager.getCashuSpendableWalletSats(baseUrl, excludeMints);
+          sizing = computeTopupSizing({
+            requiredSats: amount,
+            providerKeyAvailableSats: 0,
+            walletSpendableSats: spendable,
+            policy,
+          });
+        }
+        throwIfFundingAborted(params.signal);
+        const initialAmount = sizing.cashuAttemptSats;
+        const fundingRequired = sizing.desiredDepositSats || initialAmount;
+
         this._log(params.logger,
           "DEBUG",
-          `[RoutstrClient] _spendToken: No existing API key for ${baseUrl}, creating new one via Cashu`
+          `[RoutstrClient] _spendToken: No existing API key for ${baseUrl}, creating new one via Cashu (amount=${initialAmount}, required=${amount}, walletSpendable=${spendable})`
         );
         const rateLimitedMints = this.balanceManager.getRateLimitedMints(baseUrl);
         let spendResult: Awaited<ReturnType<CashuSpender["spend"]>> | undefined;
@@ -4619,11 +4661,12 @@ export class RoutstrClient {
             excludeMints: [...new Set([...excludeMints, ...rateLimitedMints])],
             rateLimitedMints,
             signal: params.signal,
+            refundTimedOut,
           });
         } catch (error) {
           if (!fundingUnavailableReason(error)) throw error;
           const outcome = await this._tryLightningCreate(
-            baseUrl, initialAmount, params.mode, params.signal, params.logger
+            baseUrl, lightningSizing, params.mode, params.signal, params.logger
           );
           if (outcome.state === "funded") {
             lightningFunded = true;
@@ -4633,7 +4676,7 @@ export class RoutstrClient {
           ) {
             throw this._pendingFundingError(
               error,
-              initialAmount,
+              fundingRequired,
               outcome.state === "pending"
                 ? outcome.message
                 : "A Lightning funding invoice is still open; not starting a second deposit",
@@ -4653,7 +4696,7 @@ export class RoutstrClient {
         } else if (spendResult && !spendResult.token) {
           if (spendResult.errorDetails?.fundingUnavailable) {
             const outcome = await this._tryLightningCreate(
-              baseUrl, initialAmount, params.mode, params.signal, params.logger
+              baseUrl, lightningSizing, params.mode, params.signal, params.logger
             );
             if (outcome.state === "funded") {
               lightningFunded = true;
@@ -4668,7 +4711,7 @@ export class RoutstrClient {
               );
               throw this._pendingFundingError(
                 fundingError,
-                initialAmount,
+                fundingRequired,
                 outcome.state === "pending"
                   ? outcome.message
                   : "A Lightning funding invoice is still open; not starting a second deposit",

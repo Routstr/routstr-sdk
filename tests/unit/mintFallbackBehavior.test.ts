@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { BalanceManager, ProviderTopUpUnresolvedError } from "../../wallet/BalanceManager";
 import type { DiscoveryAdapter } from "../../discovery/interfaces";
 import type { StorageAdapter, WalletAdapter } from "../../wallet/interfaces";
+import { PROPORTIONAL_TOPUP_POLICY } from "../../wallet/topupSizing";
 
 const PROVIDER = "https://provider.example.com/";
 const MINT_A = "https://mint-a.example.com";
@@ -311,4 +312,52 @@ describe("topup recovery spending invariant", () => {
     expect(tokens).toEqual([`token:${MINT_A}`]);
     expect(cached).toEqual([]);
   });
+
+  it("re-sizes a sized top-up against the next mint after mint failover", async () => {
+    const testWallet = wallet();
+    testWallet.getBalances = async () => ({ [MINT_A]: 4_000, [MINT_B]: 120 });
+    const manager = new BalanceManager(testWallet, storage, discovery);
+    const createSpy = vi
+      .spyOn(manager, "createProviderToken")
+      .mockResolvedValueOnce({ success: true, token: "token-a", selectedMintUrl: MINT_A })
+      .mockResolvedValueOnce({ success: true, token: "token-b", selectedMintUrl: MINT_B });
+    vi.spyOn(manager as any, "_recoverFailedTopUp").mockResolvedValue(true);
+    vi.spyOn(manager as any, "_postTopUp")
+      .mockResolvedValueOnce({
+        success: false,
+        error: "Source mint not trusted",
+        parsedError: {
+          type: "untrusted_mint",
+          code: "cashu_untrusted_source_mint",
+          raw: false,
+        },
+      })
+      .mockResolvedValueOnce({ success: true });
+
+    const result = await (manager as any)._topUpImpl({
+      mintUrl: MINT_A,
+      baseUrl: PROVIDER,
+      amount: 300,
+      token: "api-key",
+      mode: "off",
+      sizing: {
+        requiredSats: 100,
+        providerKeyAvailableSats: 0,
+        policy: PROPORTIONAL_TOPUP_POLICY,
+      },
+    });
+
+    expect(result.success).toBe(true);
+    expect(createSpy).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({ amount: 300 }),
+      true,
+    );
+    expect(createSpy).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({ amount: 120, excludeMints: [MINT_A] }),
+      true,
+    );
+  });
+
 });

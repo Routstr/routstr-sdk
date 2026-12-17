@@ -5,3 +5,4 @@ export * from "./BalanceManager";
 
 export * from "./LightningPayments";
 export * from "./LightningFunding";
+export * from "./topupSizing";

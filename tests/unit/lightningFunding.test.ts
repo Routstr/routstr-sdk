@@ -18,6 +18,7 @@ import type {
 } from "../../wallet/interfaces";
 import type { LightningInvoice, LightningInvoiceStatus } from "../../wallet/LightningPayments";
 import { bolt11Fixture, bolt11WithHrp } from "../fixtures/bolt11";
+import { PROPORTIONAL_TOPUP_POLICY } from "../../wallet/topupSizing";
 
 const baseUrl = "https://provider.example/";
 const fingerprint = (key: string) => bytesToHex(sha256(utf8ToBytes(key)));
@@ -364,9 +365,13 @@ describe("LightningFunding coordinator", () => {
     expect(storage.getLightningInvoicesForBaseUrl?.(baseUrl)).toEqual([]);
   });
 
-  it("returns unavailable without a provider call when no active mint exists", async () => {
+  it("returns unavailable without a provider call when no active or funded mint exists", async () => {
     const storage = (await setupStorage()).storage;
-    const { wallet, sendBolt11 } = setupWallet({ getActiveMintUrl: () => null });
+    const { wallet, sendBolt11 } = setupWallet({
+      getActiveMintUrl: () => null,
+      getBalances: async () => ({}),
+      getMintUnits: () => ({}),
+    });
     const provider = queueFetch();
     const result = await funding(wallet, storage, provider.fetcher).fund({
       baseUrl,
@@ -401,6 +406,190 @@ describe("LightningFunding coordinator", () => {
     expect(provider.fetcherMock).not.toHaveBeenCalled();
     expect(sendBolt11).not.toHaveBeenCalled();
     expect(storage.getLightningInvoicesForBaseUrl?.(baseUrl)).toEqual([]);
+  });
+
+  it("falls back to another funded mint when the active mint is too small", async () => {
+    const otherMint = "https://mint-b.example/";
+    const storage = (await setupStorage()).storage;
+    const { wallet, sendBolt11 } = setupWallet({
+      getBalances: async () => ({ [mintUrl]: 50, [otherMint]: 500 }),
+      getMintUnits: () => ({ [mintUrl]: "sat", [otherMint]: "sat" }),
+    });
+    const provider = queueFetch([
+      invoiceFor("inv-other", { amount_sats: 140 }),
+      paidStatus("sk-other", { amount_sats: 140 }),
+      { balance: 140_000, reserved: 0 },
+    ]);
+
+    const result = await funding(wallet, storage, provider.fetcher).fund({
+      baseUrl,
+      purpose: "create",
+      sizing: {
+        requiredSats: 100,
+        providerKeyAvailableSats: 0,
+        policy: PROPORTIONAL_TOPUP_POLICY,
+      },
+      maxFee: 10,
+    });
+
+    expect(result).toMatchObject({ state: "funded", invoice: invoiceFor("inv-other", { amount_sats: 140 }) });
+    expect(sendBolt11).toHaveBeenCalledWith(bolt11Fixture("inv-other", 140), {
+      mintUrl: otherMint,
+      maxFee: 10,
+      expectedAmountSats: 140,
+    });
+    expect(provider.calls[0].body).toEqual({ amount_sats: 140, purpose: "create" });
+  });
+
+  it("sizes per mint after subtracting the Lightning fee reserve", async () => {
+    const storage = (await setupStorage()).storage;
+    // 130 sats − 10 maxFee = 120 spendable → target 140 clamped to 120.
+    const { wallet, sendBolt11 } = setupWallet({
+      getBalances: async () => ({ [mintUrl]: 130 }),
+    });
+    const provider = queueFetch([
+      invoiceFor("inv-fee", { amount_sats: 120 }),
+      paidStatus("sk-fee", { amount_sats: 120 }),
+      { balance: 120_000, reserved: 0 },
+    ]);
+
+    const result = await funding(wallet, storage, provider.fetcher).fund({
+      baseUrl,
+      purpose: "create",
+      sizing: {
+        requiredSats: 100,
+        providerKeyAvailableSats: 0,
+        policy: PROPORTIONAL_TOPUP_POLICY,
+      },
+      maxFee: 10,
+    });
+
+    expect(result).toMatchObject({ state: "funded", invoice: invoiceFor("inv-fee", { amount_sats: 120 }) });
+    expect(sendBolt11).toHaveBeenCalledWith(bolt11Fixture("inv-fee", 120), {
+      mintUrl,
+      maxFee: 10,
+      expectedAmountSats: 120,
+    });
+  });
+
+  it("tries the next funded mint when the adapter refuses a mint before melting", async () => {
+    const otherMint = "https://mint-b.example/";
+    const storage = (await setupStorage()).storage;
+    const { wallet, sendBolt11 } = setupWallet({
+      getBalances: async () => ({ [mintUrl]: 1_000, [otherMint]: 900 }),
+      getMintUnits: () => ({ [mintUrl]: "sat", [otherMint]: "sat" }),
+    });
+    sendBolt11.mockRejectedValueOnce(new Error("No trusted mint available for Lightning payment"));
+    const provider = queueFetch([
+      invoiceFor("inv-a", { amount_sats: 198 }),
+      invoiceFor("inv-b", { amount_sats: 178 }),
+      paidStatus("sk-multi", { amount_sats: 178 }),
+      { balance: 178_000, reserved: 0 },
+    ]);
+
+    const result = await funding(wallet, storage, provider.fetcher).fund({
+      baseUrl,
+      purpose: "create",
+      sizing: {
+        requiredSats: 100,
+        providerKeyAvailableSats: 0,
+        policy: PROPORTIONAL_TOPUP_POLICY,
+      },
+      maxFee: 10,
+    });
+
+    expect(result).toMatchObject({ state: "funded", invoice: invoiceFor("inv-b", { amount_sats: 178 }) });
+    expect(sendBolt11).toHaveBeenNthCalledWith(1, bolt11Fixture("inv-a", 198), {
+      mintUrl,
+      maxFee: 10,
+      expectedAmountSats: 198,
+    });
+    expect(sendBolt11).toHaveBeenNthCalledWith(2, bolt11Fixture("inv-b", 178), {
+      mintUrl: otherMint,
+      maxFee: 10,
+      expectedAmountSats: 178,
+    });
+    expect(provider.calls.filter((call) => call.url.endsWith("/v2/lightning/invoice"))).toHaveLength(2);
+  });
+
+  it("scales the fee reserve cap for larger sized invoices", async () => {
+    const storage = (await setupStorage()).storage;
+    const { wallet, sendBolt11 } = setupWallet({
+      getBalances: async () => ({ [mintUrl]: 10_000 }),
+    });
+    const provider = queueFetch([
+      invoiceFor("inv-large", { amount_sats: 1500 }),
+      paidStatus("sk-large", { amount_sats: 1500 }),
+      { balance: 1_500_000, reserved: 0 },
+    ]);
+
+    const result = await funding(wallet, storage, provider.fetcher).fund({
+      baseUrl,
+      purpose: "create",
+      sizing: {
+        requiredSats: 500,
+        providerKeyAvailableSats: 0,
+        policy: PROPORTIONAL_TOPUP_POLICY,
+      },
+    });
+
+    expect(result).toMatchObject({ state: "funded", invoice: invoiceFor("inv-large", { amount_sats: 1500 }) });
+    expect(sendBolt11).toHaveBeenCalledWith(bolt11Fixture("inv-large", 1500), {
+      mintUrl,
+      maxFee: 45,
+      expectedAmountSats: 1500,
+    });
+  });
+
+  it("fits an exact invoice-plus-fee boundary without dropping the mint", async () => {
+    const storage = (await setupStorage()).storage;
+    // 100 invoice + 3 scaled fee reserve = 103 fits exactly.
+    const { wallet, sendBolt11 } = setupWallet({
+      getBalances: async () => ({ [mintUrl]: 103 }),
+    });
+    const provider = queueFetch([
+      invoiceFor("inv-boundary", { amount_sats: 100 }),
+      paidStatus("sk-boundary", { amount_sats: 100 }),
+      { balance: 100_000, reserved: 0 },
+    ]);
+
+    const result = await funding(wallet, storage, provider.fetcher).fund({
+      baseUrl,
+      purpose: "create",
+      sizing: {
+        requiredSats: 100,
+        providerKeyAvailableSats: 0,
+        policy: PROPORTIONAL_TOPUP_POLICY,
+      },
+    });
+
+    expect(result).toMatchObject({ state: "funded", invoice: invoiceFor("inv-boundary", { amount_sats: 100 }) });
+    expect(sendBolt11).toHaveBeenCalledWith(bolt11Fixture("inv-boundary", 100), {
+      mintUrl,
+      maxFee: 3,
+      expectedAmountSats: 100,
+    });
+  });
+
+  it("does not try another mint after a pending melt", async () => {
+    const otherMint = "https://mint-b.example/";
+    const storage = (await setupStorage()).storage;
+    const { wallet, sendBolt11 } = setupWallet({
+      getBalances: async () => ({ [mintUrl]: 1_000, [otherMint]: 900 }),
+      getMintUnits: () => ({ [mintUrl]: "sat", [otherMint]: "sat" }),
+    });
+    sendBolt11.mockResolvedValueOnce(pendingMelt());
+    const provider = queueFetch([invoiceFor("inv-pending")]);
+
+    const result = await funding(wallet, storage, provider.fetcher).fund({
+      baseUrl,
+      purpose: "create",
+      amountSats: 100,
+    });
+
+    expect(result).toMatchObject({ state: "pending", invoice: invoiceFor("inv-pending") });
+    expect(sendBolt11).toHaveBeenCalledTimes(1);
+    expect(provider.calls.filter((call) => call.url.endsWith("/v2/lightning/invoice"))).toHaveLength(1);
   });
 
   it("requires a stored key before creating a top-up invoice", async () => {

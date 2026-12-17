@@ -471,7 +471,7 @@ describe("LightningFunding wiring: create path", () => {
     expect(storage.getApiKey(BASE_URL)?.key).toBe("sk-new");
     expect(sendBolt11).toHaveBeenCalledWith(bolt11Fixture("inv-create", 140), {
       mintUrl: MINT_URL,
-      maxFee: undefined,
+      maxFee: 5,
       expectedAmountSats: 140,
     });
     const invoiceCall = calls.find((call) => call.url.endsWith("/v2/lightning/invoice"));
@@ -480,7 +480,9 @@ describe("LightningFunding wiring: create path", () => {
   });
 
   it("rethrows the original typed error when Lightning funding is unavailable", async () => {
-    const { client, sendBolt11 } = createClient({ activeMint: null });
+    const { client, wallet, sendBolt11 } = createClient({ activeMint: null });
+    wallet.getBalances = async () => ({});
+    wallet.getMintUnits = () => ({});
     const fetcher = vi.fn(async () => {
       throw new Error("no provider call expected");
     });
@@ -494,6 +496,83 @@ describe("LightningFunding wiring: create path", () => {
     await expect((client as any)._spendToken(spendParams(100))).rejects.toBe(original);
     expect(sendBolt11).not.toHaveBeenCalled();
     expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it("sizes a new Lightning key to the 3x cap from available wallet balance", async () => {
+    const { client, wallet, sendBolt11 } = createClient();
+    wallet.getBalances = async () => ({ [MINT_URL]: 4_000 });
+    wallet.getMintUnits = () => ({ [MINT_URL]: "sat" });
+    const { fetcher, calls } = routeFetch({
+      invoiceAmount: () => invoice("inv-sized", 300),
+      status: () => paidStatus("sk-sized", 300),
+      balance: () => ({ balance: 300_000, reserved: 0 }),
+    });
+    vi.stubGlobal("fetch", fetcher);
+    vi.spyOn(client.getCashuSpender(), "spend").mockRejectedValue(
+      Object.assign(
+        new InsufficientBalanceError(300, 4_000, 4_000, MINT_URL),
+        { fundingUnavailable: "rate-limited-mint" as const },
+      ),
+    );
+
+    const result = await (client as any)._spendToken(spendParams(100));
+
+    expect(result.token).toBe("sk-sized");
+    expect(sendBolt11).toHaveBeenCalledWith(bolt11Fixture("inv-sized", 300), {
+      mintUrl: MINT_URL,
+      maxFee: 9,
+      expectedAmountSats: 300,
+    });
+    const invoiceCall = calls.find((call) => call.url.endsWith("/v2/lightning/invoice"));
+    expect(invoiceCall?.body).toEqual({ amount_sats: 300, purpose: "create" });
+  });
+
+  it("falls back to Lightning when a rate-limited mint holds 130 sats for a 100-sat request", async () => {
+    const { client, wallet, sendBolt11 } = createClient();
+    wallet.getBalances = async () => ({ [MINT_URL]: 130 });
+    wallet.getMintUnits = () => ({ [MINT_URL]: "sat" });
+    client.getBalanceManager().recordMintRateLimit(BASE_URL, MINT_URL);
+    const { fetcher, calls } = routeFetch({
+      invoiceAmount: () => invoice("inv-rl", 126),
+      status: () => paidStatus("sk-rl", 126),
+      balance: () => ({ balance: 126_000, reserved: 0 }),
+    });
+    vi.stubGlobal("fetch", fetcher);
+
+    const result = await (client as any)._spendToken(spendParams(100));
+
+    expect(result.token).toBe("sk-rl");
+    expect(sendBolt11).toHaveBeenCalledWith(bolt11Fixture("inv-rl", 126), {
+      mintUrl: MINT_URL,
+      maxFee: 4,
+      expectedAmountSats: 126,
+    });
+    const invoiceCall = calls.find((call) => call.url.endsWith("/v2/lightning/invoice"));
+    expect(invoiceCall?.body).toEqual({ amount_sats: 126, purpose: "create" });
+  });
+
+  it("falls back to Lightning when the only funded mint is incompatible with the provider", async () => {
+    const otherMint = "https://mint-other.example/";
+    const { client, wallet, sendBolt11 } = createClient();
+    wallet.getBalances = async () => ({ [otherMint]: 130 });
+    wallet.getMintUnits = () => ({ [otherMint]: "sat" });
+    const { fetcher, calls } = routeFetch({
+      invoiceAmount: () => invoice("inv-incompat", 126),
+      status: () => paidStatus("sk-incompat", 126),
+      balance: () => ({ balance: 126_000, reserved: 0 }),
+    });
+    vi.stubGlobal("fetch", fetcher);
+
+    const result = await (client as any)._spendToken(spendParams(100));
+
+    expect(result.token).toBe("sk-incompat");
+    expect(sendBolt11).toHaveBeenCalledWith(bolt11Fixture("inv-incompat", 126), {
+      mintUrl: otherMint,
+      maxFee: 4,
+      expectedAmountSats: 126,
+    });
+    const invoiceCall = calls.find((call) => call.url.endsWith("/v2/lightning/invoice"));
+    expect(invoiceCall?.body).toEqual({ amount_sats: 126, purpose: "create" });
   });
 
   it("coalesces concurrent create funding into one invoice and one melt", async () => {
