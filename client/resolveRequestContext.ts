@@ -186,9 +186,8 @@ export async function resolveRequestContext(
    * label is not a refusal for an enclave. `off` routes over plain HTTPS and
    * keeps the review gate untouched, so there is no bypass to grant.
    *
-   * The predicate is scoped to enclave origins where it is consumed (the
-   * ranking checks `isEnclavaPinned`), so a disabled plain provider is never
-   * re-admitted. The model manager answers the underlying question, and it
+   * Check coverage here because forced selection and initial ranking use
+   * this predicate directly. The model manager checks review state and
    * refuses a manual disable, a negative review on any node advertising the
    * URL, and any discovery exclusion. Assigned once the manager exists.
    */
@@ -230,7 +229,9 @@ export async function resolveRequestContext(
   // that never gates on review state must not acquire a review bypass by
   // accident.
   const scopedReAdmission = enclavaMode === "auto" || enclavaMode === "required"
-    ? (baseUrl: string) => modelManager.enclavaReviewDisableIsOverridable(baseUrl)
+    ? (baseUrl: string) =>
+        input.client?.isEnclavaPinned(baseUrl) === true &&
+        modelManager.enclavaReviewDisableIsOverridable(baseUrl)
     : undefined;
   reviewReAdmitted = scopedReAdmission;
 
