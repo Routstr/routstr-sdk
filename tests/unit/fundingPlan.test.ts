@@ -85,7 +85,7 @@ describe("funding plan: melt fee cap", () => {
     });
     expect(plan.feasible && plan.legs).toEqual([
       { rail: "cashu", mintUrl: "mint-a", amountSats: 70 },
-      { rail: "lightning", mintUrl: "mint-b", amountSats: 30, maxFeeSats: 2 },
+      { rail: "lightning", mintUrl: "mint-b", amountSats: 30, maxFeeSats: 4 },
     ]);
   });
 });
@@ -290,14 +290,15 @@ it("does not consume the leg budget on small Cashu deposits", () => {
   const plan = planFunding({ requiredSats: 100, sources });
   expect(plan.feasible && plan.legs).toEqual([
     { rail: "cashu", mintUrl: "a", amountSats: 40 },
-    { rail: "lightning", mintUrl: "e", amountSats: 60, maxFeeSats: 2 },
+    { rail: "cashu", mintUrl: "b", amountSats: 10 },
+    { rail: "lightning", mintUrl: "e", amountSats: 50, maxFeeSats: 4 },
   ]);
 });
 
 it("counts each eligible mint once and subtracts Lightning reserves", () => {
   const sources = [cashu("a", 600, { lightningAvailable: true }), cashu("a", 600),
     melt("b", 103), cashu("c", 999, { excluded: true }), cashu("d", 999, { cashuRateLimited: true })];
-  expect(combinedSpendableSats(sources)).toBe(700);
+  expect(combinedSpendableSats(sources)).toBe(699);
   expect(combinedSpendableSats(sources, 0)).toBe(703);
 });
 

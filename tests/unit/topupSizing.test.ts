@@ -83,7 +83,8 @@ describe("proportional top-up sizing", () => {
   });
 
   it("computes the largest Lightning invoice that fits balance plus fee", () => {
-    expect(maxLightningInvoiceSats(103)).toBe(100); // 100 + 3 = 103
+    expect(maxLightningInvoiceSats(103)).toBe(99); // 99 + 4 = 103
+    expect(maxLightningInvoiceSats(104)).toBe(100); // 100 + 4 = 104
     expect(maxLightningInvoiceSats(130)).toBe(126); // 126 + 4 = 130
     expect(maxLightningInvoiceSats(1_000, 10)).toBe(990);
     expect(maxLightningInvoiceSats(0)).toBe(0);

@@ -543,9 +543,9 @@ describe("LightningFunding coordinator", () => {
 
   it("fits an exact invoice-plus-fee boundary without dropping the mint", async () => {
     const storage = (await setupStorage()).storage;
-    // 100 invoice + 3 scaled fee reserve = 103 fits exactly.
+    // 100 invoice + 4 minimum fee reserve = 104 fits exactly.
     const { wallet, sendBolt11 } = setupWallet({
-      getBalances: async () => ({ [mintUrl]: 103 }),
+      getBalances: async () => ({ [mintUrl]: 104 }),
     });
     const provider = queueFetch([
       invoiceFor("inv-boundary", { amount_sats: 100 }),
@@ -566,7 +566,7 @@ describe("LightningFunding coordinator", () => {
     expect(result).toMatchObject({ state: "funded", invoice: invoiceFor("inv-boundary", { amount_sats: 100 }) });
     expect(sendBolt11).toHaveBeenCalledWith(bolt11Fixture("inv-boundary", 100), {
       mintUrl,
-      maxFee: 3,
+      maxFee: 4,
       expectedAmountSats: 100,
     });
   });

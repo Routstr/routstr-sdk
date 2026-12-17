@@ -368,7 +368,7 @@ describe("automatic funding across mints", () => {
 describe("melt fee cap", () => {
   it("reserves the upstream minimum when no cap is configured", async () => {
     const ctx = await harness({
-      balances: { [MINT_A]: 70, [MINT_B]: 32 },
+      balances: { [MINT_A]: 70, [MINT_B]: 34 },
       acceptedMints: [MINT_A],
       maxFeeSats: undefined,
     });
@@ -378,7 +378,7 @@ describe("melt fee cap", () => {
     expect(result).toMatchObject({ success: true, toppedUpAmount: 100 });
     expect(ctx.melts).toHaveLength(1);
     expect(ctx.melts[0]).toMatchObject({ mintUrl: MINT_B, expectedAmountSats: 30 });
-    expect(ctx.melts[0].maxFee).toBe(2);
+    expect(ctx.melts[0].maxFee).toBe(4);
   });
 
   it("reserves and dispatches the configured cap on the fallback melt", async () => {
