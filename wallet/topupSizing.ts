@@ -31,10 +31,12 @@ export const MIN_DEPOSIT_SATS = 7;
 /**
  * Lightning melt fee reserve/cap policy. Standard NUT-05 mints quote a
  * fee_reserve proportional to the invoice amount, so automatic sizing scales
- * it instead of using a flat cap that rejects larger melts.
+ * it instead of using a flat cap that rejects larger melts. Mints commonly
+ * quote a 4-sat floor for small invoices (e.g. 21mint.me), so the minimum
+ * cap must cover that or every small top-up is refused before melting.
  */
 export const LIGHTNING_FEE_RESERVE_RATE = 0.03;
-export const LIGHTNING_MIN_FEE_RESERVE_SATS = 2;
+export const LIGHTNING_MIN_FEE_RESERVE_SATS = 4;
 
 export function validFeeCap(value: number | undefined): boolean {
   return value === undefined || (Number.isSafeInteger(value) && value >= 0);
