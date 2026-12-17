@@ -17,7 +17,7 @@
  * fire-and-forget via void driver.setItem(...).
  */
 
-import type { DiscoveryAdapter, ModelPathWhitelistEvents } from "../discovery/interfaces";
+import type { DiscoveryAdapter, ImageModelCuration, ModelPathWhitelistEvents } from "../discovery/interfaces";
 import type { Model, ProviderInfo } from "../core/types";
 import type { ModelIdMappings } from "../core/modelMappings";
 import type { ModelPathWhitelist } from "../core/modelPathWhitelist";
@@ -125,6 +125,8 @@ export const createShardedDiscoveryAdapter = async (
     lastModelPathWhitelistUpdate,
     rawRoutstr21Models,
     lastRoutstr21ModelsUpdate,
+    rawImageModelCuration,
+    lastImageModelCurationUpdate,
     rawEnclavaTrackedAddresses,
   ] = await Promise.all([
     driver.getItem<Record<string, number>>(
@@ -155,6 +157,14 @@ export const createShardedDiscoveryAdapter = async (
     driver.getItem<string[]>(SDK_STORAGE_KEYS.ROUTSTR21_MODELS, []),
     driver.getItem<number | null>(
       SDK_STORAGE_KEYS.LAST_ROUTSTR21_MODELS_UPDATE,
+      null,
+    ),
+    driver.getItem<ImageModelCuration | null>(
+      SDK_STORAGE_KEYS.IMAGE_MODEL_CURATION,
+      null,
+    ),
+    driver.getItem<number | null>(
+      SDK_STORAGE_KEYS.LAST_IMAGE_MODEL_CURATION_UPDATE,
       null,
     ),
     driver.getItem<Record<string, string[]>>(
@@ -260,6 +270,8 @@ export const createShardedDiscoveryAdapter = async (
   let _lastModelPathWhitelistUpdate: number | null = lastModelPathWhitelistUpdate;
   let _routstr21Models: string[] = rawRoutstr21Models;
   let _lastRoutstr21ModelsUpdate: number | null = lastRoutstr21ModelsUpdate;
+  let _imageModelCuration: ImageModelCuration | null = rawImageModelCuration;
+  let _lastImageModelCurationUpdate: number | null = lastImageModelCurationUpdate;
   let _enclavaTrackedAddresses: Record<string, string[]> = rawEnclavaTrackedAddresses;
 
   const persistProviderIndex = (): void => {
@@ -484,6 +496,25 @@ export const createShardedDiscoveryAdapter = async (
       _lastRoutstr21ModelsUpdate = timestamp;
       void driver.setItem(
         SDK_STORAGE_KEYS.LAST_ROUTSTR21_MODELS_UPDATE,
+        timestamp,
+      );
+    },
+
+    // -- Curated image-model recommendations (kv) --
+
+    getImageModelCuration: () => _imageModelCuration,
+
+    setImageModelCuration: (curation: ImageModelCuration | null) => {
+      _imageModelCuration = curation;
+      void driver.setItem(SDK_STORAGE_KEYS.IMAGE_MODEL_CURATION, curation);
+    },
+
+    getImageModelCurationLastUpdate: () => _lastImageModelCurationUpdate,
+
+    setImageModelCurationLastUpdate: (timestamp: number) => {
+      _lastImageModelCurationUpdate = timestamp;
+      void driver.setItem(
+        SDK_STORAGE_KEYS.LAST_IMAGE_MODEL_CURATION_UPDATE,
         timestamp,
       );
     },

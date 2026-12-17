@@ -495,6 +495,27 @@ projection and queries the newly configured author.
 and retain the parsed projection for synchronous routing. Missing methods produce
 an explicit initialization error rather than silently retaining static mappings.
 
+### Curated image-model recommendations
+
+Image models are recommended (not restricted) by a signed kind `38423` event
+with the `d` tag `routstr-image-models`, published by
+`routstrImageModelsPubkey` (default: routstr's image curation key):
+
+```json
+{"models":["best-image-model","cheaper-image-model"],"groups":[{"name":"Best","models":["best-image-model"]}]}
+```
+
+`fetchImageModelCuration()` returns the newest accepted snapshot as
+`{ models, groups }` in the published order — best first — and caches it for
+`cacheTTL`. `models` is the ranking; `groups` only labels those ids for display.
+Malformed content or an unknown author is ignored and the last good snapshot is
+kept (an empty list on a fresh install). `refreshNostrEvents()` fetches this
+address alongside the other discovery kinds. The four optional
+`DiscoveryAdapter` methods (`get/setImageModelCuration`,
+`get/setImageModelCurationLastUpdate`) persist the snapshot; without them the
+event store still serves it within the query TTL. Nothing here limits routing:
+every image model a provider advertises stays requestable.
+
 ### Nostr model-path policy snapshots
 
 With `autoModelPath: true`, routing uses signed kind `38427` events, `d` tag

@@ -121,11 +121,13 @@ describe("ModelManager Nostr collection", () => {
 
   it("starts whitelist after mappings and applies review policy only after all queries", async () => {
     vi.useFakeTimers();
-    const streams = new Map<number, Subject<NostrEvent>>();
+    const streams: Array<{
+      filter: { kinds: number[]; "#d"?: string[] };
+      stream: Subject<NostrEvent>;
+    }> = [];
     relayStream.current = (filter: unknown) => {
-      const kind = (filter as { kinds: number[] }).kinds[0];
       const stream = new Subject<NostrEvent>();
-      streams.set(kind, stream);
+      streams.push({ filter: filter as { kinds: number[]; "#d"?: string[] }, stream });
       return stream;
     };
     const manager = new ModelManager(makeAdapter(), {
@@ -135,17 +137,29 @@ describe("ModelManager Nostr collection", () => {
     const policy = vi.spyOn(manager, "syncReviewedProvidersFromNostr").mockResolvedValue([]);
     const refresh = manager.refreshNostrEvents();
     await vi.advanceTimersByTimeAsync(0);
-    expect([...streams.keys()].sort()).toEqual([38421, 38423, 38425, 38426]);
+    expect(streams.map(({ filter }) => filter.kinds[0]).sort()).toEqual([
+      38421, 38423, 38423, 38425, 38426,
+    ]);
+    // Two distinct kind-38423 addresses: the chat catalogue and the image curation.
+    expect(
+      streams
+        .filter(({ filter }) => filter.kinds[0] === 38423)
+        .map(({ filter }) => filter["#d"]?.[0])
+        .sort(),
+    ).toEqual(["routstr-21-models", "routstr-image-models"]);
     expect(prune).not.toHaveBeenCalled();
     expect(policy).not.toHaveBeenCalled();
-    for (const kind of [38421, 38423, 38425]) streams.get(kind)!.complete();
+    for (const { filter, stream } of streams) {
+      if (filter.kinds[0] !== 38426) stream.complete();
+    }
     await vi.advanceTimersByTimeAsync(0);
     expect(policy).not.toHaveBeenCalled();
-    streams.get(38426)!.complete();
+    streams.find(({ filter }) => filter.kinds[0] === 38426)!.stream.complete();
     await vi.advanceTimersByTimeAsync(0);
-    expect(streams.has(38427)).toBe(true);
+    const whitelist = streams.find(({ filter }) => filter.kinds[0] === 38427);
+    expect(whitelist).toBeDefined();
     expect(policy).not.toHaveBeenCalled();
-    streams.get(38427)!.complete();
+    whitelist!.stream.complete();
     await refresh;
     expect(prune).toHaveBeenCalledOnce();
     expect(policy).toHaveBeenCalledOnce();
