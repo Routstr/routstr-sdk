@@ -298,6 +298,16 @@ export interface TopUpResult {
    * open but not confirmed paid yet. The next top-up call can settle it.
    */
   lightningPending?: true;
+  /**
+   * Sats actually credited by a funding operation, including the legs of a
+   * multi-mint deposit that settled before a later leg failed.
+   */
+  creditedSats?: number;
+  /**
+   * True when some sats were credited but the operation did not reach its
+   * requirement. The credit stays; the caller must not retry the same deposits.
+   */
+  partial?: true;
 }
 
 /**

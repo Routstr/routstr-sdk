@@ -36,6 +36,10 @@ export const MIN_DEPOSIT_SATS = 7;
 export const LIGHTNING_FEE_RESERVE_RATE = 0.03;
 export const LIGHTNING_MIN_FEE_RESERVE_SATS = 2;
 
+export function validFeeCap(value: number | undefined): boolean {
+  return value === undefined || (Number.isSafeInteger(value) && value >= 0);
+}
+
 export function lightningFeeReserveSats(amountSats: number): number {
   const amount = Number.isFinite(amountSats) ? Math.max(0, amountSats) : 0;
   return Math.max(LIGHTNING_MIN_FEE_RESERVE_SATS, Math.ceil(amount * LIGHTNING_FEE_RESERVE_RATE));
@@ -80,13 +84,16 @@ export interface TopupSizingInput {
   requiredSats: number;
   /** Provider API-key balance, already net of reservations. */
   providerKeyAvailableSats: number;
-  /** What one deposit can actually draw from, per rail. */
+  /** Eligible wallet liquidity after per-mint fee reserves. */
   walletSpendableSats: number;
   policy: TopupSizingPolicy;
 }
 
 /** Sizing context passed to Lightning funding when no exact amount is fixed. */
 export interface LightningSizingRequest {
+  /** Combined eligible funding budget; the payer still clamps each invoice to its own mint. */
+  walletSpendableSats?: number;
+  excludeMints?: string[];
   requiredSats: number;
   providerKeyAvailableSats: number;
   policy: TopupSizingPolicy;

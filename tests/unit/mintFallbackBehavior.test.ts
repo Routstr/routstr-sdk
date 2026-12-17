@@ -317,6 +317,9 @@ describe("topup recovery spending invariant", () => {
     const testWallet = wallet();
     testWallet.getBalances = async () => ({ [MINT_A]: 4_000, [MINT_B]: 120 });
     const manager = new BalanceManager(testWallet, storage, discovery);
+    vi.spyOn(manager, "getTokenBalance").mockResolvedValue({
+      amount: 0, reserved: 0, unit: "sat", apiKey: "api-key", readSeq: 1,
+    });
     const createSpy = vi
       .spyOn(manager, "createProviderToken")
       .mockResolvedValueOnce({ success: true, token: "token-a", selectedMintUrl: MINT_A })
