@@ -152,7 +152,10 @@ describe("funding unavailable: reason classification", () => {
     expect(result.success).toBe(false);
     expect(result.providerMintsShort).toBeFalsy();
     expect(result.fundingUnavailable).toBeUndefined();
-    expect(result.error).toContain("Insufficient balance");
+    expect(result.insufficientBalance).toBe(true);
+    expect(result.error).toBe(
+      "Need 105 sats on a mint this provider accepts; accepted mints hold 126 sats, largest 63 sats on https://mint.cubabitcoin.org, but no single mint covers it."
+    );
   });
 
   it("does not call a rate limit what the throttled mint cannot cover", async () => {
@@ -172,7 +175,10 @@ describe("funding unavailable: reason classification", () => {
 
     // Throttled or not, 40 sats cannot fund 105, so the reason must stay absent.
     expect(result.fundingUnavailable).toBeUndefined();
-    expect(result.error).toContain("Insufficient balance");
+    expect(result.insufficientBalance).toBe(true);
+    expect(result.error).toBe(
+      "Need 105 sats on a mint this provider accepts; have 40 sats on https://mint.cubabitcoin.org (accepted, rate-limiting requests) and 70 sats on other accepted mints. Short by 35 sats."
+    );
   });
 });
 

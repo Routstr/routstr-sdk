@@ -8,6 +8,123 @@ import { markError, matchesError } from "./errorBrand";
 import type { ParsedCoreError } from "./errorTypes";
 import type { AttestationMetadata, FundingUnavailableReason } from "./types";
 
+/** Integers stay clean; fractional sats keep at most two decimals. */
+export function formatSats(sats: number): string {
+  if (!Number.isFinite(sats)) return "0";
+  return Number.isInteger(sats) ? String(sats) : String(Number(sats.toFixed(2)));
+}
+
+export interface MintShortfallHeld {
+  mintUrl: string;
+  sats: number;
+  /** Why an accepted mint cannot fund this request right now. */
+  reason: "rate-limited" | "excluded";
+}
+
+/**
+ * How the wallet's sats break down for one provider funding attempt.
+ *
+ * `usableSats` is what this request can actually spend on mints the provider
+ * accepts; `held` is accepted mints that cannot be spent right now
+ * (rate-limited or excluded); `unaccepted` is funds on mints the provider does
+ * not list. Keeping them apart is the point: sats on a mint this request
+ * cannot use must never be reported as "available".
+ */
+export interface MintShortfallInput {
+  required: number;
+  usableSats: number;
+  largestUsableMint?: { mintUrl: string; sats: number };
+  held?: MintShortfallHeld[];
+  unaccepted?: Array<{ mintUrl: string; sats: number }>;
+  providerBaseUrl?: string;
+  acceptedMints?: string[];
+  /**
+   * Set when an accepted, funded mint is rate-limiting requests and holds
+   * enough to cover the deposit once it recovers.
+   */
+  rateLimitedMint?: { mintUrl: string; sats: number };
+}
+
+/**
+ * Phrase an insufficient-funds failure so it names what blocks the request
+ * instead of claiming funds are available that this request cannot spend.
+ *
+ * Example (rate-limited accepted mint):
+ *   "Mint https://mint.minibits.cash/Bitcoin is rate-limiting requests right
+ *    now: 40035 sats there are unusable until it recovers, other accepted
+ *    mints hold 2 sats, and this request needs 49 sats. Retry in a moment, or
+ *    add funds on another mint this provider accepts."
+ *
+ * Example (accepted mint excluded for this request):
+ *   "Need 49 sats on a mint this provider accepts; have 40035 sats on
+ *    https://mint.minibits.cash/Bitcoin (accepted, excluded for this request)
+ *    and 2 sats on other accepted mints. Short by 47 sats."
+ */
+export function formatMintShortfall(input: MintShortfallInput): string {
+  const required = input.required;
+  const usable = Math.max(0, input.usableSats);
+  const shortfall = Math.max(0, required - usable);
+  const need = formatSats(required);
+
+  if (input.rateLimitedMint && input.rateLimitedMint.sats >= required) {
+    const other = usable > 0
+      ? `other accepted mints hold ${formatSats(usable)} sats`
+      : "no other accepted mint holds sats";
+    return (
+      `Mint ${input.rateLimitedMint.mintUrl} is rate-limiting requests right now: ` +
+      `${formatSats(input.rateLimitedMint.sats)} sats there are unusable until it recovers, ` +
+      `${other}, and this request needs ${need} sats. ` +
+      "Retry in a moment, or add funds on another mint this provider accepts."
+    );
+  }
+
+  const blocked: Array<{ mintUrl: string; sats: number; note: string }> = [
+    ...(input.held ?? []).map((entry) => ({
+      mintUrl: entry.mintUrl,
+      sats: entry.sats,
+      note: `accepted, ${entry.reason === "rate-limited" ? "rate-limiting requests" : "excluded for this request"}`,
+    })),
+    ...(input.unaccepted ?? []).map((entry) => ({
+      mintUrl: entry.mintUrl,
+      sats: entry.sats,
+      note: `not accepted by ${input.providerBaseUrl ?? "this provider"}`,
+    })),
+  ];
+
+  if (blocked.length > 0) {
+    const sorted = blocked.sort((a, b) => b.sats - a.sats);
+    const shown = sorted.slice(0, 2).map(
+      (entry) => `${formatSats(entry.sats)} sats on ${entry.mintUrl} (${entry.note})`
+    );
+    const rest = sorted.length - shown.length;
+    const blockedText = shown.join(", ") +
+      (rest > 0 ? `, and ${rest} more mint${rest === 1 ? "" : "s"}` : "");
+    const usableText = usable > 0
+      ? `${formatSats(usable)} sats on other accepted mints`
+      : "no sats on other accepted mints";
+    const tail = shortfall > 0
+      ? `Short by ${formatSats(shortfall)} sats.`
+      : `No single accepted mint holds ${need} sats.`;
+    return `Need ${need} sats on a mint this provider accepts; have ${blockedText} and ${usableText}. ${tail}`;
+  }
+
+  if (usable >= required && input.largestUsableMint) {
+    return (
+      `Need ${need} sats on a mint this provider accepts; accepted mints hold ` +
+      `${formatSats(usable)} sats, largest ${formatSats(input.largestUsableMint.sats)} sats on ` +
+      `${input.largestUsableMint.mintUrl}, but no single mint covers it.`
+    );
+  }
+
+  const largest = input.largestUsableMint
+    ? ` (largest ${formatSats(input.largestUsableMint.sats)} sats on ${input.largestUsableMint.mintUrl})`
+    : "";
+  return (
+    `Need ${need} sats on a mint this provider accepts; accepted mints hold ` +
+    `${formatSats(usable)} sats${largest}. Short by ${formatSats(shortfall)} sats.`
+  );
+}
+
 /**
  * Error thrown when balance is insufficient for an operation
  */
@@ -35,10 +152,11 @@ export class InsufficientBalanceError extends Error {
   ) {
     super(
       customMessage ??
-        (`Insufficient balance: need ${required} sats, have ${available} sats available. ` +
+        (`Need ${formatSats(required)} sats; ${formatSats(available)} sats are available for this request` +
           (maxMintBalance > 0
-            ? `Largest mint balance: ${maxMintBalance} sats from ${maxMintUrl}`
-            : ""))
+            ? `, largest mint balance ${formatSats(maxMintBalance)} sats on ${maxMintUrl}`
+            : "") +
+          `. Short by ${formatSats(Math.max(0, required - available))} sats.`)
     );
     markError(this, "InsufficientBalanceError");
     this.name = "InsufficientBalanceError";
@@ -76,7 +194,8 @@ export class ProviderMintBalanceError extends InsufficientBalanceError {
     public providerBaseUrl: string,
     public acceptedMints: string[],
     maxMintBalance: number = 0,
-    maxMintUrl: string = ""
+    maxMintUrl: string = "",
+    customMessage?: string
   ) {
     const mintList =
       acceptedMints.length > 0 ? acceptedMints.join(", ") : "none advertised";
@@ -85,10 +204,13 @@ export class ProviderMintBalanceError extends InsufficientBalanceError {
       available,
       maxMintBalance,
       maxMintUrl,
-      `No funded mint accepted by ${providerBaseUrl}: need ${required} sats on one of: ${mintList}` +
-        (maxMintBalance > 0
-          ? ` (largest accepted mint balance: ${maxMintBalance} sats from ${maxMintUrl})`
-          : "")
+      customMessage ??
+        (`Need ${formatSats(required)} sats on a mint ${providerBaseUrl} accepts (${mintList}); ` +
+          `no accepted mint covers it` +
+          (maxMintBalance > 0
+            ? ` (largest accepted mint: ${formatSats(maxMintBalance)} sats on ${maxMintUrl})`
+            : "") +
+          `.`)
     );
     this.fundingUnavailable = "no-compatible-mint";
     markError(this, "ProviderMintBalanceError");

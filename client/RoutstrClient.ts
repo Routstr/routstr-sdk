@@ -2931,8 +2931,10 @@ export class RoutstrClient {
             const message = topupResult.message || "";
             const nodeBalanceError = topupResult.parsedError
               ? toInsufficientBalanceError(topupResult.parsedError) : undefined;
+            // BalanceManager marks its own shortfall results; prose matching
+            // stays only for older adapters that returned an untyped message.
             const legacyInsufficient = !topupResult.parsedError?.details &&
-              message.includes("Insufficient balance");
+              (topupResult.insufficientBalance === true || message.includes("Insufficient balance"));
             if (topupResult.fundingUnavailable === "rate-limited-mint") {
               insufficientBalance = new InsufficientBalanceError(
                 topupResult.required ?? params.requiredSats,
@@ -2976,7 +2978,8 @@ export class RoutstrClient {
                 topupResult.providerBaseUrl ?? baseUrl,
                 topupResult.acceptedMints ?? [],
                 topupResult.maxMintBalance ?? 0,
-                topupResult.maxMintUrl ?? ""
+                topupResult.maxMintUrl ?? "",
+                message || undefined
               );
               tryNextProvider = true;
             } else if (
@@ -2998,22 +3001,22 @@ export class RoutstrClient {
               insufficientBalance = nodeBalanceError;
               tryNextProvider = true;
             } else if (legacyInsufficient) {
-              // Legacy local-wallet prose, not the node's structured 402 amounts.
-              // Parse decimals and the largest-mint hint so the final 402
-              // JSON reports the real shortfall instead of 0/"".
+              // Local-wallet shortfall, not the node's structured 402 amounts.
+              // Prefer BalanceManager's typed numbers; fall back to parsing
+              // legacy prose so the final 402 JSON still reports real amounts.
               const needMatch = message.match(/need ([\d.]+)/);
               const haveMatch = message.match(/have ([\d.]+)/);
               const maxMintMatch = message.match(
                 /Largest mint balance: ([\d.]+) sats from (\S+)/
               );
-              const required = needMatch
-                ? parseFloat(needMatch[1])
-                : params.requiredSats;
-              const available = haveMatch ? parseFloat(haveMatch[1]) : 0;
-              const maxMintBalance = maxMintMatch
-                ? parseFloat(maxMintMatch[1])
-                : 0;
-              const maxMintUrl = maxMintMatch ? maxMintMatch[2] : "";
+              const required = topupResult.required ??
+                (needMatch ? parseFloat(needMatch[1]) : params.requiredSats);
+              const available = topupResult.available ??
+                (haveMatch ? parseFloat(haveMatch[1]) : 0);
+              const maxMintBalance = topupResult.maxMintBalance ??
+                (maxMintMatch ? parseFloat(maxMintMatch[1]) : 0);
+              const maxMintUrl = topupResult.maxMintUrl ??
+                (maxMintMatch ? maxMintMatch[2] : "");
               this._log(params.logger,
                 "DEBUG",
                 `[RoutstrClient] _handleErrorResponse: Insufficient balance, need=${required}, have=${available}; trying next provider`
