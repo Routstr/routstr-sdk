@@ -2965,6 +2965,15 @@ export class BalanceManager {
     balanceUnknown?: boolean;
     /** Order this read was issued in. */
     readSeq: number;
+    /**
+     * The structured error envelope for a non-OK response, when the body was
+     * JSON. Callers use it to distinguish a dead key from a mint the provider
+     * could not reach or was rate-limited by — the balance alone cannot tell
+     * those apart.
+     */
+    parsedError?: ParsedCoreError;
+    /** Raw Retry-After header from a non-OK response, for rate-limit cooldowns. */
+    retryAfter?: string;
   }> {
     // Taken before the request goes out, so a read issued later always wins
     // even when it settles first.
@@ -3024,6 +3033,8 @@ export class BalanceManager {
           isInvalidApiKey,
           balanceUnknown: true,
           readSeq,
+          parsedError: parsedError.json ? parsedError : undefined,
+          retryAfter: response.headers.get("retry-after") ?? undefined,
         };
       }
     } catch (error) {
