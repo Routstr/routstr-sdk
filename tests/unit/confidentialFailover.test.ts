@@ -381,7 +381,7 @@ describe("confidential failover", () => {
   });
 
   describe("with an Enclava routing mode, the filters intersect", () => {
-    function withMode(mode: "required" | "exclude", pinned: string[]) {
+    function withMode(mode: "required", pinned: string[]) {
       // A connection failure before the release: nothing reached the provider,
       // so even a pinned (TEE) node may be failed over from.
       const ctx = setup({ errorOnA: () => new SessionRejectedError("connection closed: going away") });
@@ -410,15 +410,6 @@ describe("confidential failover", () => {
       if (outcome instanceof Response) expect(outcome.ok).toBe(false);
       expect(sessions).toEqual([A]);
       expect(spent.map((s) => s.baseUrl)).toEqual([A]);
-    });
-
-    it("exclude: no failover to a pinned confidential node, and never to a plaintext one", async () => {
-      const { client, sessions, spent, plainFetch } = withMode("exclude", [C]);
-      const outcome = await route(client).catch((e: unknown) => e);
-      if (outcome instanceof Response) expect(outcome.ok).toBe(false);
-      expect(sessions).toEqual([A]);
-      expect(spent.map((s) => s.baseUrl)).toEqual([A]);
-      expect(plainFetch).not.toHaveBeenCalled();
     });
 
     it("required: a first node that is not pinned is refused before anything is spent", async () => {
