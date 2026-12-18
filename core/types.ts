@@ -260,6 +260,12 @@ export interface TopUpResult {
   message?: string;
   requestId?: string;
   /**
+   * True when the wallet cannot fund the deposit from mints the provider
+   * accepts. Callers key off this flag and the numbers below, never the
+   * wording of `message`.
+   */
+  insufficientBalance?: boolean;
+  /**
    * Set when Cashu funding cannot be assembled for a reason Lightning can
    * solve. Distinct from `providerMintsShort`, which stays true only for the
    * incompatible-mint case. See `FundingUnavailableReason`.

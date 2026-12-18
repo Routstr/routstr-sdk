@@ -458,7 +458,7 @@ describe("creation: single-source melt from an untried mint", () => {
     });
     ctx.storage.removeApiKey(BASE);
 
-    await expect(createKey(ctx)).rejects.toThrow(/No funded mint accepted|insufficient|Failed to create/i);
+    await expect(createKey(ctx)).rejects.toThrow(/No funded mint accepted|insufficient|Failed to create|Need \d+ sats on a mint/i);
 
     expect(ctx.melts).toHaveLength(1);
     expect(ctx.providerBalance()).toBe(0);
@@ -530,7 +530,7 @@ describe("provider key creation across mints", () => {
     const ctx = await harness({ balances: { [MINT_A]: 40, [MINT_B]: 30 }, acceptedMints: [MINT_A] });
     ctx.storage.removeApiKey(BASE);
 
-    await expect(createKey(ctx)).rejects.toThrow(/No funded mint accepted|insufficient|Failed to create/i);
+    await expect(createKey(ctx)).rejects.toThrow(/No funded mint accepted|insufficient|Failed to create|Need \d+ sats on a mint/i);
 
     expect(ctx.deposits).toHaveLength(0);
     expect(ctx.melts).toHaveLength(0);

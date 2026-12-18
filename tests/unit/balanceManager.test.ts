@@ -535,7 +535,10 @@ describe("BalanceManager force-refund escalation", () => {
       });
 
       expect(result.success).toBe(false);
-      expect(result.error).toContain("Insufficient balance");
+      expect(result.insufficientBalance).toBe(true);
+      expect(result.error).toBe(
+        "Need 3000 sats on a mint this provider accepts; accepted mints hold 500 sats (largest 500 sats on https://mint.example.com). Short by 2500 sats."
+      );
       // Even total (500+1500=2000) < 3000, so the refund is never attempted.
       expect(storage.getApiKey(ProviderA)).not.toBeNull();
     } finally {
