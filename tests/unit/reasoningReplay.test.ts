@@ -69,6 +69,92 @@ describe("OpenCode DeepSeek reasoning replay", () => {
   });
 });
 
+describe("Fireworks reasoning replay", () => {
+  const model = "deepseek-v4.1-flash-1214";
+  const direct = (url = "https://api.fireworks.ai/inference/v1") => deepSeekModelPath(model, { url });
+  const adapt = (messages: unknown[], selector = direct()) =>
+    applyAttemptReasoningReplay({ messages }, chat, selector);
+
+  it("converts unsigned details and drops reasoning_details for the direct route", () => {
+    const assistant = Object.freeze({ role: "assistant", content: null,
+      tool_calls: Object.freeze([{ id: "call" }]), reasoning_details: Object.freeze(details) });
+    const user = { role: "user", content: "next" };
+    expect(adapt([assistant, user])).toEqual({ messages: [
+      { role: "assistant", content: null, tool_calls: [{ id: "call" }], reasoning_content: "first second" },
+      user,
+    ] });
+    expect(assistant).not.toHaveProperty("reasoning_content");
+    expect(assistant.reasoning_details).toEqual(details);
+  });
+
+  it("matches the trailing-slash route spelling", () => {
+    expect(adapt([{ role: "assistant", content: null, tool_calls: [{ id: "call" }],
+      reasoning_details: details }], direct("https://api.fireworks.ai/inference/v1/"))).toEqual({
+      messages: [{ role: "assistant", content: null, tool_calls: [{ id: "call" }],
+        reasoning_content: "first second" }],
+    });
+  });
+
+  it("restores text over an empty reasoning_content and keeps a valid copy", () => {
+    expect(adapt([
+      { role: "assistant", reasoning_content: "", reasoning_details: details },
+      { role: "assistant", reasoning_content: "native", reasoning_details: details },
+    ])).toEqual({ messages: [
+      { role: "assistant", reasoning_content: "first second" },
+      { role: "assistant", reasoning_content: "native" },
+    ] });
+  });
+
+  it("strips details that cannot be converted instead of forwarding a rejected field", () => {
+    const messages = [
+      { role: "assistant", tool_calls: [{ id: "call" }],
+        reasoning_details: [{ ...detail("signed"), signature: "sig" }] },
+      { role: "assistant", content: "answer",
+        reasoning_details: [{ type: "reasoning.encrypted", data: "opaque" }] },
+      { role: "assistant", content: "answer",
+        reasoning_details: [{ ...detail("foreign"), format: "anthropic-claude-v1" }] },
+      { role: "assistant", content: "answer",
+        reasoning_details: [{ ...detail("extra"), data: "unknown" }] },
+      { role: "assistant", content: "answer", reasoning_details: [] },
+      { role: "assistant", content: "answer", reasoning_details: null },
+    ];
+    expect(adapt(messages)).toEqual({ messages: [
+      { role: "assistant", tool_calls: [{ id: "call" }] },
+      { role: "assistant", content: "answer" },
+      { role: "assistant", content: "answer" },
+      { role: "assistant", content: "answer" },
+      { role: "assistant", content: "answer" },
+      { role: "assistant", content: "answer" },
+    ] });
+  });
+
+  it("leaves history without reasoning_details untouched", () => {
+    const body = { messages: [
+      { role: "user", content: "next" },
+      { role: "assistant", content: null, tool_calls: [{ id: "call" }] },
+      { role: "assistant", content: "answer", reasoning_content: "native" },
+    ] };
+    expect(applyAttemptReasoningReplay(body, chat, direct())).toBe(body);
+  });
+
+  it("matches only the direct route, not OpenRouter's [fireworks] endpoint", () => {
+    const body = { messages: [{ role: "assistant", content: "answer", reasoning_details: details }] };
+    for (const pin of [
+      undefined,
+      "malformed",
+      deepSeekModelPath(model, { url: "https://openrouter.ai/api/v1", endpoint: "fireworks" }),
+      deepSeekModelPath(model, { url: "https://api.fireworks.ai.example/inference/v1" }),
+      deepSeekModelPath(model, { url: "http://api.fireworks.ai/inference/v1" }),
+      deepSeekModelPath(model, { url: "https://api.fireworks.ai/inference/v2" }),
+      deepSeekModelPath(model, { url: "http://localhost:8080" }),
+      deepSeekModelPath(model, { url: "https://opencode.ai/inference/openai/v1" }),
+    ]) {
+      expect(applyAttemptReasoningReplay(body, chat, pin)).toBe(body);
+    }
+    expect(applyAttemptReasoningReplay(body, "/v1/responses", direct())).toBe(body);
+  });
+});
+
 describe("native DeepSeek reasoning replay", () => {
   const native = (url: string) => deepSeekModelPath("deepseek-v4.1-flash", { url });
   const thinking = { model: "deepseek-v4.1-flash", reasoning_effort: "high" };
