@@ -1,5 +1,6 @@
 import { consoleLogger } from "../core/types";
 import type { EnclavaAdmissionPolicy, ModelManager } from "../discovery/ModelManager";
+import { isEnclavaIdentityUnconfirmed } from "../discovery/ModelManager";
 import type { DiscoveryAdapter } from "../discovery/interfaces";
 import { EnclavaProviderPrewriteError, isEnclavaPrewriteError } from "./EnclavaErrors";
 import { verifyEnclavaListingClaim } from "./EnclavaIdentityPolicy";
@@ -21,11 +22,43 @@ export type EnclavaProviderPin = Omit<
   EnclavaProviderConfig, "resolveIdentity" | "resolveIdentities" | "releasePubkey" | "appraiser"
 > & { appraiser?: EnclavaProviderConfig["appraiser"] };
 
+/** A read the relays left unanswered, as opposed to an answer we do not like. */
+const isUnconfirmedIdentityFailure = (error: unknown): boolean =>
+  isEnclavaPrewriteError(error) && error.code === "ENCLAVA_IDENTITY_UNCONFIRMED";
+
 type EnclavaEntry = {
   fetch: ProviderFetch;
   prime: (forceRefresh: boolean) => Promise<void>;
   readListing: () => ReturnType<typeof verifyEnclavaListingClaim>;
 };
+
+/**
+ * One vocabulary for every failed identity read, whether it happened while
+ * loading evidence or after it.
+ *
+ * `ENCLAVA_IDENTITY_UNCONFIRMED` is the retryable one: the relays did not answer
+ * this pass, so the stored listing is unknown rather than absent. Everything
+ * else keeps the codes callers already switch on, because a withdrawal, a
+ * policy rejection and a malformed listing are answers, not misses.
+ */
+function identityFailure(cause: unknown, origin: string): EnclavaProviderPrewriteError {
+  if (isEnclavaPolicyError(cause)) {
+    return new EnclavaProviderPrewriteError(
+      "ENCLAVA_POLICY_MISMATCH",
+      `Enclava policy for ${origin}: ${cause instanceof Error ? cause.message : String(cause)}`,
+      cause,
+    );
+  }
+  // The refusal reason rides in the message: the wrapper is what operators and
+  // bug reports see, and "not ready" alone cannot tell a mute relay from a
+  // withdrawn deployment.
+  const reason = cause instanceof Error && cause.message ? `: ${cause.message}` : "";
+  return new EnclavaProviderPrewriteError(
+    isEnclavaIdentityUnconfirmed(cause) ? "ENCLAVA_IDENTITY_UNCONFIRMED" : "ENCLAVA_IDENTITY_UNAVAILABLE",
+    `Enclava identity is not ready for ${origin}${reason}`,
+    cause,
+  );
+}
 
 function readListing(
   manager: ModelManager, origin: string, releasePubkey: string, policy: EnclavaAdmissionPolicy,
@@ -34,10 +67,7 @@ function readListing(
   try {
     announcement = manager.readEnclavaIdentity(origin, releasePubkey, policy).announcement;
   } catch (cause) {
-    if (isEnclavaPolicyError(cause)) {
-      throw new EnclavaProviderPrewriteError("ENCLAVA_POLICY_MISMATCH", `Enclava policy for ${origin}: ${cause.message}`, cause);
-    }
-    throw new EnclavaProviderPrewriteError("ENCLAVA_IDENTITY_UNAVAILABLE", `Enclava identity is not ready for ${origin}`, cause);
+    throw identityFailure(cause, origin);
   }
   try {
     return verifyEnclavaListingClaim(announcement, { origin });
@@ -221,13 +251,7 @@ export function createEnclavaTransport({ pins = [], modelManager, discoveryAdapt
         } catch (cause) {
           // Same mapping as a read miss, so callers see one vocabulary whether
           // the failure happened while loading or after.
-          throw new EnclavaProviderPrewriteError(
-            isEnclavaPolicyError(cause) ? "ENCLAVA_POLICY_MISMATCH" : "ENCLAVA_IDENTITY_UNAVAILABLE",
-            isEnclavaPolicyError(cause)
-              ? `Enclava policy for ${origin}: ${cause instanceof Error ? cause.message : String(cause)}`
-              : `Enclava identity is not ready for ${origin}`,
-            cause,
-          );
+          throw identityFailure(cause, origin);
         }
         readListingForOrigin();
       },
@@ -327,12 +351,30 @@ export function createEnclavaTransport({ pins = [], modelManager, discoveryAdapt
         entry.readListing();
         return;
       }
-      if (!primedOrigins.has(origin)) {
+      // Readiness is per pass, not per process. Priming once is what keeps the
+      // first request from loading evidence on every call, but the latch must
+      // not outlive the evidence: a background prime that failed after this
+      // origin was primed leaves its stored listing unconfirmed, and a latch
+      // that never releases turns one unanswered relay pass into a refusal that
+      // lasts until the next background pass happens to succeed. So a latched
+      // origin that reads as unconfirmed re-primes here, once, and the retry
+      // cannot loop because `alreadyPrimed` records the latch we consumed.
+      const alreadyPrimed = primedOrigins.has(origin);
+      if (!alreadyPrimed) {
         signal?.throwIfAborted();
         await primeOnce(origin, entry);
         signal?.throwIfAborted();
       }
-      entry.readListing();
+      try {
+        entry.readListing();
+      } catch (error) {
+        if (!alreadyPrimed || !isUnconfirmedIdentityFailure(error)) throw error;
+        primedOrigins.delete(origin);
+        signal?.throwIfAborted();
+        await primeOnce(origin, entry);
+        signal?.throwIfAborted();
+        entry.readListing();
+      }
       // One prime is all this transport does. If the store still holds no
       // release that could authorize any proof, name that here, before a
       // byte is written, instead of letting the proof fail later with "no

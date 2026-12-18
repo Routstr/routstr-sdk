@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+### A relay that did not answer is not a verdict on an enclave
+
+A merged relay query only completes with its slowest relay, and the evidence
+flag reported `failed` whenever that stream did not settle — even when another
+relay had just returned the listing. One hung relay therefore failed every live
+address re-confirmation, which left `required` refusing every request while a
+valid signed listing sat in the store, and the refusal only ever said "identity
+is not ready".
+
+- `getNostrEvents` reports `live-evidence` as soon as it received a matching
+  event; `failed` now means nothing matched *and* the fetch did not finish, so a
+  stalled relay can no longer turn received events into a timeout.
+- Enclava identity refusals carry a code: `ENCLAVA_IDENTITY_UNCONFIRMED` (the
+  relays were not readable — retry), `ENCLAVA_IDENTITY_WITHDRAWN`,
+  `ENCLAVA_IDENTITY_NOT_FOUND` and `ENCLAVA_IDENTITY_UNREVIEWED`. An unconfirmed
+  read surfaces as its own prewrite code instead of a generic
+  `ENCLAVA_IDENTITY_UNAVAILABLE`, and the wrapped message names the reason.
+- `assertReady` re-primes a latched origin that reads as unconfirmed, so one
+  failed background pass no longer holds `required` closed until the next one
+  happens to succeed.
+
 ### Curated image-model recommendations
 
 `ModelManager.fetchImageModelCuration()` reads the kind 38423 document at

@@ -11,6 +11,10 @@ export type {
 } from "./interfaces";
 export {
   ModelManager,
+  EnclavaIdentityError,
+  isEnclavaIdentityUnconfirmed,
+  type EnclavaIdentityErrorCode,
+  type EnclavaQueryEvidence,
   DEFAULT_ENABLED_REVIEW_LABELS,
   type ModelManagerConfig,
   type BootstrapOptions,
