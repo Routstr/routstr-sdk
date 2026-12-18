@@ -13,6 +13,7 @@ import {
   type ProviderFetch,
 } from "./ProviderFetch";
 import { copyAttestationMetadata, setAttestationMetadata, usageAttestationMetadata, type AttestationMetadata } from "./attestationMetadata";
+import { readAfterWalletSends } from "../wallet/walletSendQueue";
 import { FundingCallers, throwIfFundingAborted } from "../wallet/fundingCancellation";
 import { awaitWithAbort } from "./abortable";
 import { providerKey } from "../utils/providerKey";
@@ -1583,7 +1584,7 @@ export class RoutstrClient {
         if (this.treatAsTee(baseUrl, params.mode) && !this.storageAdapter.getApiKey(baseUrl)) {
           this.balanceManager.assertNoUnresolvedTopUp(baseUrl);
         }
-        await this._checkBalance(baseUrl);
+        await this._checkBalance(baseUrl, params.signal);
         const spendResult = await this._spendToken({
           logger: params.logger, mode: params.mode,
           mintUrl, amount: requiredSats, baseUrl, signal: params.signal,
@@ -4239,14 +4240,16 @@ export class RoutstrClient {
   /**
    * Check wallet balance and throw if insufficient
    */
-  private async _checkBalance(baseUrl: string): Promise<void> {
+  private async _checkBalance(baseUrl: string, signal?: AbortSignal): Promise<void> {
     // If a funded API key already exists in storage its balance lives on the
     // provider — skip the local wallet check.
     if (this.storageAdapter.getApiKey(baseUrl)) {
       return;
     }
 
-    const balances = await this.walletAdapter.getBalances();
+    const balances = await readAfterWalletSends(
+      this.walletAdapter, () => this.walletAdapter.getBalances(), signal
+    );
     const totalBalance = Object.values(balances).reduce((sum, v) => sum + v, 0);
 
     if (totalBalance <= 0) {

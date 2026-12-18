@@ -1,6 +1,7 @@
 import type { EnclavaMode } from "../client/EnclavaTrust";
 import { awaitWithAbort } from "../client/abortable";
 import { isProviderPrewriteError } from "../client/ProviderFetch";
+import { readAfterWalletSends } from "./walletSendQueue";
 import { throwIfFundingAborted } from "./fundingCancellation";
 /**
  * CashuSpender - Core spending logic for Cashu tokens
@@ -468,7 +469,9 @@ export class CashuSpender {
     }
 
     // Get current balance state
-    const balanceState = await this._getBalanceState();
+    const balanceState = await readAfterWalletSends(
+      this.walletAdapter, () => this._getBalanceState(), signal
+    );
     throwIfFundingAborted(signal);
     const totalAvailableBalance = balanceState.totalBalance;
 
