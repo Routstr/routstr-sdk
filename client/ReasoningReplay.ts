@@ -27,6 +27,16 @@ const DEEPSEEK_NATIVE_ROUTES = [
   { url: "https://api.deepseek.com/v1/" },
 ];
 
+// Fireworks' OpenAI-compatible endpoint accepts reasoning_content on replayed
+// assistant messages, but validates strictly and rejects unknown fields,
+// including OpenRouter-style reasoning_details. Match only the direct route:
+// OpenRouter's [fireworks] endpoint is a different provider that accepts
+// reasoning_details and must not match.
+const FIREWORKS_CHAT_ROUTES = [
+  { url: "https://api.fireworks.ai/inference/v1" },
+  { url: "https://api.fireworks.ai/inference/v1/" },
+];
+
 const PLAIN_DETAIL_KEYS = new Set(["type", "text", "signature", "format", "index", "id"]);
 
 function record(value: unknown): value is Record<string, unknown> {
@@ -78,6 +88,31 @@ function nativeThinkingEnabled(body: Record<string, unknown>): boolean {
 }
 
 /**
+ * Adapt a replayed assistant turn for Fireworks' strict chat schema.
+ *
+ * Fireworks accepts `reasoning_content` but rejects `reasoning_details` as an
+ * unknown input field (HTTP 400 "Extra inputs are not permitted"). A valid
+ * non-empty `reasoning_content` is kept verbatim. When it is absent or empty,
+ * an unsigned `reasoning.text` detail set is converted; otherwise the details
+ * are dropped rather than sent. Signed, encrypted, opaque or unknown details
+ * cannot be flattened, but they still must not reach the strict schema.
+ */
+function adaptFireworksAssistant(message: unknown): unknown {
+  if (!record(message) || message.role !== "assistant" ||
+      !Object.hasOwn(message, "reasoning_details")) return message;
+  const { reasoning_details: details, ...rest } = message;
+  const content = message.reasoning_content;
+  if (content != null && typeof content !== "string") return rest;
+  if (typeof content === "string" && content.length > 0) return rest;
+
+  const text = Array.isArray(details) && details.length > 0
+    ? plainReasoningText(details)
+    : undefined;
+  if (text !== undefined && text !== "") return { ...rest, reasoning_content: text };
+  return rest;
+}
+
+/**
  * Replay assistant reasoning to DeepSeek's native API.
  *
  * DeepSeek accepts `reasoning_content` but does not read OpenRouter-style
@@ -115,6 +150,8 @@ export function applyAttemptReasoningReplay(body: unknown, path: string, selecto
   if (OPENCODE_DEEPSEEK_FLASH_IDS.has(selectorModelId(selector) ?? "") &&
       whitelistedModelPathRoute(selector, OPENCODE_CHAT_ROUTES)) {
     adapt = adaptAssistant;
+  } else if (whitelistedModelPathRoute(selector, FIREWORKS_CHAT_ROUTES)) {
+    adapt = adaptFireworksAssistant;
   } else if (whitelistedModelPathRoute(selector, DEEPSEEK_NATIVE_ROUTES) &&
              nativeThinkingEnabled(body)) {
     adapt = adaptNativeAssistant;
