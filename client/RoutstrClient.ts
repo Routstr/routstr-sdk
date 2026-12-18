@@ -942,8 +942,9 @@ export interface RouteRequestParams {
   confidential?: ConfidentialRequestOptions;
   /**
    * @internal This request's scoped review re-admission, snapshotted from its
-   * operation. Set by `routeRequest`; never set by a caller. Present only under
-   * `required`, where a missing positive review is not a refusal.
+   * operation. Set by `routeRequest`; never set by a caller. Present only in
+   * `auto` and `required`, where a missing positive review is not a refusal
+   * for an enclave origin.
    */
   reAdmitProvider?: (baseUrl: string) => boolean;
 }
@@ -973,8 +974,8 @@ export interface RequestResponseLogSink {
 export interface RoutstrClientConfig {
   enclava?: EnclavaOptions;
   /**
-   * Whether this URL may be re-admitted under `required` because its only
-   * disable is a missing positive review. Supplied by the discovery owner
+   * Whether this URL may be re-admitted in `auto` or `required` because its
+   * only disable is a missing positive review. Supplied by the discovery owner
    * (`ModelManager.enclavaReviewDisableIsOverridable`); without it nothing is
    * re-admitted, so a client that cannot ask fails closed.
    */
@@ -1142,7 +1143,7 @@ export class RoutstrClient {
   /**
    * Snapshot this client's routing policy for one request.
    *
-   * `reAdmitProvider` is the scoped, `required`-only review bypass the caller
+   * `reAdmitProvider` is the scoped `auto`/`required` review bypass the caller
    * already decided on; storing it on the operation keeps it out of shared
    * client state. Omitted means "no bypass", which is the safe default.
    */
@@ -2425,7 +2426,8 @@ export class RoutstrClient {
     mode: EnclavaMode;
     /**
      * This request's scoped review re-admission, snapshotted from the
-     * operation. Present only under `required`; absent means no bypass.
+     * operation. Present only in `auto` and `required`; absent means no
+     * bypass.
      */
     reAdmitProvider?: (baseUrl: string) => boolean;
     logger?: SdkLogger;
@@ -3054,21 +3056,25 @@ export class RoutstrClient {
   /**
    * Admission options for provider ranking in this mode.
    *
-   * `providerEligible` only ever removes candidates. Under `required` the
-   * additional `reAdmitProvider` restores a node whose *only* problem is a
-   * missing positive review, which is what makes "prove it" work for an
-   * unreviewed but attestable node. Everything else — a negative review, a
-   * manual disable, a discovery exclusion — stays excluded.
+   * `providerEligible` only ever removes candidates, and only `required`
+   * removes them: an origin without an enclave claim cannot serve there. In
+   * `auto` and `required` the additional `reAdmitProvider` restores a node
+   * whose *only* problem is a missing positive review, because an enclave
+   * origin is admitted by its proof rather than by a review label. Everything
+   * else — a negative review, a manual disable, a discovery exclusion — stays
+   * excluded, and a plain provider in `auto` is still held to the review gate.
    */
   private _enclavaRankingOptions(mode: EnclavaMode, reAdmit?: (baseUrl: string) => boolean) {
-    if (mode !== "required") return {};
+    if (mode !== "auto" && mode !== "required") return {};
+    // Both sources answer the same question; the operation's snapshot wins so
+    // failover cannot see a different policy than selection did.
+    const reAdmitProvider = (baseUrl: string) =>
+      this.isEnclavaPinned(baseUrl) && (reAdmit ?? this.reviewPolicy)?.(baseUrl) === true;
+    if (mode === "auto") return { reAdmitProvider };
     return {
       providerEligible: (baseUrl: string) =>
         eligibleForMode(mode, this.isEnclavaPinned(baseUrl)),
-      // Both sources answer the same question; the operation's snapshot wins so
-      // failover cannot see a different policy than selection did.
-      reAdmitProvider: (baseUrl: string) =>
-        this.isEnclavaPinned(baseUrl) && (reAdmit ?? this.reviewPolicy)?.(baseUrl) === true,
+      reAdmitProvider,
     };
   }
 
@@ -3092,14 +3098,14 @@ export class RoutstrClient {
     requireConfidential = false,
     reAdmit?: (baseUrl: string) => boolean,
   ): string | null {
-    if (fundedMints.length === 0 && mode !== "required" && !requireConfidential) {
+    const eligibility = this._enclavaRankingOptions(mode, reAdmit);
+    if (fundedMints.length === 0 && Object.keys(eligibility).length === 0 && !requireConfidential) {
       return this.providerManager.findNextBestProvider(
         modelId,
         currentBaseUrl,
         attempted
       );
     }
-    const eligibility = this._enclavaRankingOptions(mode, reAdmit);
     const candidate = this.providerManager.findNextBestProvider(
       modelId,
       currentBaseUrl,

@@ -52,6 +52,8 @@ async function setup(failProof?: number, refreshOnProof?: number, ttlMs = 30_000
   reviews?: Array<"lgtm" | "avoid">;
   /** Omit the node's review entirely: no operator action, no label. */
   reviewless?: boolean;
+  /** Advertise the URL without an enclave claim. */
+  plain?: boolean;
   /** The operator disabled this URL by hand. */
   manuallyDisabled?: boolean;
   /** No pins: the transport covers whatever discovery admits. */
@@ -128,7 +130,8 @@ async function setup(failProof?: number, refreshOnProof?: number, ttlMs = 30_000
   }, releaseKey);
   eventStore.add(release);
   const announcement = finalizeEvent({ kind: 38421, created_at, content: "", tags: [
-    ["d", "loopback"], ["u", origin], nodeTag(origin), listingTag(origin),
+    ["d", "loopback"], ["u", origin],
+    ...(admission.plain ? [] : [nodeTag(origin), listingTag(origin)]),
   ] }, providerKey);
   eventStore.add(announcement);
   const reviews: NostrEvent[] = [];
@@ -394,19 +397,71 @@ describe("required mode admits an attested node with no review", () => {
     expect(t.ambient).not.toHaveBeenCalled();
   });
 
-  it("auto does not relax the review gate, and never downgrades an origin to ambient", async () => {
+  it("auto attests a claiming origin with no review label and never downgrades it to ambient", async () => {
     const t = await setup(undefined, undefined, undefined, { reviewless: true, unpinned: true });
     t.client.setEnclavaMode("auto");
-    // `auto` appraises a claiming origin but keeps the review gate: only
-    // `required` treats "no review" as "try to prove it". A plain provider is
-    // not an enclave at all, so `auto` routes it normally.
+    // `auto` and `required` share one admission rule for enclave origins: the
+    // signed listing and live appraisal decide, and a review label is not a
+    // precondition. A plain provider is not an enclave at all, so `auto` routes
+    // it normally rather than appraising it.
     expect(t.client.isEnclavaPinned(t.baseUrl)).toBe(true);
     expect(t.client.isEnclavaPinned("https://plain.example/")).toBe(false);
+    const response = await t.route();
+    expect(await response.json()).toMatchObject({ id: "loopback-completion" });
+    await response.finalize?.();
+    expect(t.proofs).toHaveLength(1);
+    expect(t.appraised).toHaveLength(1);
+    expect(t.ambient).not.toHaveBeenCalled();
+  });
+
+  it("auto still refuses a negatively reviewed claiming node, inference and wallet alike", async () => {
+    const t = await setup(undefined, undefined, undefined, { unpinned: true, reviews: ["avoid"] });
+    t.client.setEnclavaMode("auto");
     const error = await t.route().catch(cause => cause);
     expect(error).toMatchObject({ code: "ENCLAVA_IDENTITY_UNAVAILABLE" });
-    // Refused, not downgraded: nothing went out over plain HTTPS.
-    expect(t.ambient).not.toHaveBeenCalled();
+    expect(String(error.cause?.message ?? error.message)).toMatch(/negative review/);
+    // The wallet path reaches the transport without the readiness probe, so
+    // the wrapped error names the discovery refusal in its own message.
+    await expect(t.client.getBalanceManager().refundApiKey({
+      baseUrl: t.baseUrl, mintUrl, apiKey: canonicalKey, forceRefund: true,
+    })).rejects.toMatchObject({
+      code: "ENCLAVA_IDENTITY_UNAVAILABLE",
+      message: expect.stringMatching(/negative review/),
+    });
     expect(t.proofs).toEqual([]);
+    expect(t.ambient).not.toHaveBeenCalled();
+  });
+
+  it("auto still refuses a node the operator disabled by hand, inference and wallet alike", async () => {
+    const t = await setup(undefined, undefined, undefined,
+      { reviewless: true, unpinned: true, manuallyDisabled: true });
+    t.client.setEnclavaMode("auto");
+    const error = await t.route().catch(cause => cause);
+    expect(error).toMatchObject({ code: "ENCLAVA_IDENTITY_UNAVAILABLE" });
+    expect(String(error.cause?.message ?? error.cause)).toMatch(/disabled or unavailable/);
+    await expect(t.client.getBalanceManager().refundApiKey({
+      baseUrl: t.baseUrl, mintUrl, apiKey: canonicalKey, forceRefund: true,
+    })).rejects.toMatchObject({ code: "ENCLAVA_IDENTITY_UNAVAILABLE" });
+    expect(t.proofs).toEqual([]);
+    expect(t.ambient).not.toHaveBeenCalled();
+  });
+
+  it("auto shares one wallet and inference admission: refunds an unreviewed claiming node after a top-up", async () => {
+    const t = await setup(undefined, undefined, undefined, { reviewless: true, unpinned: true });
+    t.client.setEnclavaMode("auto");
+    // Wallet recovery is part of the same admission: a missing review label
+    // must not strand the balance the request just spent from.
+    await expect(t.client.getBalanceManager().refundApiKey({
+      baseUrl: t.baseUrl, mintUrl, apiKey: canonicalKey, forceRefund: true,
+    })).resolves.toMatchObject({ success: true, refundedAmount: 7000, requestId: "loopback-id" });
+    expect(t.paid.at(-1)).toMatchObject({ path: "/v1/wallet/refund", auth: `Bearer ${canonicalKey}` });
+    const response = await t.route();
+    await response.json();
+    await response.finalize?.();
+    // One origin entry and one proof cover both the wallet call and inference.
+    expect(t.proofs).toHaveLength(1);
+    expect(t.appraised).toHaveLength(1);
+    expect(t.ambient).not.toHaveBeenCalled();
   });
 
   it("still refuses a negatively reviewed node", async () => {
@@ -507,11 +562,11 @@ describe("required re-admission is scoped to a missing positive review", () => {
 });
 
 /**
- * Astra follow-ups: the scoped re-admission must be *reachable in exactly one
- * mode*, must lose to a negative review from any signer at the URL, and must
+ * Re-admission must be scoped to enclave origins in active modes,
+ * must lose to a negative review from any signer at the URL, and must
  * travel with the request rather than with the client.
  */
-describe("required re-admission scope and propagation", () => {
+describe("enclave re-admission scope and propagation", () => {
   const publicRoute = async (t: Awaited<ReturnType<typeof setup>>, forcedProvider?: string) =>
     routeRequests({
       client: t.client, modelManager: t.modelManager, modelId, forcedProvider,
@@ -525,22 +580,38 @@ describe("required re-admission scope and propagation", () => {
     await t.modelManager.syncReviewedProvidersFromNostr([t.baseUrl]);
     t.client.setEnclavaMode("off");
     // `off` routes over plain HTTPS, so the review sync's disable is the only
-    // gate left. The scoped re-admission is a `required`-mode concept.
+    // gate left. The scoped re-admission is an `auto`/`required` concept.
     const error = await publicRoute(t, t.baseUrl).catch(cause => cause);
     expect(error).toBeInstanceOf(Error);
     expect(String(error.message)).toMatch(/disabled/i);
     expect(t.appraised).toEqual([]);
   });
 
-  it("auto mode never re-admits an unreviewed provider", async () => {
-    const t = await setup(undefined, undefined, undefined, { reviewless: true, unpinned: true });
+  it.each([false, true])("auto refuses a review-disabled plain provider (forced=%s)", async forced => {
+    const t = await setup(undefined, undefined, undefined, { reviewless: true, unpinned: true, plain: true });
     await t.modelManager.syncReviewedProvidersFromNostr([t.baseUrl]);
     t.client.setEnclavaMode("auto");
-    for (const forcedProvider of [undefined, t.baseUrl]) {
-      const error = await publicRoute(t, forcedProvider).catch(cause => cause);
-      expect(error).toBeInstanceOf(Error);
-    }
+    expect(t.discovery.getDisabledProviders()).toContain(t.baseUrl);
+    expect(t.client.isEnclavaPinned(t.baseUrl)).toBe(false);
+    await expect(publicRoute(t, forced ? t.baseUrl : undefined)).rejects.toThrow(
+      forced ? /is disabled/i : /no providers found/i,
+    );
     expect(t.appraised).toEqual([]);
+    expect(t.ambient).not.toHaveBeenCalled();
+  });
+
+  it("auto re-admits an unreviewed provider after the review sync", async () => {
+    const t = await setup(undefined, undefined, undefined, { reviewless: true, unpinned: true });
+    await t.modelManager.syncReviewedProvidersFromNostr([t.baseUrl]);
+    expect(t.discovery.getDisabledProviders()).toContain(t.baseUrl);
+    t.client.setEnclavaMode("auto");
+    for (const forcedProvider of [undefined, t.baseUrl]) {
+      const response = await publicRoute(t, forcedProvider);
+      expect(await response.json()).toMatchObject({ id: "loopback-completion" });
+      await response.finalize?.();
+    }
+    expect(t.appraised.length).toBeGreaterThan(0);
+    expect(t.ambient).not.toHaveBeenCalled();
   });
 
   it("a negative review added after the sync, from a second signer, blocks the URL", async () => {
