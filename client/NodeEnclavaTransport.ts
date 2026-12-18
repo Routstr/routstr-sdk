@@ -367,7 +367,12 @@ export function createOriginFetch(config: EnclavaProviderConfig, proofHolds: Pro
     if (isEnclavaPolicyError(error)) {
       return new EnclavaProviderPrewriteError("ENCLAVA_POLICY_MISMATCH", error.message, error);
     }
-    return new EnclavaProviderPrewriteError("ENCLAVA_IDENTITY_UNAVAILABLE", "No admitted Enclava identity in discovery", error);
+    const detail = error instanceof Error && error.message ? `: ${error.message}` : "";
+    return new EnclavaProviderPrewriteError(
+      "ENCLAVA_IDENTITY_UNAVAILABLE",
+      `No admitted Enclava identity in discovery${detail}`,
+      error,
+    );
   };
 
   /**
