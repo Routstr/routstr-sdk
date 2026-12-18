@@ -2943,6 +2943,12 @@ export class ConfidentialConnection {
    */
   private async settleAccept(cur: Cur): Promise<{ receipt: ConfidentialReceipt; attestation: unknown }> {
     const terms = cur.image!;
+    // Our own records must be proven first, as for an error head: a control
+    // record sent meanwhile (a PING ACK) may still wait for its π_WIN, and a
+    // node whose sidecar handles a deferred accept only once every client
+    // record is proven would otherwise refuse it after the image arrived.
+    await this.drained();
+    await this.until(() => this.unproven.size === 0, "our records to be proven", this.timeouts.proof);
     for (let attempt = 0; ; attempt++) {
       await this.drained();
       if (this.failure) throw this.failure;
