@@ -428,3 +428,172 @@ describe("RoutstrClient._spendToken — apikeys bootstrap key validation", () =>
     expect(saved.mock.calls).toEqual([]);
   });
 });
+
+describe("RoutstrClient._spendToken — pre-dispatch mint failure on the balance probe", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  const mintRateLimited = {
+    amount: 0,
+    reserved: 0,
+    unit: "msat" as const,
+    apiKey: "",
+    isInvalidApiKey: false,
+    balanceUnknown: true,
+    parsedError: {
+      type: "mint_rate_limited",
+      code: "cashu_mint_rate_limited",
+      message: "Cashu mint is rate-limiting requests; retry later",
+      raw: false,
+      json: true,
+      status: 503,
+    },
+    retryAfter: "30",
+  };
+
+  const healthyBalance = {
+    amount: 38000,
+    reserved: 0,
+    unit: "msat" as const,
+    apiKey: "",
+    isInvalidApiKey: false,
+    balanceUnknown: false,
+  };
+
+  it("rotates a freshly funded bootstrap token to another mint before dispatch when the balance probe reports the mint rate-limited", async () => {
+    const storage = createStorage(null);
+    const client = new RoutstrClient(
+      createWallet(),
+      storage,
+      createDiscovery(),
+      "ERROR",
+      "apikeys"
+    );
+    const receiveSpy = vi.spyOn(client.getCashuSpender(), "receiveToken");
+    const spendSpy = vi
+      .spyOn(client.getCashuSpender(), "spend")
+      .mockResolvedValueOnce({
+        success: true,
+        token: "cashu_mint_a_token",
+        balance: 81,
+        unit: "sat",
+        selectedMintUrl: "https://mint-a.example.com",
+      })
+      .mockResolvedValueOnce({
+        success: true,
+        token: "cashu_mint_b_token",
+        balance: 38,
+        unit: "sat",
+        selectedMintUrl: "https://mint-b.example.com",
+      });
+    const balanceSpy = vi
+      .spyOn(client.getBalanceManager(), "getTokenBalance")
+      .mockImplementation(async (token: string) =>
+        token === "cashu_mint_a_token" ? mintRateLimited : healthyBalance
+      );
+    const rateLimitSpy = vi.spyOn(client.getBalanceManager(), "recordMintRateLimit");
+
+    const result = await (client as any)._spendToken({
+      mintUrl: MINT_URL,
+      amount: 26.92,
+      baseUrl: BASE_URL,
+    });
+
+    // First token restored to the wallet instead of sending a doomed request.
+    expect(receiveSpy).toHaveBeenCalledOnce();
+    expect(receiveSpy).toHaveBeenCalledWith("cashu_mint_a_token");
+    expect(rateLimitSpy).toHaveBeenCalledWith(
+      BASE_URL,
+      "https://mint-a.example.com",
+      expect.any(Number)
+    );
+    // Second deposit excludes the rejected mint.
+    expect(spendSpy).toHaveBeenCalledTimes(2);
+    expect(spendSpy.mock.calls[1][0].excludeMints).toContain(
+      "https://mint-a.example.com"
+    );
+    expect(balanceSpy).toHaveBeenCalledTimes(2);
+    expect(storage.removedApiKeys).toContain(BASE_URL);
+    expect(result.token).toBe("cashu_mint_b_token");
+    expect(result.selectedMintUrl).toBe("https://mint-b.example.com");
+  });
+
+  it("rotates a stored bootstrap token rejected by the reuse probe instead of reusing it", async () => {
+    const storage = createStorage(BOOTSTRAP_TOKEN);
+    const client = new RoutstrClient(
+      createWallet(),
+      storage,
+      createDiscovery(),
+      "ERROR",
+      "apikeys"
+    );
+    const receiveSpy = vi.spyOn(client.getCashuSpender(), "receiveToken");
+    const spendSpy = vi
+      .spyOn(client.getCashuSpender(), "spend")
+      .mockResolvedValue({
+        success: true,
+        token: "cashu_replacement_token",
+        balance: 38,
+        unit: "sat",
+        selectedMintUrl: "https://mint-b.example.com",
+      });
+    vi.spyOn(client.getBalanceManager(), "getTokenBalance").mockImplementation(
+      async (token: string) =>
+        token === BOOTSTRAP_TOKEN
+          ? {
+              ...mintRateLimited,
+              parsedError: { ...mintRateLimited.parsedError, type: "mint_unreachable", code: "cashu_mint_unreachable" },
+            }
+          : healthyBalance
+    );
+
+    const result = await (client as any)._spendToken({
+      mintUrl: MINT_URL,
+      amount: 100,
+      baseUrl: BASE_URL,
+    });
+
+    expect(receiveSpy).toHaveBeenCalledWith(BOOTSTRAP_TOKEN);
+    expect(storage.removedApiKeys).toEqual([BASE_URL]);
+    expect(spendSpy).toHaveBeenCalledOnce();
+    expect(spendSpy.mock.calls[0][0].excludeMints).toContain(MINT_URL);
+    expect(result.token).toBe("cashu_replacement_token");
+  });
+
+  it("does not dispatch when the rejected token cannot be restored", async () => {
+    const storage = createStorage(BOOTSTRAP_TOKEN);
+    const client = new RoutstrClient(
+      createWallet({
+        receiveToken: async () => ({
+          success: false,
+          amount: 0,
+          unit: "sat",
+          message: "mint unreachable",
+        }),
+      }),
+      storage,
+      createDiscovery(),
+      "ERROR",
+      "apikeys"
+    );
+    const spendSpy = vi.spyOn(client.getCashuSpender(), "spend");
+    vi.spyOn(client.getBalanceManager(), "getTokenBalance").mockResolvedValue(
+      mintRateLimited
+    );
+
+    await expect(
+      (client as any)._spendToken({
+        mintUrl: MINT_URL,
+        amount: 100,
+        baseUrl: BASE_URL,
+      })
+    ).rejects.toMatchObject({ fundingUnavailable: "rate-limited-mint" });
+
+    expect(spendSpy).not.toHaveBeenCalled();
+    // The stored key stays until the cached recovery completes; removing it
+    // now would strand the proofs.
+    expect(storage.removedApiKeys).toEqual([]);
+  });
+});
