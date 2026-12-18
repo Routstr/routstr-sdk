@@ -6,6 +6,7 @@
 
 import type { Model, SdkLogger } from "../core/types";
 import { consoleLogger } from "../core/types";
+import { markError, matchesError } from "../core/errorBrand";
 import { canonicalIdForModel, MODEL_ID_MAPPINGS, type ModelIdMappings } from "../core/modelMappings";
 import {
   canonicalizeModelPathKey,
@@ -278,6 +279,38 @@ export type EnclavaQueryEvidence =
 /** Whether this evidence may be treated as the address's current version. */
 const isCurrentEvidence = (evidence: EnclavaQueryEvidence): boolean =>
   evidence === "cache-valid" || evidence === "live-evidence";
+
+/**
+ * Why an identity read produced no listing.
+ *
+ * These are different answers, not one failure: `unconfirmed` means the relays
+ * were not readable and the next attempt may succeed, while `withdrawn`,
+ * `unreviewed` and `not-found` are statements about the node or the store that
+ * a retry will not change. Collapsing them into a single "identity is not
+ * ready" is what made a single hung relay look like a withdrawn deployment.
+ */
+export type EnclavaIdentityErrorCode =
+  | "ENCLAVA_IDENTITY_NOT_FOUND"
+  | "ENCLAVA_IDENTITY_UNCONFIRMED"
+  | "ENCLAVA_IDENTITY_WITHDRAWN"
+  | "ENCLAVA_IDENTITY_UNREVIEWED";
+
+export class EnclavaIdentityError extends Error {
+  constructor(
+    readonly code: EnclavaIdentityErrorCode,
+    message: string,
+    options?: { cause?: unknown },
+  ) {
+    super(message, options);
+    markError(this, "EnclavaIdentityError");
+    this.name = "EnclavaIdentityError";
+  }
+}
+
+/** True when an identity read was refused because the relays were not readable. */
+export const isEnclavaIdentityUnconfirmed = (error: unknown): boolean =>
+  matchesError(error, "EnclavaIdentityError") &&
+  (error as EnclavaIdentityError).code === "ENCLAVA_IDENTITY_UNCONFIRMED";
 
 /**
  * Configuration for ModelManager
@@ -2007,18 +2040,18 @@ export class ModelManager {
       for (const [index, result] of results.entries()) {
         // Only `cache-valid` and `live-evidence` are current. `live-empty` is not
         // proof of absence — the relay stream can complete because every
-        // connection failed — and `failed` did not finish at all. Either way the
-        // stored version stays unconfirmed and must not be offered for routing.
+        // connection failed — and `failed` returned no answer at all. Either way
+        // the stored version stays unconfirmed and must not be offered for
+        // routing, but the two are named separately so a log can tell a mute
+        // relay from a withdrawn deployment.
         if (result.status === "fulfilled" && isCurrentEvidence(result.value.evidence)) {
           confirmed.add(result.value.address);
           unconfirmed.delete(result.value.address);
         } else if (result.status === "fulfilled") {
           unconfirmed.add(result.value.address);
-          if (result.value.evidence === "live-empty") {
-            this.logger.debug(
-              `Enclava: address query for ${result.value.address} returned no evidence; keeping its stored version unconfirmed`,
-            );
-          }
+          this.logger.debug(
+            `Enclava: address ${result.value.address} left unconfirmed (${result.value.evidence}); keeping its stored version out of routing`,
+          );
         } else {
           // A rejected query never produced a value, so the address comes from
           // the batch entry at the same index.
@@ -2297,7 +2330,10 @@ export class ModelManager {
     this.assertEnclavaAddressable(origin, policy);
     const versions = this.enclavaAddressVersions(store, origin);
     if (versions.length === 0) {
-      throw new Error("Signed Enclava provider announcement not found; prime Enclava discovery");
+      throw new EnclavaIdentityError(
+        "ENCLAVA_IDENTITY_NOT_FOUND",
+        "Signed Enclava provider announcement not found; prime Enclava discovery",
+      );
     }
     const labels = latestReviewLabelsByNode(this.readStoredEvents(store, {
       kinds: [38425], authors: [this.routstrPubkey],
@@ -2341,15 +2377,24 @@ export class ModelManager {
       // origin was withdrawn" or "nothing is reviewed": it means try again,
       // not that the node is gone.
       if (unconfirmedOnly) {
-        throw new Error(`Enclava provider listing could not be re-confirmed at the relays for ${origin}`);
+        throw new EnclavaIdentityError(
+          "ENCLAVA_IDENTITY_UNCONFIRMED",
+          `Enclava provider listing could not be re-confirmed at the relays for ${origin}`,
+        );
       }
       // Distinguish "this address retired itself" from "nothing is reviewed".
       // Both refuse, but only one of them is about the operator's policy, and a
       // caller chasing the wrong one wastes a review cycle.
       if (versions.every(version => !version.claims)) {
-        throw new Error(`Signed Enclava provider announcement was withdrawn for ${origin}`);
+        throw new EnclavaIdentityError(
+          "ENCLAVA_IDENTITY_WITHDRAWN",
+          `Signed Enclava provider announcement was withdrawn for ${origin}`,
+        );
       }
-      throw new Error("Enclava provider is missing an enabled review or has a negative review");
+      throw new EnclavaIdentityError(
+        "ENCLAVA_IDENTITY_UNREVIEWED",
+        "Enclava provider is missing an enabled review or has a negative review",
+      );
     }
     // Content order only: newest claim first, id as a stable tiebreak. No author
     // and no arrival order participates, so an unrelated key's claim can neither
