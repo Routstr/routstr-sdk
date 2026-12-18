@@ -1,5 +1,387 @@
 # Changelog
 
+## Unreleased
+
+### Curated image-model recommendations
+
+`ModelManager.fetchImageModelCuration()` reads the kind 38423 document at
+`d = routstr-image-models`, authored by the new `routstrImageModelsPubkey`
+config (default: routstr's image curation key), and returns
+`{ models, groups }` in the published order. The chat catalogue
+(`routstr-21-models`) is a separate address with a separate author, so neither
+document supersedes the other. `refreshNostrEvents()` fetches the new address
+too, and the built-in discovery adapters persist the snapshot through four new
+optional `DiscoveryAdapter` methods (`get/setImageModelCuration`,
+`get/setImageModelCurationLastUpdate`). Malformed documents or an unknown
+author keep the last accepted snapshot; the list only ranks image models and
+never restricts routing.
+
+### The automatic funding paths can now fall back to Lightning
+
+`BalanceManager._topUpImpl` and `RoutstrClient._spendToken` call
+`LightningFunding.fund()` when Cashu funding cannot assemble a deposit
+(`fundingUnavailable` set) and the wallet adapter implements `sendBolt11`. When
+the adapter has no Lightning capability, behavior is unchanged.
+
+- **Top-up**: a funded Lightning top-up returns `TopUpResult.success` with the
+  funded invoice amount; a pending Lightning invoice returns a failure carrying
+  `lightningPending: true` and keeps `fundingUnavailable` (never marked as a
+  cooldown). `unavailable`/`failed` results fall through to the original Cashu
+  failure. One coordinator is cached per `BalanceManager` so its in-flight map
+  is shared.
+- **Create**: a funded Lightning create stores the new key and continues the
+  normal flow; `unavailable`/`failed` propagates the original typed funding
+  error. One coordinator is cached per `RoutstrClient`.
+- **Throttled nodes no longer fail over.** A `rate-limited-mint` funding
+  failure keeps the typed error on that node instead of trying another
+  provider; `no-compatible-mint` / `providerMintsShort` still fail over when
+  Lightning is unavailable or failed, after trying Lightning first on a
+  `sendBolt11`-capable adapter. An open/pending Lightning invoice blocks
+  failover and second deposits until reconciled.
+- Lightning provider traffic uses the caller's `providerFetch(baseUrl, mode)`
+  (Enclava attested transport), `sendBolt11` is serialized with Cashu wallet
+  sends, and open pending Lightning invoices are reconciled before new Cashu
+  funding.
+
+### A coordinator for funding provider keys over Lightning
+
+`LightningFunding` orchestrates the provider-Lightning funding flow: when the
+wallet adapter can pay a BOLT11, it creates a provider invoice for `create` or
+`topup`, pays it once from the active mint via `WalletAdapter.sendBolt11`,
+confirms settlement with the provider (`getInvoiceStatus`, falling back to
+`recoverInvoice`), then calls `acceptPaidInvoice` or `refreshKeyBalance`. It is
+exported from the wallet and root entrypoints.
+
+- **Payment recovery records persist in the SDK store.** `StorageAdapter` gains optional
+  `getLightningInvoices`, `getLightningInvoicesForBaseUrl`,
+  `addLightningInvoice`, `updateLightningInvoice` and `removeLightningInvoice`
+  methods backed by `SdkStorageState.lightningInvoices`
+  (`SDK_STORAGE_KEYS.LIGHTNING_INVOICES`, in `CREDENTIAL_KEYS`). Record `baseUrl`
+  values are normalized on write and hydration; custom adapters without the
+  methods still work, just without cross-restart recovery. `expiresAt` is the
+  provider's `expires_at` in unix seconds.
+- **One open invoice per `(baseUrl, purpose)`, never re-paid.**
+  `paymentPendingAt` is written and flushed before a melt is dispatched.
+  `fund()` returns `funded`, `pending` (same invoice; confirm later), `failed` or
+  `unavailable` (`adapter-cannot-pay`, `no-active-mint`, `insufficient-balance`,
+  `no-stored-key`, `key-already-stored`). A melt that says `paid` is confirmed
+  with the provider before the key is stored or its balance refreshed; a
+  `pending` melt is never re-paid. A new payment always requests a new invoice
+  for the current authorized amount, even when the amount has not changed.
+  Abort before dispatch and definitive pre-melt refusal discard the invoice.
+- **Concurrency and stored keys are guarded.** Concurrent `fund()` calls for
+  the same `(baseUrl, purpose)` on one coordinator share one in-flight run
+  (separate instances need call-site serialization). `create` returns
+  `unavailable("key-already-stored")` before creating or paying an invoice when
+  a provider key already exists, so a payment is never burned against a key that
+  cannot be accepted.
+- **Refusals keep recovery possible.** A paid create invoice that conflicts with
+  a different stored provider key returns `failed` and keeps the invoice record
+  for recovery instead of overwriting the key. `maxFee` is passed through to
+  `sendBolt11` unchanged; no default cap is invented. Result objects embed the
+  provider `invoice` (`bolt11`, `payment_hash`); treat them as secrets. No
+  invoice id, BOLT11 or API key is logged.
+- **Provider is the settlement authority for dispatched melts.** Local
+  `expiresAt` no longer deletes a dispatched melt record: both providers keep
+  settling for 24 h past `expires_at`, and `settlement_pending` / `pending`
+  mean the payment may still land. Only an authoritative terminal unpaid status
+  retires the record, and `recoverInvoice` is tried before trusting `pending`
+  past local expiry. Legacy records without a dispatch marker are never paid:
+  unpaid invoices are discarded, paid or settling invoices are reconciled even
+  after expiry, and unknown outcomes block new Lightning payments.
+- **Top-up invoices are bound to their key.** `LightningInvoiceEntry` records
+  `targetKeyFingerprint`; a fresh top-up for a replaced key is dropped instead
+  of melting for the new one, and a paid melt for a key that is no longer stored
+  never refreshes a different key or reports `funded`. `refundPendingAt`
+  quarantines new top-up funding (`unavailable("refund-pending")`), while an
+  already-dispatched melt may still settle. `maxFee` must be finite and
+  non-negative; the new create key must flush before its recovery record is
+  removed; an already-aborted joiner fails immediately.
+- **Paid top-ups do not return an `api_key`.** Both providers return
+  `api_key: null` for a paid top-up because the caller already holds the key.
+  `getInvoiceStatus` / `recoverInvoice` validate `api_key` only when present;
+  top-up settlement refreshes the stored key with `refreshKeyBalance`, while
+  `acceptPaidInvoice` still requires a canonical key and rejects a paid `create`
+  invoice without one.
+
+### A wallet adapter can pay a BOLT11
+
+`WalletAdapter` gains an optional `sendBolt11(invoice, options?)` so a provider
+key can be funded over Lightning when no Cashu token reaches the node. It melts
+from the wallet's active mint — one attempt, no retries, no automatic top-up —
+and the cost is at least the invoice amount plus the mint's NUT-05 `fee_reserve`
+plus the input fees of the proofs it spends; `options.maxFee` refuses a quote
+whose reserve is higher before anything is melted. When there is no active mint
+the call throws `"No trusted mint available for Lightning payment"` instead of
+choosing one silently.
+
+- **Settlement is the quote state, not the preimage.** `state: "paid"` means
+the mint reported the melt quote `PAID`. NUT-05 makes `payment_preimage`
+nullable and some Lightning backends never expose one, so `preimage` is optional
+and its absence is not evidence that the payment failed. The settled branch
+carries `mintUrl`, `quoteId`, `amount` and `unit`, plus the effective `feePaid`
+and `changeAmount` in that unit, so a paid melt can be reconciled with the mint
+and with provider history without guessing.
+- **Three outcomes.** `pending` covers a `PENDING` quote and an unknown outcome
+(timeout, lost response): confirm with `getInvoiceStatus` / `recoverInvoice` and
+never re-pay. `failed` means the quote ended `UNPAID` and the wallet reclaimed
+the proofs, so no sats moved and another mint or funding path is safe. Only a
+refusal that never produced a quote throws: invalid invoice, insufficient
+balance, untrusted or unconfigured mint, or `maxFee` exceeded.
+- **The signature is `(invoice, options?)`**, so a fee or cancellation option can
+follow without another break. An adapter written against the earlier
+`(invoice, mintUrl?)` shape must move the mint into `options.mintUrl`;
+method-parameter bivariance can otherwise let it type-check while receiving an
+object where a string is expected at runtime.
+- **The member is optional**, so an adapter with no Lightning capability still
+satisfies the interface; absence means the funding fallback does not exist
+there. Nothing in the SDK calls it yet, so current Cashu routing and top-up
+behavior is unchanged.
+
+### One provider key can be funded from several mints
+
+Automatic funding no longer gives up when no single mint holds enough sats.
+`BalanceManager.planProviderFunding` snapshots the wallet and decides which
+deposits fund the request; `plannedTopUp` executes them in order.
+
+- **Combined sizing.** The 20% budget counts each eligible mint once, net of
+  Lightning reserves, retaining the 1.4× floor and 3× cap on the preferred
+  provider balance. Only split for a request shortfall, never for a buffer.
+- **Rails combine.** Accepted mints are spent as Cashu first (no melt fee); the
+  remainder is melted over Lightning from whatever mint can pay it, one pinned
+  invoice per leg. Two mints that each hold part of the request now fund it as
+  Cashu + Cashu, Cashu + Lightning, or Lightning + Lightning.
+- **Pinned, and confirmed between legs.** Each leg is pinned to its mint
+  (`pinnedMintUrl` on `topUp`/`createProviderToken`, `mintUrl` on
+  `LightningFunding.fund`) so a stale snapshot cannot spend a mint the plan
+  budgeted elsewhere. After every leg the provider's actual credit is read back
+  before the next deposit, and a failing leg stops the run while keeping the
+  credit already earned (`creditedSats` / `partial` on `TopUpResult`).
+- **Fees are preflighted.** A configured
+  `RoutstrClientConfig.lightningMaxFeeSats` is reserved on each paying mint and
+  dispatched as `sendBolt11`'s `maxFee`, and it reaches every automatic melt —
+  planned legs as well as the initial and fallback unpinned calls on create and
+  top-up — so no automatic path can bypass the cap. Omitting it reserves
+  3% of each invoice rounded up, with a minimum of 2 sats; an
+  explicit `0` stays a real cap. A melt that leaves an open invoice stops
+  funding (`lightningPending`), as before.
+- **One source for the requirement beats a split.** When no mint can carry the
+  preferred total, a single deposit covering the request wins over a split.
+  A sufficient Cashu deposit also beats paying a Lightning fee just for the
+  optional buffer. Fee caps must be non-negative whole sats.
+- Creation and top-ups share one settlement queue per provider. Cancellation
+  after a confirmed deposit preserves partial credit. Recovered mint failures
+  trigger fresh sizing without the excluded mint.
+- **The canonical key is promoted first.** A bootstrap Cashu credential cannot
+  claim a melt, so the provider's `sk-` key is swapped in before the first
+  Lightning leg, carrying an unresolved refund marker across the swap.
+- Manual `topUp` remains additive and unsplit; the planning fields are only set
+  by the automatic paths.
+
+## 0.6.3
+
+### `required` means "prove it"; `exclude` is gone
+
+- **An unreviewed node can serve in `required`.** A valid signed claim now
+  enters the candidate set and the live appraisal decides, so no review label,
+  manual enable or pin is needed. A negative review, an explicit manual disable,
+  a withdrawn listing or a failed proof still refuse the node. `auto` keeps the
+  review gate, so nothing starts appraising nodes nobody vetted.
+- **`exclude` is removed** from `EnclavaMode`, and `"pinned-excluded"` from
+  `EnclavaNotEligibleReason`. Node identity comes from signed listings, so
+  "unpinned nodes only" no longer names a set.
+- **`pins` is optional** on `createEnclavaTransport`, and a pin carries only
+  transport budgets (`origin`, `ttlMs`, `timeoutMs`, `proofTimeoutMs`,
+  `failureTtlMs`, `ca`). `isPinned` now answers "does this origin publish an
+  enclave claim (or is pinned explicitly)" instead of "was a pin configured".
+- **The transport accepts a `ca`** for origins without a per-pin override, so a
+  loopback or private enclave does not need a pin entry only to carry a trust
+  anchor.
+
+### An Enclava pin is an origin, and usually not even that
+
+A client no longer restates facts that are already inside signed events. This is
+a breaking change to `EnclavaTrustSpec`; the daemon side follows in
+`routstrd` 0.6.2.
+
+- **`releasePubkey` is gone from a pin.** The release signer is
+  `ModelManager`'s Routstr pubkey — the same key reviews come from. Name it once
+  on the trust spec (`releasePubkey`) to override, or leave it out.
+- **`imageRepository` is gone from a pin.** `verifyEnclavaRelease` parses the
+  repository out of the signed record's `image` field and requires that
+  reference's digest to equal `image_digest`, so the two cannot disagree inside
+  one signature. `resolveEnclavaRelease` no longer takes the value.
+- **`coordinate` is gone from a pin.** `enclavaCoordinateOf(event)` derives
+  `38421:<author>:<d>` from the listing itself; `verifyEnclavaListingClaim`
+  therefore verifies a node's own signature instead of a caller's guess.
+- **`pins: []` now means "every discovered origin".** `createEnclavaTransport`
+  covers whatever discovery lists, and `assertReady` loads an origin's evidence
+  on the first request to it instead of sweeping every origin at startup. A
+  narrow allow-list is still available by naming origins in `pins`.
+- `ModelManager.readEnclavaIdentity(origin, releasePubkey)` and
+  `primeEnclavaIdentity(origin, releasePubkey, force)` no longer take a
+  coordinate; `trackEnclavaCoordinate` became `trackEnclavaOrigin`.
+- A replaceable listing that withdraws its tags supersedes the earlier version:
+  reads collapse each admitted address to its newest version *before* requiring
+  the claim, so a retired node is refused instead of falling back to its older
+  self.
+- `validateEnclavaTrustSpec` refuses `coordinate`, per-pin `releasePubkey`,
+  `imageRepository`, `policyPath` and `policySha256` by name. Silently dropping
+  one would change what "approved" means.
+
+### A cold origin primes on the release that can authorize, not on any kind-8428
+
+- **A legacy v1 release no longer suppresses priming.** `assertReady` decided
+  whether to prime from "the signer has *some* kind-8428". A store holding only a
+  `routstr.enclava-image-release.v1` record satisfied that check, the prime that
+  would have fetched the current v2 release never ran, and the first request
+  failed with "No signed kind-8428 release … matches the attested image digest",
+  blaming the image for a stale store. `ModelManager.hasEnclavaReleases` is
+  replaced by `hasAuthorizableEnclavaRelease`, which accepts only an unexpired
+  v2 record with a valid platform profile.
+- **Priming is once per origin per transport.** The first request to an origin
+  primes it, concurrent requests share that prime, and a successful
+  `transport.prime()` counts as the cold prime for every origin it covered. A
+  release published for a newer image is therefore picked up on the first
+  request without trusting the store alone.
+- **The two release failures are distinguishable.** When no stored record from
+  the release signer could authorize any proof, resolution and readiness fail
+  with `ENCLAVA_RELEASE_UNAUTHORIZABLE`. When a valid release exists but names a
+  different image digest or measurement, the failure stays
+  `ENCLAVA_RELEASE_NOT_FOUND`. `EnclavaProviderPrewriteError.code` gains
+  `ENCLAVA_RELEASE_UNAUTHORIZABLE`, and `isEnclavaPolicyError` recognizes it.
+
+### `"not-pinned"` becomes `"no-enclave-claim"`
+
+- **The wire reason is renamed.** `EnclavaNotEligibleReason` no longer contains
+  `"not-pinned"`; an origin refused under `required` because it publishes no
+  enclave claim reports `"no-enclave-claim"`. Provider pins are optional
+  narrowing, so "not pinned" named a configuration that no longer exists.
+  Consumers switching on the string must update.
+- **`isEnclavaPinned()` keeps its name.** It answers "does this transport cover
+  the origin" — true for an explicit pin as well as for a published claim — and
+  renaming a public client method in a patch release would break callers for no
+  semantic gain. The doc comment now says so, and release signer wording
+  replaces "pinned signer" in release errors and docs.
+
+### Provider Lightning lifecycle: fund, recover and refund by BOLT11
+
+`LightningPayments` gives an application explicit control over a provider key's
+balance. It never pays an invoice, never retries a POST and never logs a
+credential: the caller pays the BOLT11 outside the SDK and hands it back. It
+needs a node serving the `/v2/lightning` endpoints (`routstr-rs` 0.5.0 or
+later); on a node without them the invoice calls fail explicitly with the
+node's own status rather than being retried.
+
+- **`createInvoice({ baseUrl, purpose, amountSats, apiKey? })`** posts to
+  `v2/lightning/invoice`. `purpose: "create"` opens a key and sends no
+  authorization, `"topup"` adds to an existing one and sends the `sk-` key.
+  `amountSats` must be an integer between 1 and 1,000,000.
+- **`getInvoiceStatus(baseUrl, invoiceId)`** and **`recoverInvoice(baseUrl,
+  bolt11)`** read settlement. `recoverInvoice` is the way back from a lost
+  response: an unpaid invoice stays recoverable by its BOLT11, so a timeout is
+  not a reason to pay again.
+- **`acceptPaidInvoice(baseUrl, status, storage)`** stores the `api_key` a paid
+  invoice carries, then re-reads the balance through `v1/wallet/info` rather
+  than trusting the amount. It refuses to replace a key already stored for that
+  provider — a second key is a second balance, and the paid invoice has to stay
+  recoverable instead.
+- **`refundToLightning(baseUrl, apiKey, lightningAddress)`** posts to
+  `v1/wallet/refund` and is the only call that moves sats out. Results carry the
+  provider's `refund_id` and status, plus `fee_msats` and `remaining_msats`: the
+  provider holds back a fee reserve on the key, and a repeat refund replays the
+  same claim instead of paying a second time.
+- **A failure keeps the credential.** `LightningPaymentError` carries the HTTP
+  status and the provider's structured `detail`, and an ambiguous payout is
+  indistinguishable from a successful one — recover by BOLT11 or by the refund
+  id rather than deleting the key or re-sending the payment.
+- **The refund amount is the gross debited balance**, not necessarily the net
+  Lightning proceeds.
+
+## 0.6.2
+
+### A pinned model path reserves against that route's own limits
+
+- The node gates a pinned route with that route's own token limits: core's
+  `apply_model_path_pricing` rebuilds an endpoint route from its endpoint's
+  `context_length` / `max_completion_tokens`, and a direct route is gated as the
+  pinned upstream's own model. `/v1/models/paths` advertises those limits next
+  to the route's `sats_pricing`; the SDK only carried the pricing, so
+  `nodeGateSats` took the prompt allowance from the catalog entry's
+  `top_provider`.
+- A route whose limits differ from the catalog's was therefore held too high or
+  too low. On one live node the SDK reserved 490 sats against a 10.8-sat gate,
+  which a small wallet cannot fund; a route with less prompt room than the
+  catalog needed 35.1 sats and the SDK held 7, costing a 402 and a top-up round
+  trip on the first try.
+- `resolveModelPathSelectors` now returns each route's `limits` beside its
+  `satsPricing`, built the way core builds them. The limits travel with the
+  pin: ranking candidates, `ModelPathPin`, the resolved request context, every
+  failover that swaps the route, and the retry.
+- `getRequiredSatsForModel` takes them as a new optional last argument and
+  overlays them on the catalog model next to the route's pricing. Nothing
+  changes for requests that are not pinned, or for routes that advertise no
+  limits.
+
+### An unresolved top-up blocks a provider, not the request
+
+- `ProviderTopUpUnresolvedError` is now a provider-specific failure. The client
+  marks the node failed for routing, skips it for the rest of the request, and
+  re-sends to a node it can fund. Previously the error aborted the request even
+  though only one `baseUrl` had money in doubt, and the node was never demoted,
+  so the retry that followed picked it again and walked into the same wall.
+- Money is not double-spent by that move. If the first deposit landed it is
+  credit on the first node, still refundable and still spendable; failing the
+  caller never recovers it. The guard keeps refusing a *second deposit to that
+  node* until recovery clears the row.
+- The error's `stage` says which case this is: `guard` (refused before minting
+  for this attempt: nothing new left the wallet) or `dispatched` (a token may
+  have reached the provider). Routing treats both as provider-specific; the
+  operator signal does not. `isPreDispatch` exposes the same distinction.
+- Explicit caller pins stay on their origin. Otherwise failover follows the
+  caller's mode: `required` only tries eligible TEE nodes; `auto` can also
+  use an ordinary provider, even if the blocked node was attested.
+- When every candidate is blocked, the caller gets the unresolved error rather
+  than a generic `FailoverError`, with the node correlation id preserved as
+  `nodeRequestId` (`requestId` belongs to the lifecycle).
+- The deposit pointer survives the whole request, including its terminal paths.
+  A later `guard` hit or a 503 on the retry provider no longer replaces it: the
+  most informative unresolved error is kept in the request's shared history
+  (dispatched with a correlation id outranks dispatched without one, which
+  outranks a guard refusal). The unresolved error takes precedence over a later
+  candidate's pre-write refusal at exhaustion.
+- Lifecycle: `topup_unresolved` (with `stage`) for the reactive path, and
+  `preflight_funding_failed` with reason `provider_topup_unresolved` for the
+  preflight path.
+
+### `recoverPendingTopUp` can clear a row the mint proves is spent
+
+- Reclaiming the token is still the only proof that nothing was deposited. When
+  the reclaim fails, recovery now asks the mint for the state of **every** proof
+  in the token. All spent means the value left the wallet permanently and can
+  never be reclaimed, so keeping the guard protects nothing: the row is cleared
+  and the provider is unblocked.
+- All-spent is not credited. Recovery does not mark the key funded, verify a
+  balance, or remove the API key; only the local recovery row changes.
+- Anything short of all-spent keeps the guard: none, mixed, `PENDING`, an
+  unreachable mint, an undecodable token, or an adapter without the hook. A swap
+  error string is never evidence.
+- New optional `WalletAdapter.checkTokenProofsSpent(mintUrl, token)` is the only
+  accepted source for that answer. It takes the **token**, not decoded proofs,
+  because a valid token may carry a short v2 keyset id that only the wallet's
+  own keyset list can resolve; decoding it in the SDK would report `unknown` and
+  leave a spent deposit guarded forever. The hook must return only secrets the
+  mint explicitly reported SPENT and must throw when the answer is incomplete.
+  Expected proofs come from the token envelope offline, so a partial answer
+  cannot clear a row. Adapters that omit the hook keep today's behaviour: the
+  row stays guarded and the next sweep retries.
+- `recoverPendingTopUp` reports what happened: `cleared`
+  (`reclaimed` | `proof_state_spent` | `cleanup_only`) and, when a check ran and
+  did not clear the row, `proofState`
+  (`all_spent` | `none_spent` | `mixed` | `unknown`).
+- A `settled_cleanup_pending` row still needs only the local cleanup and makes
+  no network calls.
+
 ## 0.6.1
 
 ### Enclava releases are resolved from the image digest and SNP measurement

@@ -21,6 +21,11 @@ const DIAGNOSTICS = new Set<string>([
   "AbortError",
   "TimeoutError",
   "NetworkError",
+  "EnclavaProviderPrewriteError",
+  "ENCLAVA_PROOF_TIMEOUT", "ENCLAVA_PROOF_NETWORK", "ENCLAVA_PROOF_HTTP",
+  "ENCLAVA_PROOF_HTTP_TRANSIENT", "ENCLAVA_PROOF_MALFORMED", "ENCLAVA_PROOF_UNAVAILABLE",
+  "ENCLAVA_IDENTITY_UNAVAILABLE", "ENCLAVA_IDENTITY_MISMATCH", "ENCLAVA_POLICY_MISMATCH",
+  "ENCLAVA_CHANNEL_UNVERIFIED", "ENCLAVA_RELEASE_UNAUTHORIZABLE",
   "SyntaxError",
   "InsufficientBalanceError",
   "ProviderMintBalanceError",
@@ -66,7 +71,9 @@ const REASONS = new Set([
   "insufficient_balance",
   "mint_unreachable",
   "mint_rate_limited",
+  "provider_topup_unresolved",
 ]);
+const STAGES = new Set(["guard", "dispatched"]);
 export function safeUrl(value: string): string {
   try {
     const url = new URL(value);
@@ -129,6 +136,7 @@ const EVENT_KEYS = new Set([
   "phase",
   "modelId",
   "modelPath",
+  "stage",
   "nodeRequestId",
   "upstreamResponseId",
 ]);
@@ -157,7 +165,11 @@ export function safeEventData(
                 ? REASONS.has(value)
                   ? value
                   : "unknown"
-                : safeCode(value);
+                : key === "stage"
+                  ? STAGES.has(value)
+                    ? value
+                    : "unknown"
+                  : safeCode(value);
       if (safe !== undefined) result[key] = safe;
     }
   }

@@ -275,8 +275,7 @@ export async function fetchAIResponse(
     }
 
     const enclavaMode = operation?.mode ?? "off";
-    if (enclavaMode === "required" && !client.isEnclavaPinned?.(baseUrl)) throw new EnclavaNotEligibleError(enclavaMode, "not-pinned", baseUrl);
-    if (enclavaMode === "exclude" && client.isEnclavaPinned?.(baseUrl)) throw new EnclavaNotEligibleError(enclavaMode, "pinned-excluded", baseUrl);
+    if (enclavaMode === "required" && !client.isEnclavaPinned?.(baseUrl)) throw new EnclavaNotEligibleError(enclavaMode, "no-enclave-claim", baseUrl);
     const apiMessages = await convertMessages(messageHistory);
 
     callbacks.onPaymentProcessing?.(true);
@@ -329,7 +328,7 @@ export async function fetchAIResponse(
       signal: options.abortSignal,
       pinnedProvider,
       autoModelPath: modelPath
-        ? { selector: modelPath.selector, satsPricing: modelPath.satsPricing }
+        ? { selector: modelPath.selector, satsPricing: modelPath.satsPricing, limits: modelPath.limits }
         : undefined,
     }, operation);
 

@@ -17,6 +17,10 @@ const NEXT_URL = "https://provider-b.test/";
 const MINT_URL = "https://mint.example.com";
 const TOKEN = "cashu_token_123";
 
+const isProviderPrewriteErrorForTest = (error: unknown): boolean =>
+  (error as { name?: string })?.name === "ProviderPrewriteError";
+
+
 const BUN_SOCKET_RESET =
   "ECONNRESET: The socket connection was closed unexpectedly. For more information, pass `verbose: true` in the second argument to fetch()";
 const BUN_UNREACHABLE =
@@ -379,5 +383,150 @@ describe("RoutstrClient transient socket retry over real networking", () => {
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+  });
+});
+
+describe("dispatch is chosen synchronously, from one decision, after the last await", () => {
+  /**
+   * A transport whose coverage can be withdrawn at any point, and which records
+   * how each dispatch was classified. `requiresAttestation` is asked before each
+   * dispatch, so the test sees exactly one decision per attempt.
+   */
+  function withdrawableTransport(state: { covered: boolean; queryCount: number }) {
+    const attestedWrites: string[] = [];
+    const attestedFetch = vi.fn(async () => {
+      attestedWrites.push("attested");
+      throw new TypeError(BUN_SOCKET_RESET);
+    });
+    return {
+      attestedFetch, attestedWrites,
+      transport: {
+        pinnedOrigins: () => (state.covered ? [BASE_URL.replace(/\/$/, "")] : []),
+        isPinned: () => state.covered,
+        requiresAttestation: () => { state.queryCount++; return state.covered; },
+        fetch: () => attestedFetch,
+        assertReady: async () => { if (!state.covered) throw new Error("withdrawn"); },
+        prime: async () => new Map(),
+      },
+    };
+  }
+
+  it("does not fall back to a paid ambient write when the claim is withdrawn in the awaited log hook", async () => {
+    // The listing is withdrawn after readiness and after the attempt began, in
+    // the last awaited hook before dispatch. Re-deciding coverage there answers
+    // "not an enclave", and dispatching ambiently would send a paid inference
+    // request over plain HTTPS to a node `required` had selected as attested.
+    const state = { covered: true, queryCount: 0 };
+    const { transport, attestedFetch, attestedWrites } = withdrawableTransport(state);
+    const ambient = vi.fn(async () => okResponse());
+    vi.stubGlobal("fetch", ambient);
+    const client = new RoutstrClient(
+      createWallet(), createStorage(), createDiscovery(), "ERROR", "apikeys",
+      { enclava: { mode: "required", transport } },
+    );
+    const handleError = vi.spyOn(client as any, "_handleErrorResponse");
+    (client as any).requestResponseLogSink = {
+      async logRequest() { state.covered = false; return "req-1"; },
+    };
+
+    const refusal = await (client as any)._makeRequest(
+      requestParams({ method: "POST", body: { model: "m" }, mode: "required" }),
+    ).catch((cause: unknown) => cause);
+
+    // Refused before writing: a typed pre-write error, never an ambient write.
+    expect(isProviderPrewriteErrorForTest(refusal)).toBe(true);
+    expect(String((refusal as Error).message)).toContain("No attested transport covers");
+    expect(ambient).not.toHaveBeenCalled();
+    expect(attestedFetch).not.toHaveBeenCalled();
+    expect(attestedWrites).toEqual([]);
+    // Still exactly one coverage decision for the attempt.
+    expect(state.queryCount).toBe(1);
+    void handleError;
+  });
+
+  it("classifies the dispatch it actually used, so the same decision grades the failure", async () => {
+    // Coverage disappears during the attempt. The failure is ambiguous (the
+    // socket was written to), so it must not be re-graded as "nothing sent":
+    // another provider must not receive inference this one may have already run.
+    const state = { covered: true, queryCount: 0 };
+    const { transport, attestedFetch } = withdrawableTransport(state);
+    attestedFetch.mockImplementationOnce(async () => { state.covered = false; throw new TypeError(BUN_SOCKET_RESET); });
+    const ambient = vi.fn(async () => okResponse());
+    vi.stubGlobal("fetch", ambient);
+    const client = new RoutstrClient(
+      createWallet(), createStorage(), createDiscovery(), "ERROR", "apikeys",
+      { enclava: { mode: "auto", transport } },
+    );
+    const handleError = vi.spyOn(client as any, "_handleErrorResponse");
+    const findNext = vi.spyOn((client as any).providerManager, "findNextBestProvider");
+
+    await expect((client as any)._makeRequest(
+      requestParams({ method: "POST", body: { model: "m" }, mode: "auto" }),
+    )).rejects.toBeInstanceOf(TypeError);
+
+    expect(attestedFetch).toHaveBeenCalledTimes(1);
+    expect(ambient).not.toHaveBeenCalled();
+    expect(findNext).not.toHaveBeenCalled();
+    expect(handleError).not.toHaveBeenCalled();
+    // One decision per attempt, taken before the dispatch it describes.
+    expect(state.queryCount).toBe(1);
+  });
+
+  it("still routes wallet traffic ambiently under required, deliberately", async () => {
+    // Recovering an existing balance does not require the node to attest. This
+    // is the one documented non-inference path, and it must stay separate from
+    // the inference refusal above.
+    const state = { covered: false, queryCount: 0 };
+    const { transport } = withdrawableTransport(state);
+    const ambient = vi.fn(async () => okResponse());
+    vi.stubGlobal("fetch", ambient);
+    const client = new RoutstrClient(
+      createWallet(), createStorage(), createDiscovery(), "ERROR", "apikeys",
+      { enclava: { mode: "required", transport } },
+    );
+    const decision = (client as any).selectProviderDispatch(BASE_URL, "required", { inference: false });
+    expect(decision.attested).toBe(false);
+    await decision.fetch(`${BASE_URL}v1/wallet/info`, {});
+    expect(ambient).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("dispatch class is fixed before the attempt, not re-derived after it", () => {
+  /** A transport whose attestation coverage can be withdrawn mid-request. */
+  function attestTransport(state: { covered: boolean }) {
+    const dispatch = vi.fn(async () => { throw new TypeError(BUN_SOCKET_RESET); });
+    return {
+      dispatch,
+      transport: {
+        pinnedOrigins: () => (state.covered ? [BASE_URL.replace(/\/$/, "")] : []),
+        isPinned: () => state.covered,
+        requiresAttestation: () => state.covered,
+        fetch: () => dispatch,
+        assertReady: async () => { if (!state.covered) throw new Error("withdrawn"); },
+        prime: async () => new Map(),
+      },
+    };
+  }
+
+  it("treats a submitted failure as ambiguous even if the claim is withdrawn meanwhile", async () => {
+    // The request went out attested. A withdrawal that lands while the socket
+    // is open must not reclassify the failure as pre-write: another provider
+    // would then receive an inference the first node may already have run.
+    const state = { covered: true };
+    const { transport, dispatch } = attestTransport(state);
+    const client = new RoutstrClient(
+      createWallet(), createStorage(), createDiscovery(), "ERROR", "apikeys",
+      { enclava: { mode: "auto", transport } },
+    );
+    const handleError = vi.spyOn(client as any, "_handleErrorResponse");
+    const findNext = vi.spyOn((client as any).providerManager, "findNextBestProvider");
+    // Withdraw the claim the moment the request is in flight.
+    dispatch.mockImplementationOnce(async () => { state.covered = false; throw new TypeError(BUN_SOCKET_RESET); });
+
+    const params = requestParams({ method: "POST", body: { model: "m" } });
+    await expect((client as any)._makeRequest(params)).rejects.toBeInstanceOf(TypeError);
+
+    expect(findNext).not.toHaveBeenCalled();
+    expect(handleError).not.toHaveBeenCalled();
   });
 });

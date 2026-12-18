@@ -22,7 +22,7 @@ function errorCases(from: typeof root, to: typeof root) {
     ["ProviderTopUpUnresolvedError", new from.ProviderTopUpUnresolvedError(baseUrl), to.isProviderTopUpUnresolvedError],
     ["InsufficientBalanceError", new from.InsufficientBalanceError(10, 5), to.isInsufficientBalanceError],
     ["EnclavaProviderPrewriteError", new from.EnclavaProviderPrewriteError("ENCLAVA_CHANNEL_UNVERIFIED", "no channel binding"), to.isEnclavaPrewriteError],
-    ["EnclavaNotEligibleError", new from.EnclavaNotEligibleError("required", "not-pinned", baseUrl), to.isEnclavaNotEligibleError],
+    ["EnclavaNotEligibleError", new from.EnclavaNotEligibleError("required", "no-enclave-claim", baseUrl), to.isEnclavaNotEligibleError],
   ] as const;
 }
 

@@ -29,6 +29,7 @@ import {
   MODEL_PATHS_FETCH_TIMEOUT_MS,
   modelPathCandidateKey,
   resolveModelPathSelectors,
+  type ModelPathLimits,
   type ModelPathSatsPricing,
 } from "../utils/modelPaths";
 import { withProviderDeadline } from "../discovery/providerDeadline";
@@ -73,6 +74,8 @@ export interface ModelPathRouteCandidate {
   selector: string;
   /** This route's advertised pricing (required for automatic selection). */
   satsPricing: ModelPathSatsPricing;
+  /** This route's own context and output limits, when the node advertises them. */
+  limits?: ModelPathLimits;
   model: Model;
   /** Warm-basket cost this candidate was ranked on, in sats. */
   cost: number;
@@ -263,7 +266,22 @@ export interface ModelProviderPrice {
 
 /** Options shared by the price ranking and best-provider selection. */
 export interface ProviderRankingOptions {
+  /**
+   * Origin eligibility for this request. **Strictly subtractive**: `false`
+   * removes a candidate and any other value leaves it exactly as it was. It
+   * can never re-admit a node this manager would otherwise skip, which is why
+   * `required` mode re-admission goes through {@link reAdmitProvider} instead.
+   */
   providerEligible?: (baseUrl: string) => boolean;
+  /**
+   * Re-admission for one specific reason: the effective disable is nothing but
+   * the review sync's missing positive label. Asked only about nodes the
+   * manager already decided to skip, and only after every other exclusion has
+   * been applied, so it cannot resurrect a manually disabled node, a node with
+   * a negative review on any of its listings, or an origin the discovery policy
+   * excludes. Returning `true` admits the node; everything else leaves it out.
+   */
+  reAdmitProvider?: (baseUrl: string) => boolean;
   torMode?: boolean;
   includeDisabled?: boolean;
   /**
@@ -1713,7 +1731,13 @@ export class ProviderManager {
     modelId: string,
     currentBaseUrl: string,
     attemptedProviders: ReadonlySet<string> = new Set(),
-    options: { acceptableMintUrls?: string[]; requireConfidential?: boolean; providerEligible?: (baseUrl: string) => boolean } = {}
+    options: {
+      acceptableMintUrls?: string[];
+      requireConfidential?: boolean;
+      providerEligible?: (baseUrl: string) => boolean;
+      /** Forwarded to the ranking: see {@link ProviderRankingOptions.reAdmitProvider}. */
+      reAdmitProvider?: (baseUrl: string) => boolean;
+    } = {}
   ): string | null {
     try {
       // Empty when the wallet knows no funded mint; providerAcceptsAnyMint
@@ -1722,6 +1746,10 @@ export class ProviderManager {
 
       const next = this.getProviderPriceRankingForModel(modelId, {
         torMode: isTorContext(),
+        // Failover asks the same admission question initial selection did.
+        // Dropping it here would make a review-disabled node reachable at
+        // selection time and unreachable one hop later.
+        ...(options.reAdmitProvider ? { reAdmitProvider: options.reAdmitProvider } : {}),
         // The same basket routing ranks on, so a failover hop and the initial
         // pick agree on which node is cheapest.
         basket: WARM_COST_BASKET,
@@ -1821,9 +1849,6 @@ export class ProviderManager {
     if (!policy) return [];
     const torMode = options.torMode ?? isTorContext();
     const excludedModelPaths = new Set(options.excludeModelPaths ?? []);
-    const disabledProviders = new Set(
-      this.discoveryAdapter.getDisabledProviders()
-    );
     const allModels = this.discoveryAdapter.getCachedModels();
     // Policy node order only exists as a preference when the snapshot lists
     // nodes; otherwise it is absent and the comparator falls through to URL
@@ -1847,7 +1872,7 @@ export class ProviderManager {
     const ranked = await Promise.all(
       nodes.map(async (nodeUrl) => {
         const baseUrl = normalizeProviderUrl(nodeUrl);
-        if (!baseUrl || options.providerEligible?.(baseUrl) === false) return [];
+        if (!baseUrl || !this.isProviderAdmitted(baseUrl, options)) return [];
         if (options.excludeBaseUrl && baseUrl === options.excludeBaseUrl) {
           return [];
         }
@@ -1856,7 +1881,6 @@ export class ProviderManager {
           options.acceptableMintUrls &&
           !this.providerAcceptsAnyMint(baseUrl, options.acceptableMintUrls)
         ) return [];
-        if (disabledProviders.has(baseUrl)) return [];
         // Enforce the transport invariant both ways (same as
         // getProviderPriceRankingForModel): Tor mode is onion-only, clearnet
         // mode never touches onion nodes. The auto-selection nodes are
@@ -1918,8 +1942,9 @@ export class ProviderManager {
               ? estimateCost(satsPricing, WARM_COST_BASKET).total
               : undefined;
           if (cost === undefined || !Number.isFinite(cost) || cost < 0) continue;
+          const limits = resolved.limits[i] ?? undefined;
           routes.push({
-            candidate: { baseUrl, selector, satsPricing, model, cost },
+            candidate: { baseUrl, selector, satsPricing, limits, model, cost },
             routeIndex: i,
           });
         }
@@ -2059,6 +2084,24 @@ export class ProviderManager {
   }
 
   /**
+   * Whether this node may be used for a request with these options.
+   *
+   * `providerEligible` is subtractive and is applied first. A manual disable is
+   * absolute. The review-sync disable list is the only verdict a caller may
+   * override, and only through the narrowly scoped `reAdmitProvider`.
+   */
+  private isProviderAdmitted(baseUrl: string, options: ProviderRankingOptions, includeDisabled = false): boolean {
+    if (options.providerEligible?.(baseUrl) === false) return false;
+    if (includeDisabled) return true;
+    const manuallyDisabled = this.discoveryAdapter.getManuallyDisabledProviders?.() ?? [];
+    if (manuallyDisabled.includes(baseUrl)) return false;
+    if (this.discoveryAdapter.getDisabledProviders().includes(baseUrl)) {
+      return options.reAdmitProvider?.(baseUrl) === true;
+    }
+    return true;
+  }
+
+  /**
    * Get providers for a model: non-held providers first, then any held
    * routes as last resorts. Within each group, prefer fresh catalogs, then
    * rank by what one request basket costs. Keeping last resorts in the list
@@ -2089,14 +2132,12 @@ export class ProviderManager {
     const includeDisabled = options.includeDisabled ?? false;
     const torMode = options.torMode ?? false;
     const basket = resolveBasket(options.basket);
-    const disabledProviders = new Set(this.discoveryAdapter.getDisabledProviders());
     const allModels = this.discoveryAdapter.getCachedModels();
     const results: ModelProviderPrice[] = [];
     this.cleanupExpiredCooldowns();
 
     for (const [baseUrl, models] of Object.entries(allModels)) {
-      if (options.providerEligible?.(baseUrl) === false) continue;
-      if (!includeDisabled && disabledProviders.has(baseUrl)) continue;
+      if (!this.isProviderAdmitted(baseUrl, options, includeDisabled)) continue;
       if (this.hasRoutingCooldown(baseUrl, modelId, undefined, true)) continue;
       if (torMode && !baseUrl.includes(".onion")) continue;
       if (
@@ -2223,7 +2264,8 @@ export class ProviderManager {
     apiMessages: any[],
     maxTokens?: number,
     requestBody?: Record<string, unknown>,
-    pathPricing?: ModelPathSatsPricing
+    pathPricing?: ModelPathSatsPricing,
+    pathLimits?: ModelPathLimits
   ): number {
     try {
       // A pinned model path prices itself: the node advertises a full
@@ -2236,6 +2278,9 @@ export class ProviderManager {
       // allowances mis-sizes the deposit in both directions (e.g. one live
       // node: 537 sats reserved against an 804-sat gate without max_tokens,
       // 243 sats against a ~4-sat true cost with max_tokens=4000).
+      if (pathLimits) {
+        model = { ...model, ...pathLimits } as Model;
+      }
       if (pathPricing) {
         const routePricing = Object.fromEntries(
           Object.entries(pathPricing).filter(([, value]) => value !== undefined)

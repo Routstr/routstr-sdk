@@ -23,9 +23,9 @@ const release = (imageDigest = digest, extras: Record<string, unknown> = {}, cre
 const listing = (origin = "https://one.example", key = nodeKey, tags: string[][] = [nodeTag(origin)], attestation = listingTag(origin)) =>
   finalizeEvent({ kind: 38421, created_at: 1, tags: [["d", "n"], ["u", origin], ...tags, attestation], content: "" }, key);
 
-const pin = { origin: "https://one.example", coordinate: `38421:${getPublicKey(nodeKey)}:n`, releasePubkey, imageRepository };
+const pin = { origin: "https://one.example", coordinate: `38421:${getPublicKey(nodeKey)}:n`, releasePubkey };
 const resolve = (releases: ReturnType<typeof release>[], imageDigest = digest, now?: () => number, measurement = testPlatform.measurement) =>
-  resolveEnclavaRelease({ releases, releasePubkey, imageRepository, imageDigest, measurement, ...(now ? { now } : {}) });
+  resolveEnclavaRelease({ releases, releasePubkey, imageDigest, measurement, ...(now ? { now } : {}) });
 
 describe("listing attestation tag", () => {
   it("accepts exactly the 3-element enclave tag for the selected origin", () => {
@@ -89,16 +89,37 @@ describe("release resolution by attested digest", () => {
     expect(resolve([expired, live], digest, now).event.id).toBe(live.id);
   });
 
-  it("fails closed with a typed error when nothing matches the attested digest", () => {
-    for (const releases of [[], [release(otherDigest)], [release(digest, {}, 1, otherKey)]]) {
+  it("fails closed with a typed error when no stored record could authorize anything", () => {
+    // Empty, legacy v1, expired, and foreign-signed records all fail the same
+    // way at the evidence level: nothing the release signer published can
+    // authorize a proof. That is a different answer from a digest mismatch.
+    const legacy = finalizeEvent({ kind: 8428, created_at: 1, tags: [],
+      content: enclavaReleaseContent(`${imageRepository}@${digest}`, digest,
+        { schema: "routstr.enclava-image-release.v1", platform: undefined }),
+    }, teamKey);
+    const expired = release(digest, { not_after: 1 }, 1);
+    for (const releases of [[], [legacy], [expired], [release(digest, {}, 1, otherKey)]]) {
       try {
         resolve(releases);
         throw new Error("expected resolution to fail");
       } catch (error) {
         expect(isEnclavaPolicyError(error)).toBe(true);
+        expect((error as { code?: string }).code).toBe("ENCLAVA_RELEASE_UNAUTHORIZABLE");
+        expect((error as Error).message).toMatch(/cannot authorize a proof/);
+      }
+    }
+  });
+
+  it("fails closed with a digest mismatch when authorizable releases name another image", () => {
+    for (const releases of [[release(otherDigest)], [release(digest, { platform: { ...testPlatform, measurement: "b".repeat(96) } })]] as const) {
+      try {
+        resolve([...releases]);
+        throw new Error("expected resolution to fail");
+      } catch (error) {
+        expect(isEnclavaPolicyError(error)).toBe(true);
         expect((error as { code?: string }).code).toBe("ENCLAVA_RELEASE_NOT_FOUND");
         expect((error as Error).message).toBe(
-          `No signed kind-8428 release from the pinned signer matches the attested image digest ${digest} and SNP measurement ${testPlatform.measurement}`);
+          `No signed kind-8428 release from the release signer matches the attested image digest ${digest} and SNP measurement ${testPlatform.measurement}`);
       }
     }
   });

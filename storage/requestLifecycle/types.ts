@@ -53,7 +53,7 @@ export interface RequestLifecycleAttempt {
   endedAt?: number;
   httpStatus?: number;
   outcome: "in_progress" | "succeeded" | "failed" | "stream_error" | "aborted";
-  failurePhase?: "funding" | "network" | "response" | "stream";
+  failurePhase?: "funding" | "attestation" | "network" | "response" | "stream";
   errorType?: string;
   errorCode?: string;
   errorMessage?: string;

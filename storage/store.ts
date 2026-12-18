@@ -1,7 +1,7 @@
 import { CREDENTIAL_KEYS, isCredentialStorageKey } from "./credentialKeys";
 import { createStore, type StoreApi } from "zustand/vanilla";
-import type { DiscoveryAdapter, ModelPathWhitelistEvents } from "../discovery/interfaces";
-import type { CachedReceiveTokenWrite, StorageAdapter, XCashuTokenEntry } from "../wallet/interfaces";
+import type { DiscoveryAdapter, ImageModelCuration, ModelPathWhitelistEvents } from "../discovery/interfaces";
+import type { CachedReceiveTokenWrite, LightningInvoiceEntry, StorageAdapter, XCashuTokenEntry } from "../wallet/interfaces";
 import { bindStorageIdentity } from "../wallet/storageIdentity";
 import type { ProviderInfo, Model } from "../core";
 import type { ModelIdMappings } from "../core/modelMappings";
@@ -11,6 +11,34 @@ import type { StorageDriver, SdkStorageState } from "./types";
 
 const normalizeBaseUrl = (baseUrl: string): string =>
   baseUrl.endsWith("/") ? baseUrl : `${baseUrl}/`;
+
+/**
+ * Normalize invoice storage keys and record baseUrls, merging duplicate
+ * spellings of the same provider into one list rather than overwriting one
+ * copy with another. Records are deduplicated by `invoiceId`, keeping the last
+ * occurrence (the most recent write wins).
+ */
+const normalizeLightningInvoices = (
+  value: Record<string, LightningInvoiceEntry[]>
+): SdkStorageState["lightningInvoices"] => {
+  const merged = new Map<string, Map<string, LightningInvoiceEntry>>();
+  for (const [baseUrl, entries] of Object.entries(value ?? {})) {
+    const normalized = normalizeBaseUrl(baseUrl);
+    let byId = merged.get(normalized);
+    if (!byId) merged.set(normalized, byId = new Map());
+    for (const entry of entries ?? []) {
+      byId.set(entry.invoiceId, {
+        ...entry,
+        baseUrl: normalizeBaseUrl(entry.baseUrl || baseUrl),
+      });
+    }
+  }
+  const normalized: SdkStorageState["lightningInvoices"] = {};
+  for (const [baseUrl, byId] of merged) {
+    normalized[baseUrl] = [...byId.values()];
+  }
+  return normalized;
+};
 
 type XCashuTokenWrite = Omit<XCashuTokenEntry, "createdAt" | "tryCount"> &
   Partial<Pick<XCashuTokenEntry, "createdAt" | "tryCount">>;
@@ -61,6 +89,9 @@ export interface SdkStorageStore extends SdkStorageState {
     value: Record<string, XCashuTokenWrite[]>
   ) => void;
   updateXcashuTokenTryCount: (token: string, tryCount: number) => void;
+  setLightningInvoices: (
+    value: Record<string, LightningInvoiceEntry[]>
+  ) => void;
   setModelIdMappingsEvent: (value: import("applesauce-core/helpers").NostrEvent) => void;
   setModelPathWhitelistEvents: (value: ModelPathWhitelistEvents) => void;
   setModelPathWhitelistEvent: (value: import("applesauce-core/helpers").NostrEvent | null) => void;
@@ -70,6 +101,16 @@ export interface SdkStorageStore extends SdkStorageState {
   setModelPathWhitelistLastUpdate: (value: number | null) => void;
   setRoutstr21Models: (value: string[]) => void;
   setRoutstr21ModelsLastUpdate: (value: number | null) => void;
+  setImageModelCuration: (value: ImageModelCuration | null) => void;
+  setImageModelCurationLastUpdate: (value: number | null) => void;
+  /**
+   * Persist the followed Enclava listing addresses. Resolves when the write
+   * has landed, so a caller can confirm durability before relying on it to
+   * attribute a withdrawal after a restart.
+   */
+  setEnclavaTrackedAddresses: (
+    value: Record<string, string[]>
+  ) => Promise<void>;
   setCachedReceiveTokens: (value: CachedReceiveTokenWrite[]) => void;
   setClientIds: (
     value:
@@ -140,6 +181,7 @@ const createEmptyStore = (
     apiKeys: [],
     childKeys: [],
     xcashuTokens: {},
+    lightningInvoices: {},
     modelIdMappingsEvent: null,
     modelPathWhitelistEvent: null,
     modelPathWhitelistEvents: null,
@@ -149,6 +191,9 @@ const createEmptyStore = (
     lastModelPathWhitelistUpdate: null,
     routstr21Models: [],
     lastRoutstr21ModelsUpdate: null,
+    imageModelCuration: null,
+    lastImageModelCurationUpdate: null,
+    enclavaTrackedAddresses: {},
     cachedReceiveTokens: [],
     clientIds: [],
     failedProviders: [],
@@ -308,6 +353,11 @@ const createEmptyStore = (
       void driver.setItem(SDK_STORAGE_KEYS.XCASHU_TOKENS, updatedTokens);
       set({ xcashuTokens: updatedTokens });
     },
+    setLightningInvoices: (value) => {
+      const normalized = normalizeLightningInvoices(value);
+      void driver.setItem(SDK_STORAGE_KEYS.LIGHTNING_INVOICES, normalized);
+      set({ lightningInvoices: normalized });
+    },
     setModelIdMappingsEvent: (value) => {
       void driver.setItem(SDK_STORAGE_KEYS.MODEL_ID_MAPPINGS_EVENT, value);
       set({ modelIdMappingsEvent: value });
@@ -343,6 +393,30 @@ const createEmptyStore = (
     setRoutstr21ModelsLastUpdate: (value) => {
       void driver.setItem(SDK_STORAGE_KEYS.LAST_ROUTSTR21_MODELS_UPDATE, value);
       set({ lastRoutstr21ModelsUpdate: value });
+    },
+    setImageModelCuration: (value) => {
+      void driver.setItem(SDK_STORAGE_KEYS.IMAGE_MODEL_CURATION, value);
+      set({ imageModelCuration: value });
+    },
+    setImageModelCurationLastUpdate: (value) => {
+      void driver.setItem(SDK_STORAGE_KEYS.LAST_IMAGE_MODEL_CURATION_UPDATE, value);
+      set({ lastImageModelCurationUpdate: value });
+    },
+    setEnclavaTrackedAddresses: (value) => {
+      set({ enclavaTrackedAddresses: value });
+      const write = driver.setItem(
+        SDK_STORAGE_KEYS.ENCLAVA_TRACKED_ADDRESSES,
+        value
+      );
+      // Not a credential, but pruning depends on this landing: an untagged
+      // withdrawal can only be attributed by the persisted copy of this map.
+      write.catch((error) => {
+        console.error(
+          `[sdk store] write failed for "${SDK_STORAGE_KEYS.ENCLAVA_TRACKED_ADDRESSES}":`,
+          error
+        );
+      });
+      return write;
     },
     setCachedReceiveTokens: (value) => {
       const normalized = value.map((entry) => ({
@@ -483,6 +557,7 @@ const hydrateStoreFromDriver = async (
     rawApiKeys,
     rawChildKeys,
     rawXcashuTokens,
+    rawLightningInvoices,
     rawModelIdMappingsEvent,
     rawModelPathWhitelistEvent,
     rawModelPathWhitelistEvents,
@@ -492,6 +567,9 @@ const hydrateStoreFromDriver = async (
     rawLastModelPathWhitelistUpdate,
     rawRoutstr21Models,
     rawLastRoutstr21ModelsUpdate,
+    rawImageModelCuration,
+    rawLastImageModelCurationUpdate,
+    rawEnclavaTrackedAddresses,
     rawCachedReceiveTokens,
     rawClientIds,
     rawFailedProviders,
@@ -543,6 +621,7 @@ const hydrateStoreFromDriver = async (
       }>
     >(SDK_STORAGE_KEYS.CHILD_KEYS, []),
     driver.getItem<Record<string, XCashuTokenWrite[]>>(SDK_STORAGE_KEYS.XCASHU_TOKENS, {}),
+    driver.getItem<Record<string, LightningInvoiceEntry[]>>(SDK_STORAGE_KEYS.LIGHTNING_INVOICES, {}),
     driver.getItem<import("applesauce-core/helpers").NostrEvent | null>(SDK_STORAGE_KEYS.MODEL_ID_MAPPINGS_EVENT, null),
     driver.getItem<import("applesauce-core/helpers").NostrEvent | null>(SDK_STORAGE_KEYS.MODEL_PATH_WHITELIST_EVENT, null),
     driver.getItem<ModelPathWhitelistEvents | null>(SDK_STORAGE_KEYS.MODEL_PATH_WHITELIST_EVENTS, null),
@@ -555,6 +634,15 @@ const hydrateStoreFromDriver = async (
       SDK_STORAGE_KEYS.LAST_ROUTSTR21_MODELS_UPDATE,
       null
     ),
+    driver.getItem<ImageModelCuration | null>(
+      SDK_STORAGE_KEYS.IMAGE_MODEL_CURATION,
+      null
+    ),
+    driver.getItem<number | null>(
+      SDK_STORAGE_KEYS.LAST_IMAGE_MODEL_CURATION_UPDATE,
+      null
+    ),
+    driver.getItem<Record<string, string[]>>(SDK_STORAGE_KEYS.ENCLAVA_TRACKED_ADDRESSES, {}),
     driver.getItem<CachedReceiveTokenWrite[]>(SDK_STORAGE_KEYS.CACHED_RECEIVE_TOKENS, []),
     driver.getItem<
       Array<{
@@ -654,8 +742,13 @@ const hydrateStoreFromDriver = async (
     ])
   );
 
+  const lightningInvoices = normalizeLightningInvoices(rawLightningInvoices ?? {});
+
   const routstr21Models = rawRoutstr21Models;
   const lastRoutstr21ModelsUpdate = rawLastRoutstr21ModelsUpdate;
+  const imageModelCuration = rawImageModelCuration;
+  const lastImageModelCurationUpdate = rawLastImageModelCurationUpdate;
+  const enclavaTrackedAddresses = rawEnclavaTrackedAddresses ?? {};
 
   const cachedReceiveTokens = rawCachedReceiveTokens?.map((entry) => ({
     token: entry.token,
@@ -715,6 +808,7 @@ const hydrateStoreFromDriver = async (
     apiKeys,
     childKeys,
     xcashuTokens,
+    lightningInvoices,
     modelIdMappingsEvent: rawModelIdMappingsEvent,
     modelPathWhitelistEvent: rawModelPathWhitelistEvent,
     modelPathWhitelistEvents: rawModelPathWhitelistEvents,
@@ -724,6 +818,9 @@ const hydrateStoreFromDriver = async (
     lastModelPathWhitelistUpdate: rawLastModelPathWhitelistUpdate,
     routstr21Models,
     lastRoutstr21ModelsUpdate,
+    imageModelCuration,
+    lastImageModelCurationUpdate,
+    enclavaTrackedAddresses,
     cachedReceiveTokens: deduplicatedReceiveTokens,
     clientIds,
     failedProviders,
@@ -846,11 +943,21 @@ export const createDiscoveryAdapterFromStore = (
   setModelPathWhitelistLastUpdate: (timestamp) =>
     store.getState().setModelPathWhitelistLastUpdate(timestamp),
   getRoutstr21Models: () => store.getState().routstr21Models,
+  getEnclavaTrackedAddresses: () => store.getState().enclavaTrackedAddresses,
+  setEnclavaTrackedAddresses: (addresses) =>
+    store.getState().setEnclavaTrackedAddresses(addresses),
   setRoutstr21Models: (models) => store.getState().setRoutstr21Models(models),
   getRoutstr21ModelsLastUpdate: () =>
     store.getState().lastRoutstr21ModelsUpdate,
   setRoutstr21ModelsLastUpdate: (timestamp) =>
     store.getState().setRoutstr21ModelsLastUpdate(timestamp),
+  getImageModelCuration: () => store.getState().imageModelCuration,
+  setImageModelCuration: (curation) =>
+    store.getState().setImageModelCuration(curation),
+  getImageModelCurationLastUpdate: () =>
+    store.getState().lastImageModelCurationUpdate,
+  setImageModelCurationLastUpdate: (timestamp) =>
+    store.getState().setImageModelCurationLastUpdate(timestamp),
 });
 
 export const createStorageAdapterFromStore = (
@@ -1188,5 +1295,62 @@ export const createStorageAdapterFromStore = (
 
   updateXcashuTokenTryCount: (token, tryCount) => {
     store.getState().updateXcashuTokenTryCount(token, tryCount);
+  },
+
+  // ========== Lightning Funding Invoices (multiple per baseUrl) ==========
+
+  getLightningInvoices: () => {
+    return store.getState().lightningInvoices;
+  },
+
+  getLightningInvoicesForBaseUrl: (baseUrl) => {
+    const normalized = normalizeBaseUrl(baseUrl);
+    return store.getState().lightningInvoices[normalized] || [];
+  },
+
+  addLightningInvoice: (baseUrl, entry) => {
+    const normalized = normalizeBaseUrl(baseUrl);
+    const invoices = store.getState().lightningInvoices;
+    const existing = invoices[normalized] || [];
+    const normalizedEntry = { ...entry, baseUrl: normalizeBaseUrl(entry.baseUrl) };
+    const index = existing.findIndex((candidate) => candidate.invoiceId === entry.invoiceId);
+    const next = { ...invoices };
+    next[normalized] = index >= 0
+      ? existing.map((candidate, i) => (i === index ? normalizedEntry : candidate))
+      : [...existing, normalizedEntry];
+    store.getState().setLightningInvoices(next);
+  },
+
+  updateLightningInvoice: (baseUrl, invoiceId, patch) => {
+    const normalized = normalizeBaseUrl(baseUrl);
+    const invoices = store.getState().lightningInvoices;
+    const existing = invoices[normalized];
+    if (!existing?.some((entry) => entry.invoiceId === invoiceId)) return;
+    const next = { ...invoices };
+    next[normalized] = existing.map((entry) => {
+      if (entry.invoiceId !== invoiceId) return entry;
+      const updated: LightningInvoiceEntry = { ...entry, ...patch };
+      for (const key of Object.keys(patch) as Array<keyof LightningInvoiceEntry>) {
+        if (patch[key] === undefined) delete updated[key];
+      }
+      updated.baseUrl = normalizeBaseUrl(updated.baseUrl);
+      return updated;
+    });
+    store.getState().setLightningInvoices(next);
+  },
+
+  removeLightningInvoice: (baseUrl, invoiceId) => {
+    const normalized = normalizeBaseUrl(baseUrl);
+    const invoices = store.getState().lightningInvoices;
+    const existing = invoices[normalized];
+    if (!existing) return;
+    const remaining = existing.filter((entry) => entry.invoiceId !== invoiceId);
+    const next = { ...invoices };
+    if (remaining.length === 0) {
+      delete next[normalized];
+    } else {
+      next[normalized] = remaining;
+    }
+    store.getState().setLightningInvoices(next);
   },
 }, store);

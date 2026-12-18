@@ -8,6 +8,22 @@ import type { ModelIdMappings } from "../core/modelMappings";
 import type { ModelPathWhitelist } from "../core/modelPathWhitelist";
 export { ProviderInfo };
 
+/**
+ * The curated image-model recommendation document (kind 38423, `d` =
+ * `routstr-image-models`).
+ *
+ * `models` is the advertised order — best first — and is the only field routing
+ * needs; `groups` labels those ids for display ("Best", "Cheapest", …). Every
+ * model the providers serve remains usable, so this list ranks a catalogue
+ * rather than restricting it.
+ */
+export interface ImageModelCuration {
+  /** Recommended model ids, best first. */
+  models: string[];
+  /** Named groups, in display order. */
+  groups: Array<{ name: string; models: string[] }>;
+}
+
 /** Independently accepted signed documents, not signatures over the merged projection. */
 export interface ModelPathWhitelistEvents {
   advertised: import("applesauce-core/helpers").NostrEvent | null;
@@ -22,6 +38,22 @@ export interface DiscoveryAdapter {
   /** Last refresh that returned evidence for each Nostr filter. */
   getNostrQueryLastUpdate?(): Record<string, number>;
   setNostrQueryLastUpdate?(timestamps: Record<string, number>): void;
+
+  /**
+   * Replaceable 38421 addresses (`<author>:<d>`) this client still follows for
+   * an origin, so a withdrawal that drops its `u` tag stays fetchable after a
+   * restart. Persisted state is evidence of *tracking*, never of admission:
+   * every read re-decides admissibility from signed events.
+   */
+  getEnclavaTrackedAddresses?(): Record<string, string[]>;
+  /**
+   * Persist the followed-address map. Returning the write (instead of firing
+   * and forgetting it) is what lets a caller confirm durability before it
+   * deletes evidence that only this record can attribute after a restart.
+   */
+  setEnclavaTrackedAddresses?(
+    addresses: Record<string, string[]>,
+  ): Promise<void> | void;
 
   /**
    * Get cached models from all providers
@@ -205,4 +237,16 @@ export interface DiscoveryAdapter {
    * @param timestamp Timestamp in milliseconds
    */
   setRoutstr21ModelsLastUpdate(timestamp: number): void;
+
+  /**
+   * Cached image-model curation snapshot, or null before the first fetch.
+   *
+   * Optional: an adapter without these four methods still works — the event
+   * store keeps the signed document, so each read costs no network when the
+   * query TTL is warm. Implement them to skip re-reading the store on every call.
+   */
+  getImageModelCuration?(): ImageModelCuration | null;
+  setImageModelCuration?(curation: ImageModelCuration | null): void;
+  getImageModelCurationLastUpdate?(): number | null;
+  setImageModelCurationLastUpdate?(timestamp: number): void;
 }

@@ -319,20 +319,22 @@ describe("RoutstrClient._handleErrorResponse — 503 cashu_mint_rate_limited", (
     const requestSpy = vi.spyOn(client as any, "_makeRequest");
 
     // Exercise actual mint selection/spending: B's 20 sats cannot cover the
-    // expensive request's 140-sat bootstrap deposit. Two failures previously
+    // expensive request's minimum 100-sat bootstrap deposit. Two failures previously
     // activated a provider-wide cooldown, removing even the cheap model.
     for (let attempt = 0; attempt < 2; attempt++) {
       const token = `${BOOTSTRAP_TOKEN}_${attempt}`;
       storage.setApiKey(BASE_URL, token);
-      const response = await (client as any)._handleErrorResponse(
+      await expect((client as any)._handleErrorResponse(
         { ...errorParams(token), pinnedProvider: true },
         token,
         503,
         "req-expensive",
         RATE_LIMITED_BODY,
         0
-      );
-      expect(response.status).toBeGreaterThanOrEqual(500);
+      )).rejects.toMatchObject({
+        name: "InsufficientBalanceError", fundingUnavailable: "rate-limited-mint",
+        required: 100, available: 1020, maxMintUrl: MINT_URL, maxMintBalance: 1000,
+      });
       expect(storage.getApiKey(BASE_URL)).toBeNull();
     }
     expect(receiveSpy).toHaveBeenCalledTimes(2);
@@ -345,13 +347,17 @@ describe("RoutstrClient._handleErrorResponse — 503 cashu_mint_rate_limited", (
     });
     expect(sendToken).not.toHaveBeenCalled();
     expect(requestSpy).not.toHaveBeenCalled();
-    expect(providerManager.isOnCooldown(BASE_URL, expensiveModel.id)).toBe(true);
+    // A throttled mint is not a provider outage: keep the provider warm so
+    // the next request can settle or retry its Lightning top-up.
+    expect(providerManager.isOnCooldown(BASE_URL, expensiveModel.id)).toBe(false);
     expect(providerManager.isOnCooldown(BASE_URL)).toBe(false);
     expect(providerManager.isOnCooldown(BASE_URL, cheapModel.id)).toBe(false);
     expect(providerManager.getProviderPriceRankingForModel(cheapModel.id)).toEqual([
       expect.objectContaining({ baseUrl: BASE_URL, model: cheapModel }),
     ]);
 
+    // A fresh creation without explicit exclusions must honor the cooldown.
+    expect(client.getBalanceManager().getRateLimitedMints(SECOND_BASE_URL)).toEqual([]);
     // Prove the remaining route is fundable, not just visible in ranking:
     // the cheap request's minimum 7-sat deposit can be issued from mint B.
     vi.spyOn(client.getBalanceManager(), "getTokenBalance").mockResolvedValue({
@@ -364,7 +370,6 @@ describe("RoutstrClient._handleErrorResponse — 503 cashu_mint_rate_limited", (
       mintUrl: MINT_URL,
       amount: 1,
       baseUrl: BASE_URL,
-      excludeMints: [MINT_URL],
     });
     expect(cheapSpend.selectedMintUrl).toBe(FALLBACK_MINT_URL);
     expect(cheapSpend.token).toBe("cashu_cheap_bootstrap_token");
@@ -375,5 +380,7 @@ describe("RoutstrClient._handleErrorResponse — 503 cashu_mint_rate_limited", (
       expect.any(Function),
       undefined
     );
+    vi.mocked(Date.now).mockReturnValue(1_800_000_060_001);
+    expect(client.getBalanceManager().getRateLimitedMints(BASE_URL)).toEqual([]);
   });
 });

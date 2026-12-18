@@ -1,5 +1,6 @@
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex, utf8ToBytes } from "@noble/hashes/utils.js";
+import { getTokenMetadata } from "@cashu/cashu-ts";
 import { FundingCallers, throwIfFundingAborted } from "./fundingCancellation";
 /**
  * BalanceManager - Handles refunding and topping up tokens from providers
@@ -29,7 +30,7 @@ import {
   type ProviderFetch,
 } from "../client/ProviderFetch";
 import type { EnclavaMode } from "../client/EnclavaTrust";
-import type { RefundResult, TopUpResult, SdkLogger } from "../core/types";
+import type { RefundResult, TopUpResult, SdkLogger, FundingUnavailableReason } from "../core/types";
 import { consoleLogger } from "../core/types";
 import { InsufficientBalanceError, ProviderMintBalanceError } from "../core/errors";
 import { markError, matchesError } from "../core/errorBrand";
@@ -44,13 +45,21 @@ import {
   type ParsedCoreError,
 } from "../core/errorTypes";
 import { CashuSpender } from "./CashuSpender";
-import { stampBalanceRead } from "./apiKeyBalance";
+import { persistApiKeyBalance, stampBalanceRead } from "./apiKeyBalance";
+import { LightningFunding } from "./LightningFunding";
+import { combinedSpendableSats, planFunding, type FundingLeg, type FundingPlan, type FundingSource } from "./fundingPlan";
+import { runWalletSend, waitForWalletSends } from "./walletSendQueue";
 import {
   getBalanceInSats,
   getAvailableBalanceInSats,
   isNetworkErrorMessage,
   selectMintWithBalance,
 } from "./tokenUtils";
+import {
+  computeTopupSizing, validFeeCap,
+  type LightningSizingRequest,
+  type TopupSizingPolicy,
+} from "./topupSizing";
 
 // routstr-core's /v1/wallet/info returns `sk-` plus the SHA-256 of the
 // original Cashu bearer. Compare that row identity without storing proofs or
@@ -106,6 +115,27 @@ export interface TopUpOptions {
   /** Optional specific API key to top up (if not provided, uses stored token) */
   token?: string;
 
+  /**
+   * Pin the deposit to this mint instead of letting candidate selection pick
+   * one. A pinned mint that cannot cover the amount fails instead of silently
+   * spending from another mint, so a multi-mint plan keeps its decision.
+   */
+  pinnedMintUrl?: string;
+
+  /**
+   * `"auto"` (default) keeps the existing whole-amount Lightning fallback when
+   * Cashu cannot assemble the deposit. `"never"` reports the Cashu failure so a
+   * caller that already planned the Lightning legs itself does not pay twice.
+   */
+  lightningFallback?: "auto" | "never";
+
+  /**
+   * Fee ceiling, in sats, for any melt this top-up dispatches (the automatic
+   * fallback and open-invoice reconciliation). Omitted leaves the cap to the
+   * wallet adapter, which is what a manual top-up has always done.
+   */
+  lightningMaxFeeSats?: number;
+
   /** Transport policy for this top-up; defaults to the manager's current mode. Host-only; never derive from request data. */
   mode?: EnclavaMode;
 }
@@ -116,11 +146,23 @@ export interface EnsureBalanceOptions {
   baseUrl: string;
   token: string;
   requiredSats: number;
+  /** Fresh provider-key balance at or above this needs no top-up (trigger). */
   targetSats: number;
   minimumDeposit: number;
   minimumFraction: number;
   shortfallMultiplier?: number;
   signal?: AbortSignal;
+  /**
+   * Fee ceiling reserved on the paying mint for each Lightning leg of a
+   * multi-mint funding plan. Defaults to the upstream per-invoice reserve.
+   */
+  lightningMaxFeeSats?: number;
+
+  /**
+   * Proportional total-target sizing. When omitted, the legacy shortfall-based
+   * formula is preserved for callers that have not opted in.
+   */
+  sizingPolicy?: TopupSizingPolicy;
 
   /** Transport policy for this funding operation; defaults to the manager's current mode. Host-only; never derive from request data. */
   mode?: EnclavaMode;
@@ -133,10 +175,37 @@ export interface CreateProviderTokenOptions {
   amount: number;
   p2pkPubkey?: string;
   excludeMints?: string[];
+  /**
+   * Mints skipped only because they are being rate-limited upstream, kept
+   * apart from `excludeMints` so an empty candidate set can say why. Mixing
+   * them into `excludeMints` made a throttled mint look like wallet
+   * exhaustion.
+   */
+  rateLimitedMints?: string[];
   retryCount?: number;
+  /**
+   * Restrict candidate selection to this mint. Multi-mint plans pin each
+   * deposit so a stale balance cannot move the spend to a mint the plan did not
+   * budget for. A pinned mint that cannot cover the amount is an error, not a
+   * reason to pick another one.
+   */
+  pinnedMintUrl?: string;
   /** Transport policy for this token request; defaults to the manager's current mode. Host-only; never derive from request data. */
   mode?: EnclavaMode;
 }
+
+/**
+ * Where the uncertainty came from.
+ *
+ * - `guard`: the refusal happened before this attempt minted anything, so the
+ *   value in doubt predates it. Skipping the provider costs nothing.
+ * - `dispatched`: this attempt minted a token and may have sent it. The value
+ *   in doubt belongs to this attempt, and the deposit may already be credited.
+ *
+ * Routing may treat both as provider-specific; only the operator signal and
+ * the wording differ.
+ */
+export type ProviderTopUpUnresolvedStage = "guard" | "dispatched";
 
 /** An earlier top-up may already have been credited; retries/failover must not fund again. */
 export class ProviderTopUpUnresolvedError extends Error {
@@ -144,16 +213,48 @@ export class ProviderTopUpUnresolvedError extends Error {
     readonly baseUrl: string,
     readonly requestId?: string,
     readonly parsedError?: ParsedCoreError,
+    readonly stage: ProviderTopUpUnresolvedStage = "dispatched",
   ) {
     super("Provider top-up outcome unresolved; refusing another deposit until recovery");
     this.name = "ProviderTopUpUnresolvedError";
     markError(this, "ProviderTopUpUnresolvedError");
+  }
+
+  /** True when the refusal predates this attempt: no token was minted for it. */
+  get isPreDispatch(): boolean {
+    return this.stage === "guard";
   }
 }
 
 /** Entrypoint-safe identity check: the class is duplicated by tsup `splitting: false`. */
 export function isProviderTopUpUnresolvedError(e: unknown): e is ProviderTopUpUnresolvedError {
   return matchesError(e, "ProviderTopUpUnresolvedError");
+}
+
+/** Mint-confirmed state of the proofs in a stored top-up token. */
+export type TopUpProofState =
+  | "all_spent"
+  | "none_spent"
+  | "mixed"
+  /** No answer we may act on: no adapter hook, bad token, mint error, PENDING. */
+  | "unknown";
+
+/** How a pending top-up row stopped being pending. */
+export type TopUpRecoveryCleared =
+  /** The mint let us take the token back: the value is ours again. */
+  | "reclaimed"
+  /** Every proof is spent, so the deposit happened (credit not verified). */
+  | "proof_state_spent"
+  /** Deposit already settled; only the local row was left to delete. */
+  | "cleanup_only";
+
+export interface TopUpRecoveryResult {
+  success: boolean;
+  message?: string;
+  /** Set when the row was durably removed and the provider is unblocked. */
+  cleared?: TopUpRecoveryCleared;
+  /** Present when a proof-state check ran and did not clear the row. */
+  proofState?: TopUpProofState;
 }
 
 /** Bound both headers and body; prefer the transport's known pre-write error over a fallback timeout. */
@@ -219,18 +320,25 @@ export interface ProviderTokenResult {
   amountSpent?: number;
   /** True when the wallet is funded, but not on a mint this provider accepts. */
   providerMintsShort?: boolean;
-  /** Provider the token was requested for (when providerMintsShort). */
+  /** Provider the token was requested for (when fundingUnavailable is set). */
   providerBaseUrl?: string;
-  /** Mints the provider advertises as accepted (when providerMintsShort). */
+  /** Mints the provider advertises as accepted (when fundingUnavailable is set). */
   acceptedMints?: string[];
   /** Amount the provider-mint shortfall needed. */
   requiredAmount?: number;
   /** Total wallet balance at the time of the shortfall. */
   availableBalance?: number;
-  /** Largest balance among the provider's accepted mints. */
+  /** Largest accepted balance, restricted to throttled mints for a rate limit. */
   maxMintBalance?: number;
   /** Mint URL of `maxMintBalance`. */
   maxMintUrl?: string;
+  /**
+   * Why no Cashu deposit could be assembled, when the cause is not wallet
+   * exhaustion. `providerMintsShort` keeps its old meaning; this adds the
+   * rate-limited case that used to collapse into an insufficient-balance
+   * result with `maxMintBalance: 0`.
+   */
+  fundingUnavailable?: FundingUnavailableReason;
 }
 
 export interface BalanceState {
@@ -239,28 +347,45 @@ export interface BalanceState {
   mintBalances: Record<string, number>;
 }
 
-/**
- * Sends from one wallet run one at a time. A send holds its proofs while the
- * swap is at the mint, and the wallet reports only proofs nobody holds, so an
- * overlapping send would read a funded wallet as empty. Keyed by the adapter
- * because routstrd builds a new BalanceManager for every request.
- */
-const walletSendQueues = new WeakMap<WalletAdapter, Promise<unknown>>();
-
 const RATE_LIMITED_MINT_SKIP_MS = 60_000;
 const rateLimitedMints = new WeakMap<WalletAdapter, Map<string, number>>();
 
-function runWalletSend<T>(
-  walletAdapter: WalletAdapter,
-  send: () => Promise<T>
-): Promise<T> {
-  const previous = walletSendQueues.get(walletAdapter) ?? Promise.resolve();
-  const current = previous.then(send);
-  walletSendQueues.set(walletAdapter, current.catch(() => {}));
-  return current;
+type ResolvedTopUpOptions = TopUpOptions & {
+  token: string;
+  mode: EnclavaMode;
+  /** Present for automatic funding; lets a Lightning fallback size per rail. */
+  sizing?: LightningSizingRequest;
+  /** Donors that timed out during liquidity raising; shared with mint selection. */
+  refundTimedOut?: Set<string>;
+};
+/** Options for executing an already-planned set of deposits. */
+export interface PlannedTopUpOptions {
+  baseUrl: string;
+  /** The provider key every leg credits. Never re-resolved from storage. */
+  token: string;
+  legs: FundingLeg[];
+  /** Confirmed pre-deposit balance from the current settlement barrier. */
+  startAvailableSats?: number;
+  /** Sats that must be credited from now on: the actual shortfall, not a buffer. */
+  requiredSats: number;
+  excludeMints?: string[];
+  signal?: AbortSignal;
+  mode?: EnclavaMode;
 }
 
-type ResolvedTopUpOptions = TopUpOptions & { token: string; mode: EnclavaMode };
+/** Options for planning deposits from a wallet snapshot. */
+export interface PlanProviderFundingOptions {
+  baseUrl: string;
+  mintUrl: string;
+  requiredSats: number;
+  preferredSats?: number;
+  sizing?: LightningSizingRequest;
+  excludeMints?: string[];
+  lightningFeeReserveSats?: number;
+  minimumLegSats?: number;
+  maxLegs?: number;
+  signal?: AbortSignal;
+}
 
 interface QueuedTopUp {
   contributions: ResolvedTopUpOptions[];
@@ -340,6 +465,8 @@ export class BalanceManager {
   private readonly storageScope: object;
   private readonly refundMarkers: RefundMarkers;
   private readonly logger: SdkLogger;
+  /** One Lightning coordinator per manager (in-flight map is instance-scoped). */
+  private lightningFundingCoordinator?: LightningFunding;
 
   constructor(
     private walletAdapter: WalletAdapter,
@@ -513,6 +640,105 @@ export class BalanceManager {
       message:
         "Refund outcome unresolved for this key; top-up refused until it is reclaimed",
     };
+  }
+
+  /** Provider-accepted mints and per-mint balances used for sizing/refunds. */
+  private async _getCashuWalletLiquidity(
+    baseUrl: string,
+    excludeMints: string[] = [],
+  ): Promise<{ spendableSats: number; blockedSats: number }> {
+    const balances = await runWalletSend(this.walletAdapter, () => this.walletAdapter.getBalances());
+    const units = this.walletAdapter.getMintUnits();
+    const providerMints =
+      baseUrl && this.discoveryAdapter
+        ? this.discoveryAdapter.getCachedMints()[
+            baseUrl.endsWith("/") ? baseUrl : `${baseUrl}/`
+          ] || []
+        : [];
+    const supportedMintsOnly = providerMints.length > 0;
+    const rateLimited = new Set(this.getRateLimitedMints(baseUrl));
+    const excluded = new Set([...excludeMints, ...rateLimited]);
+    let spendableSats = 0;
+    let blockedSats = 0;
+    for (const url in balances) {
+      const sats = Math.floor(getBalanceInSats(balances[url], units[url]));
+      if (!Number.isFinite(sats) || sats <= 0) continue;
+      const accepted = !supportedMintsOnly || providerMints.includes(url);
+      if (accepted && !excluded.has(url)) {
+        if (sats > spendableSats) spendableSats = sats;
+      } else if (!accepted || rateLimited.has(url)) {
+        // Only rate-limited or incompatible mints take the Lightning/failover
+        // path. A locally excluded accepted mint (e.g. retry exclusion) does
+        // not, so it must not suppress liquidity raising/refunds.
+        if (sats > blockedSats) blockedSats = sats;
+      }
+    }
+    return { spendableSats, blockedSats };
+  }
+
+  /**
+   * Largest single-mint wallet balance this provider can accept right now.
+   * A Cashu deposit is a single token, so fragmented balances cannot be
+   * combined for one deposit without splitting.
+   */
+  async getCashuSpendableWalletSats(
+    baseUrl: string,
+    excludeMints: string[] = [],
+  ): Promise<number> {
+    return (await this._getCashuWalletLiquidity(baseUrl, excludeMints)).spendableSats;
+  }
+
+  /**
+   * Refund other provider keys, oldest `lastUsed` first, until the provider's
+   * wallet can cover `neededSats` with a feasible funding plan. Only the needed
+   * amount is pursued; the optional top-up buffer never forces a refund.
+   *
+   * A funded mint that this provider cannot use right now (rate-limited or
+   * incompatible) is left for Lightning fallback / provider failover rather
+   * than triggering a destructive refund sweep.
+   */
+  async raiseCashuLiquidity(
+    baseUrl: string,
+    mintUrl: string,
+    neededSats: number,
+    signal?: AbortSignal,
+    mode?: EnclavaMode,
+    excludeMints: string[] = [],
+    timedOut: Set<string> = new Set<string>(),
+    lightningFeeReserveSats?: number,
+  ): Promise<number> {
+    throwIfFundingAborted(signal);
+    if (!Number.isFinite(neededSats) || neededSats <= 0) {
+      return this.getCashuSpendableWalletSats(baseUrl, excludeMints);
+    }
+    const liquidity = await this._getCashuWalletLiquidity(baseUrl, excludeMints);
+    const current = liquidity.spendableSats;
+    if (current >= neededSats) return current;
+    // A funded blocked mint can already explain the failure (and route to
+    // Lightning / provider failover). Refunding other keys cannot unblock it.
+    if (liquidity.blockedSats >= neededSats) return current;
+
+    const refundable = this.storageAdapter
+      .getApiKeyDistribution()
+      .filter((entry) => entry.baseUrl !== baseUrl && entry.amount > 0)
+      .reduce((sum, entry) => sum + entry.amount, 0);
+    if (refundable <= 0) return current;
+    const snapshot = () => this.planProviderFunding({
+      baseUrl, mintUrl, requiredSats: neededSats, excludeMints, signal, lightningFeeReserveSats,
+    });
+    const before = await snapshot();
+    if (before.plan.feasible || before.spendable + refundable < neededSats) return current;
+
+    await this._refundOtherProvidersForTopUp(
+      baseUrl,
+      mintUrl,
+      0,
+      async () => (await snapshot()).plan.feasible,
+      signal,
+      mode ?? this.readMode(),
+      timedOut,
+    );
+    return this.getCashuSpendableWalletSats(baseUrl, excludeMints);
   }
 
   async getBalanceState(): Promise<BalanceState> {
@@ -1062,19 +1288,82 @@ export class BalanceManager {
     });
   }
 
-  /** Recover a top-up, or finish its ledger cleanup, without racing dispatch. */
-  recoverPendingTopUp(baseUrl: string, token: string): Promise<{ success: boolean; message?: string }> {
+  /**
+   * Recover a top-up, or finish its ledger cleanup, without racing dispatch.
+   *
+   * Recovery ends the guard when the row's fate is known:
+   * - `settled_cleanup_pending` only needs the local row deleted; the deposit is
+   *   already known to have settled, so this makes no network calls.
+   * - A successful reclaim returns the value to the wallet.
+   * - A failed reclaim is not proof of anything, but the mint can still tell us
+   *   whether every proof in the token is SPENT. All-spent means the value left
+   *   the wallet permanently and can never be reclaimed, so keeping the guard
+   *   protects nothing; clear it and let accounting catch up later. All-spent is
+   *   **not** the same as credited: never mark the key funded or verified here.
+   * - Anything short of all-spent (none, mixed, PENDING, an unreachable mint, an
+   *   undecodable token, or an adapter without the proof-state hook) leaves the
+   *   guard in place and is retried by the next sweep.
+   */
+  recoverPendingTopUp(baseUrl: string, token: string): Promise<TopUpRecoveryResult> {
     return this._settleTopUp(baseUrl, async () => {
       const state = this.getTopUpRecoveryState(baseUrl, token);
       if (!state) return { success: false, message: "Top-up recovery is no longer pending" };
       if (state === "settled_cleanup_pending") {
         await this._clearSettledTopUp(baseUrl, token);
-        return { success: true };
+        return { success: true, cleared: "cleanup_only" };
       }
       const received = await this.cashuSpender.receiveToken(token, false);
-      if (received.success) await this._clearSettledTopUp(baseUrl, token);
-      return received;
+      if (received.success) {
+        await this._clearSettledTopUp(baseUrl, token);
+        return { success: true, cleared: "reclaimed" };
+      }
+      const proofState = await this._checkTokenProofState(token);
+      if (proofState === "all_spent") {
+        await this._clearSettledTopUp(baseUrl, token);
+        return { success: true, cleared: "proof_state_spent", proofState };
+      }
+      return { success: false, message: received.message, proofState };
     });
+  }
+
+  /**
+   * Mint-reported state of every proof in a stored top-up token.
+   *
+   * Trust boundary: only an explicit SPENT for *every* proof may clear a
+   * recovery row, and only the mint's own NUT-07 answer counts. A swap failure
+   * string is never evidence, and a missing secret is not evidence of anything.
+   *
+   * Expected proofs come from the token envelope itself (`getTokenMetadata`
+   * needs no keysets), never from the adapter's answer, so a short or partial
+   * answer cannot clear a row. Decoding the token to query it stays with the
+   * adapter: a valid token may carry a short v2 keyset id that only the wallet's
+   * keyset list can resolve, and treating that as "unknown" would leave a spent
+   * deposit guarded forever.
+   */
+  private async _checkTokenProofState(token: string): Promise<TopUpProofState> {
+    const check = this.walletAdapter.checkTokenProofsSpent;
+    if (typeof check !== "function") return "unknown";
+    let expected: Set<string>;
+    let mintUrl: string;
+    try {
+      const metadata = getTokenMetadata(token);
+      mintUrl = metadata.mint;
+      expected = new Set(metadata.incompleteProofs.map((proof) => proof.secret));
+    } catch (error) {
+      this.logger.warn("recoverPendingTopUp: cannot read the stored token for a proof-state check", error);
+      return "unknown";
+    }
+    if (!mintUrl || expected.size === 0) return "unknown";
+    let spent: ReadonlySet<string>;
+    try {
+      spent = await check.call(this.walletAdapter, mintUrl, token);
+    } catch (error) {
+      this.logger.warn("recoverPendingTopUp: mint proof-state check failed", error);
+      return "unknown";
+    }
+    const confirmed = [...expected].filter((secret) => spent.has(secret)).length;
+    if (confirmed === expected.size) return "all_spent";
+    return confirmed === 0 ? "none_spent" : "mixed";
   }
 
   /** Abort funding while the ledger still owns a possibly submitted or unflushed top-up. */
@@ -1084,7 +1373,7 @@ export class BalanceManager {
     const blocksFunding = (state?: TopUpRecoveryState) => state === "pending" || state === "settled_cleanup_pending";
     if ([...(local?.values() ?? [])].some(blocksFunding) ||
         ledger.some(entry => blocksFunding(this.getTopUpRecoveryState(baseUrl, entry.token)))) {
-      throw new ProviderTopUpUnresolvedError(baseUrl);
+      throw new ProviderTopUpUnresolvedError(baseUrl, undefined, undefined, "guard");
     }
   }
 
@@ -1107,6 +1396,32 @@ export class BalanceManager {
       () => queue(topUpSettlementsByStore, this.storageScope, run));
   }
 
+  /**
+   * Run `task` behind the provider's settlement barrier, so it is ordered with
+   * automatic top-ups for the same wallet and provider. Do not call this from
+   * inside another barrier for the same provider: it would wait on itself.
+   */
+  settleProviderFunding<T>(baseUrl: string, task: (
+    continuePlan: (options: PlannedTopUpOptions) => Promise<TopUpResult>,
+  ) => Promise<T>): Promise<T> {
+    return this._settleTopUp(baseUrl, async () => {
+      // Creation can continue its own plan once without re-entering the queue.
+      let active = true;
+      let continuation: Promise<TopUpResult> | undefined;
+      try {
+        return await task(options => {
+          if (!active || continuation || options.baseUrl !== baseUrl) throw new Error("Invalid funding scope");
+          continuation = this._plannedTopUpLocked(options);
+          return continuation;
+        });
+      } finally {
+        active = false;
+        // Do not release the barrier if a caller forgot to await the continuation.
+        await continuation?.catch(() => {});
+      }
+    });
+  }
+
   /** Ensure available balance for automatic inference funding. Manual topUp stays additive. */
   async ensureBalance(options: EnsureBalanceOptions): Promise<TopUpResult> {
     // Snapshot once: queued and retried work keeps the policy it started with.
@@ -1116,17 +1431,27 @@ export class BalanceManager {
     // payout the node may already have issued for it.
     const refundPending = this._refundPendingTopUp(options.baseUrl, options.token);
     if (refundPending) return refundPending;
-    if (![options.requiredSats, options.targetSats, options.minimumDeposit,
+    if (!validFeeCap(options.lightningMaxFeeSats) || ![options.requiredSats, options.targetSats, options.minimumDeposit,
       options.minimumFraction, options.shortfallMultiplier ?? 1].every(Number.isFinite) ||
       options.requiredSats <= 0 || options.targetSats < options.requiredSats ||
       options.minimumDeposit < 0 || options.minimumFraction < 0 ||
-      (options.shortfallMultiplier ?? 1) <= 0) {
+      (options.shortfallMultiplier ?? 1) <= 0 ||
+      (options.sizingPolicy !== undefined && (
+        ![options.sizingPolicy.margin, options.sizingPolicy.maxMultiplier,
+          options.sizingPolicy.balanceFraction, options.sizingPolicy.minimumFraction,
+          options.sizingPolicy.minimumDeposit].every(Number.isFinite) ||
+        options.sizingPolicy.margin <= 0 ||
+        options.sizingPolicy.maxMultiplier < options.sizingPolicy.margin ||
+        options.sizingPolicy.balanceFraction < 0 ||
+        options.sizingPolicy.minimumFraction < 0 ||
+        options.sizingPolicy.minimumDeposit < 0
+      ))) {
       return { success: false, message: "Invalid balance requirement" };
     }
     return this._settleTopUp(options.baseUrl, async () => {
       // Hold the settlement barrier across reading, sizing and posting. Mint
       // operations have their own queue; do not re-enter the top-up barrier.
-      await walletSendQueues.get(this.walletAdapter);
+      await waitForWalletSends(this.walletAdapter);
       throwIfFundingAborted(options.signal);
       const balance = await this.getTokenBalance(options.token, options.baseUrl, mode);
       throwIfFundingAborted(options.signal);
@@ -1137,18 +1462,54 @@ export class BalanceManager {
       if (available >= options.targetSats) {
         return { success: true, toppedUpAmount: 0, message: "Fresh balance sufficient" };
       }
-      const amount = Math.max(
-        (options.targetSats - available) * (options.shortfallMultiplier ?? 1),
-        options.minimumFraction * options.requiredSats,
-        options.minimumDeposit,
-      );
       const guard = this._canRunProviderWalletOperation(options.baseUrl, "topup");
       if (!guard.allowed) return { success: false, message: guard.reason };
+
+      this.assertNoUnresolvedTopUp(options.baseUrl);
+      const recovered = await this._reconcilePendingLightningTopUp(
+        options.baseUrl, options.token, options.requiredSats, mode, options.signal,
+      );
+      if (recovered) return recovered;
+      const shortfall = Math.max(0, Math.ceil(options.requiredSats - available));
+      const sizing: LightningSizingRequest | undefined = options.sizingPolicy && {
+        requiredSats: options.requiredSats, providerKeyAvailableSats: available, policy: options.sizingPolicy,
+      };
+      const legacyAmount = Math.max(
+        (options.targetSats - available) * (options.shortfallMultiplier ?? 1),
+        options.minimumFraction * options.requiredSats, options.minimumDeposit,
+      );
+      const prepare = () => this.planProviderFunding({
+        baseUrl: options.baseUrl, mintUrl: options.mintUrl, signal: options.signal,
+        requiredSats: shortfall, preferredSats: legacyAmount, sizing,
+        lightningFeeReserveSats: options.lightningMaxFeeSats,
+      });
+      const refundTimedOut = new Set<string>();
+      let snapshot = await prepare();
+      if (sizing && shortfall > 0 && !snapshot.plan.feasible) {
+        await this.raiseCashuLiquidity(options.baseUrl, options.mintUrl,
+          Math.max(shortfall, sizing.policy.minimumDeposit), options.signal, mode, [], refundTimedOut,
+          options.lightningMaxFeeSats);
+        snapshot = await prepare();
+      }
+      const { plan, computed, spendable } = snapshot;
+      if (sizing) sizing.walletSpendableSats = spendable;
+      if (computed?.depositSats === 0) {
+        return { success: true, toppedUpAmount: 0, message: "Fresh balance sufficient" };
+      }
+      const amount = plan.feasible && (sizing || shortfall > 0) ? plan.totalSats : computed?.cashuAttemptSats ?? legacyAmount;
       const operationId = this._beginProviderWalletOperation(options.baseUrl, "topup");
       let skipped = false;
       try {
+        if (plan.feasible && plan.legs.length > 1) {
+          return await this._executePlannedLegs({
+            baseUrl: options.baseUrl, token: options.token, mode, signal: options.signal,
+            legs: plan.legs, requiredSats: shortfall, startAvailableSats: available,
+          });
+        }
         return await this._topUpImpl({
-          baseUrl: options.baseUrl, mintUrl: options.mintUrl, token: options.token, amount, signal: options.signal, mode,
+          baseUrl: options.baseUrl, mintUrl: options.mintUrl, token: options.token, amount,
+          signal: options.signal, mode, sizing, refundTimedOut,
+          lightningMaxFeeSats: options.lightningMaxFeeSats,
         });
       } catch (error) {
         skipped = isProviderPrewriteError(error);
@@ -1169,6 +1530,7 @@ export class BalanceManager {
     throwIfFundingAborted(options.signal);
     const { mintUrl, baseUrl, amount, token: providedToken } = options;
 
+    if (!validFeeCap(options.lightningMaxFeeSats)) return { success: false, message: "Invalid fee cap" };
     // Resolve before batching, and pin this destination even if storage changes
     // while the top-up waits behind a wallet send.
     const apiKey = providedToken || this.storageAdapter.getApiKey(baseUrl)?.key;
@@ -1218,7 +1580,10 @@ export class BalanceManager {
     // Preserve the policy of the live contributions, including when one aborts.
     // The mode is part of the key: work queued under one policy never joins or
     // resolves through a batch created under another.
-    const key = JSON.stringify([options.baseUrl, options.token, options.mode]);
+    const key = JSON.stringify([
+      options.baseUrl, options.token, options.mode, options.pinnedMintUrl,
+      options.lightningFallback ?? "auto", options.lightningMaxFeeSats,
+    ]);
     let batch = walletTopUps.get(key);
     if (batch?.callers.controller.signal.aborted) batch = undefined;
     if (batch) {
@@ -1233,7 +1598,7 @@ export class BalanceManager {
         amount: 0,
         result: this._settleTopUp(options.baseUrl, async () => {
           // Keep the batch open while earlier wallet sends are running.
-          await walletSendQueues.get(this.walletAdapter);
+          await waitForWalletSends(this.walletAdapter);
           if (walletTopUps.get(key) === started) walletTopUps.delete(key);
           return this._runQueuedTopUp(started, options);
         }).finally(() => callers.dispose()),
@@ -1279,12 +1644,463 @@ export class BalanceManager {
     }
   }
 
+  /** Bootstrap and top-up deposits share the provider's mint cooldown. */
+  recordMintRateLimit(baseUrl: string, mint: string, until = Date.now() + RATE_LIMITED_MINT_SKIP_MS): void {
+    const skip = rateLimitedMints.get(this.walletAdapter) ?? new Map<string, number>();
+    const key = `${baseUrl}|${mint}`;
+    skip.set(key, Math.max(skip.get(key) ?? 0, until));
+    rateLimitedMints.set(this.walletAdapter, skip);
+  }
+
+  getRateLimitedMints(baseUrl: string): string[] {
+    const now = Date.now();
+    return [...(rateLimitedMints.get(this.walletAdapter) ?? [])]
+      .filter(([key, until]) => until > now && key.startsWith(`${baseUrl}|`))
+      .map(([key]) => key.slice(baseUrl.length + 1));
+  }
+
+  private getLightningFunding(): LightningFunding {
+    if (!this.lightningFundingCoordinator) {
+      this.lightningFundingCoordinator = new LightningFunding(
+        this.walletAdapter,
+        this.storageAdapter,
+        undefined,
+        this.logger,
+      );
+    }
+    return this.lightningFundingCoordinator;
+  }
+
+  private _lightningFetcher(baseUrl: string, mode: EnclavaMode): ProviderFetch {
+    return guardedProviderFetch(baseUrl, this.providerFetch(baseUrl, mode));
+  }
+
+  private _lightningPendingFailure(
+    failure: TopUpResult | undefined,
+    message: string,
+  ): TopUpResult {
+    return {
+      ...(failure ?? {}),
+      success: false,
+      lightningPending: true,
+      message,
+    };
+  }
+
+  /**
+   * Confirm or block an already-dispatched Lightning top-up before Cashu
+   * starts another deposit for the same key. A terminal unpaid invoice is
+   * removed by LightningFunding and returns `undefined` so normal funding
+   * continues; a still-open or paid-but-unaccepted invoice blocks.
+   */
+  private _lightningFundingOptions(
+    baseUrl: string,
+    purpose: "topup",
+    amountSats: number,
+    mode: EnclavaMode,
+    signal: AbortSignal | undefined,
+    sizing: LightningSizingRequest | undefined,
+  ) {
+    return {
+      baseUrl,
+      purpose,
+      recoveryOnly: true,
+      ...(sizing !== undefined ? { sizing } : { amountSats }),
+      signal,
+      fetcher: this._lightningFetcher(baseUrl, mode),
+    } as const;
+  }
+
+  private async _reconcilePendingLightningTopUp(
+    baseUrl: string,
+    apiKey: string,
+    amountSats: number,
+    mode: EnclavaMode,
+    signal?: AbortSignal,
+    sizing?: LightningSizingRequest,
+  ): Promise<TopUpResult | undefined> {
+    if (this.storageAdapter.getApiKey(baseUrl)?.key !== apiKey) return undefined;
+    const coordinator = this.getLightningFunding();
+    if (!coordinator.hasOpenPendingInvoice(baseUrl, "topup")) return undefined;
+    try {
+      const result = await coordinator.fund(
+        this._lightningFundingOptions(baseUrl, "topup", amountSats, mode, signal, sizing),
+      );
+      if (result.state === "funded") {
+        this.logger.log(
+          `LightningFunding: settled an open top-up invoice for ${baseUrl} (amount=${result.invoice.amount_sats} sats)`
+        );
+        return { success: true, toppedUpAmount: result.invoice.amount_sats };
+      }
+      if (coordinator.hasOpenPendingInvoice(baseUrl, "topup")) {
+        return this._lightningPendingFailure(
+          undefined,
+          "A previous Lightning top-up invoice is still open; not starting a second deposit",
+        );
+      }
+    } catch (error) {
+      if (coordinator.hasOpenPendingInvoice(baseUrl, "topup")) {
+        return this._lightningPendingFailure(
+          undefined,
+          "A previous Lightning top-up invoice could not be confirmed; not starting a second deposit",
+        );
+      }
+      if (isProviderPrewriteError(error)) throw error;
+      this.logger.warn(
+        `LightningFunding: open top-up reconciliation failed for ${baseUrl}: ${error instanceof Error ? error.message : "unknown error"}`
+      );
+    }
+    return undefined;
+  }
+
+  /**
+   * Lightning fallback for a Cashu top-up that could not be assembled.
+   * Returns a replacement TopUpResult only when Lightning funded the key or
+   * left a pending invoice; otherwise `undefined` so the caller returns the
+   * original Cashu failure unchanged.
+   */
+  private async _tryLightningTopUp(
+    baseUrl: string,
+    apiKey: string,
+    amountSats: number,
+    mode: EnclavaMode,
+    fundingUnavailable: FundingUnavailableReason | undefined,
+    failure: TopUpResult,
+    signal?: AbortSignal,
+    options: { mintUrl?: string; maxFee?: number; sizing?: LightningSizingRequest } = {},
+  ): Promise<TopUpResult | undefined> {
+    if (!fundingUnavailable || !this.walletAdapter.sendBolt11) return undefined;
+    return this._lightningTopUp(baseUrl, apiKey, amountSats, mode, failure, signal, options);
+  }
+
+  /**
+   * Melt one invoice from a pinned mint. `undefined` means no invoice was
+   * created or dispatched, so the caller may report its own failure; a
+   * `pending` result is terminal for this funding operation.
+   */
+  private async _lightningTopUp(
+    baseUrl: string,
+    apiKey: string,
+    amountSats: number,
+    mode: EnclavaMode,
+    failure: TopUpResult,
+    signal?: AbortSignal,
+    options: { mintUrl?: string; maxFee?: number; sizing?: LightningSizingRequest } = {},
+  ): Promise<TopUpResult | undefined> {
+    if (!this.walletAdapter.sendBolt11) return undefined;
+    // The coordinator funds the stored key; never fund another key than the
+    // one this top-up was explicitly asked to credit.
+    if (this.storageAdapter.getApiKey(baseUrl)?.key !== apiKey) return undefined;
+    const coordinator = this.getLightningFunding();
+    try {
+      const result = await coordinator.fund({
+        baseUrl,
+        purpose: "topup",
+        ...(options.sizing ? { sizing: options.sizing } : { amountSats }),
+        maxFee: options.maxFee,
+        mintUrl: options.mintUrl,
+        signal,
+        fetcher: this._lightningFetcher(baseUrl, mode),
+      });
+      if (result.state === "funded") {
+        this.logger.log(
+          `LightningFunding: topped up ${baseUrl} over Lightning (amount=${result.invoice.amount_sats} sats)`
+        );
+        return { success: true, toppedUpAmount: result.invoice.amount_sats };
+      }
+      if (result.state === "pending" || coordinator.hasOpenPendingInvoice(baseUrl, "topup")) {
+        return this._lightningPendingFailure(
+          failure,
+          "A Lightning invoice is open for this provider's top-up, but payment is not confirmed yet",
+        );
+      }
+    } catch (error) {
+      if (coordinator.hasOpenPendingInvoice(baseUrl, "topup")) {
+        return this._lightningPendingFailure(
+          failure,
+          "A Lightning top-up invoice is open but could not be confirmed; payment is not settled",
+        );
+      }
+      if (isProviderPrewriteError(error)) throw error;
+      this.logger.warn(
+        `LightningFunding: top-up over Lightning failed for ${baseUrl}: ${error instanceof Error ? error.message : "unknown error"}`
+      );
+    }
+    return undefined;
+  }
+
+  /**
+   * Snapshot the wallet and decide which deposits fund this provider key.
+   *
+   * The snapshot is a moment in time; callers still confirm the real credit
+   * after each leg. Planning performs no deposit and no refund.
+   */
+  async planProviderFunding(options: PlanProviderFundingOptions) {
+    throwIfFundingAborted(options.signal);
+    const balances = await runWalletSend(this.walletAdapter, () => this.walletAdapter.getBalances());
+    throwIfFundingAborted(options.signal);
+    const units = this.walletAdapter.getMintUnits();
+    const accepted = this._providerAcceptedMints(options.baseUrl);
+    const rateLimited = this.getRateLimitedMints(options.baseUrl);
+    const excluded = new Set(options.excludeMints ?? []);
+    const lightningAvailable = Boolean(this.walletAdapter.sendBolt11);
+    const sources: FundingSource[] = Object.keys(balances).map((mintUrl) => ({
+      mintUrl,
+      balanceSats: getBalanceInSats(balances[mintUrl] ?? 0, units[mintUrl]),
+      excluded: excluded.has(mintUrl),
+      cashuAccepted: !accepted.supported || accepted.mints.includes(mintUrl),
+      cashuRateLimited: rateLimited.includes(mintUrl),
+      lightningAvailable,
+    }));
+    const spendable = combinedSpendableSats(sources, options.lightningFeeReserveSats);
+    const computed = options.sizing && computeTopupSizing({ ...options.sizing, walletSpendableSats: spendable });
+    const needed = computed?.neededDepositSats ?? options.requiredSats;
+    const minimum = options.sizing?.policy.minimumDeposit ?? 1;
+    const plan = planFunding({
+      requiredSats: Math.max(needed, minimum),
+      preferredSats: computed?.desiredDepositSats ?? options.preferredSats,
+      preferredMintUrl: options.mintUrl,
+      lightningFeeReserveSats: options.lightningFeeReserveSats,
+      minimumLegSats: options.minimumLegSats,
+      maxLegs: needed > 0 ? options.maxLegs : 1,
+      sources,
+    });
+    return { plan, spendable, computed };
+  }
+
+  /** Mints a provider advertised, and whether the list is actually known. */
+  private _providerAcceptedMints(baseUrl: string): { supported: boolean; mints: string[] } {
+    const key = baseUrl.endsWith("/") ? baseUrl : `${baseUrl}/`;
+    const mints = this.discoveryAdapter?.getCachedMints?.()?.[key] ?? [];
+    return { supported: mints.length > 0, mints: [...mints] };
+  }
+
+  /**
+   * Execute an already-planned set of deposits against one provider key.
+   *
+   * Every leg is pinned, legs run in order, and the actual credit is confirmed
+   * after each one so a stale snapshot cannot be spent twice. The first leg
+   * that fails stops the run: the sats already credited stay credited and are
+   * reported, instead of being retried blindly or refunded away.
+   *
+   * Direct callers queue behind creation and other deposits. Only the creation
+   * continuation may reuse a balance read inside the current settlement.
+   */
+  async plannedTopUp(options: PlannedTopUpOptions): Promise<TopUpResult> {
+    const queued = { ...options, mode: options.mode ?? this.readMode(), startAvailableSats: undefined };
+    return this._settleTopUp(options.baseUrl, () => this._plannedTopUpLocked(queued));
+  }
+
+  private async _plannedTopUpLocked(options: PlannedTopUpOptions): Promise<TopUpResult> {
+    const mode = options.mode ?? this.readMode();
+    throwIfFundingAborted(options.signal);
+    const refundPending = this._refundPendingTopUp(options.baseUrl, options.token);
+    if (refundPending) return refundPending;
+    const legs = options.legs ?? [];
+    if (
+      legs.length === 0 ||
+      !legs.every((leg) => typeof leg.mintUrl === "string" && leg.mintUrl.trim().length > 0 &&
+        Number.isSafeInteger(leg.amountSats) && leg.amountSats > 0 && validFeeCap(leg.maxFeeSats) &&
+        (leg.rail === "cashu" || leg.rail === "lightning")) ||
+      !Number.isFinite(options.requiredSats) || options.requiredSats <= 0
+    ) {
+      return { success: false, message: "Invalid planned top-up" };
+    }
+    // Plan against one credential: a refund/removal could have replaced it.
+    if (this.storageAdapter.getApiKey(options.baseUrl)?.key !== options.token) {
+      return {
+        success: false,
+        message: "Stored provider key changed before the planned top-up",
+      };
+    }
+    const guard = this._canRunProviderWalletOperation(options.baseUrl, "topup");
+    if (!guard.allowed) return { success: false, message: guard.reason };
+    const operationId = this._beginProviderWalletOperation(options.baseUrl, "topup");
+    let skipped = false;
+    try {
+      return await this._executePlannedLegs({ ...options, mode });
+    } catch (error) {
+      skipped = isProviderPrewriteError(error);
+      throw error;
+    } finally {
+      this._endProviderWalletOperation(options.baseUrl, "topup", operationId, skipped);
+    }
+  }
+
+  private async _executePlannedLegs(
+    options: PlannedTopUpOptions & { mode: EnclavaMode },
+  ): Promise<TopUpResult> {
+    const { baseUrl } = options;
+    const required = Math.ceil(options.requiredSats);
+    let key = options.token;
+    let credited = 0;
+    const planned = options.legs.reduce((sum, leg) => sum + Math.ceil(leg.amountSats), 0);
+    let dispatched = 0;
+    this.assertNoUnresolvedTopUp(baseUrl);
+    const recovered = await this._reconcilePendingLightningTopUp(baseUrl, key, required, options.mode, options.signal);
+    if (recovered) return recovered;
+    let startAvailable = options.startAvailableSats;
+    if (startAvailable === undefined) {
+      const read = await this.getTokenBalance(key, baseUrl, options.mode);
+      throwIfFundingAborted(options.signal);
+      if (!read.balanceUnknown && !read.isInvalidApiKey) startAvailable = getAvailableBalanceInSats(read.amount, read.unit);
+    }
+    if (startAvailable === undefined || !Number.isFinite(startAvailable)) {
+      return { success: false, message: "Cannot confirm starting provider balance" };
+    }
+
+    const partial = (failure: TopUpResult, message?: string): TopUpResult => ({
+      ...failure,
+      success: false,
+      message: message ?? failure.message,
+      ...(credited > 0 ? { creditedSats: credited, partial: true as const } : {}),
+    });
+
+    let availableGain = 0;
+    try {
+      for (const leg of options.legs) {
+        if (options.signal?.aborted) {
+          // Nothing is in flight between legs. Stop spending, but never throw
+          // away sats a previous leg already credited.
+          if (credited === 0) throwIfFundingAborted(options.signal);
+          return {
+            success: false,
+            message: `Multi-mint funding cancelled after crediting ${credited} of ${required} sats`,
+            creditedSats: credited,
+            partial: true,
+          };
+        }
+        if (this.storageAdapter.getApiKey(baseUrl)?.key !== key || this.isApiKeyRefundPending(baseUrl, key)) {
+          return partial({ success: false, message: "Provider key changed or is being refunded" });
+        }
+        const remaining = planned - Math.max(dispatched, credited);
+        if (remaining <= 0) break;
+        const amount = Math.min(Math.ceil(leg.amountSats), remaining);
+        if (amount < 1) continue;
+
+        if (leg.rail === "cashu") {
+          const result = await this._topUpImpl({
+            baseUrl,
+            mintUrl: leg.mintUrl,
+            token: key,
+            amount,
+            pinnedMintUrl: leg.mintUrl,
+            lightningFallback: "never",
+            signal: options.signal,
+            mode: options.mode,
+          }, options.excludeMints ?? []);
+          if (!result.success) return partial(result);
+          dispatched += amount;
+        } else {
+          if (!key.startsWith("sk-")) {
+            // A melt can only credit the canonical key. Refuse rather than pay
+            // an invoice the bootstrap credential cannot claim.
+            const promoted = await this.canonicalKeyForLightning(
+              baseUrl, key, options.mode, options.signal,
+            );
+            if (!promoted) {
+              return partial({
+                success: false,
+                message: "Cannot confirm a canonical API key for a Lightning top-up",
+              });
+            }
+            key = promoted.key;
+          }
+          const failure: TopUpResult = {
+            success: false,
+            message: "Lightning top-up did not settle",
+          };
+          const result = await this._lightningTopUp(
+            baseUrl, key, amount, options.mode, failure, options.signal,
+            { mintUrl: leg.mintUrl, maxFee: leg.maxFeeSats },
+          );
+          if (!result) return partial(failure, "Lightning top-up could not be dispatched");
+          if (!result.success) return partial(result);
+          dispatched += amount;
+        }
+
+        // A sent token is not evidence of provider credit. Do not retry an
+        // ambiguous payment or compensate a reservation with unplanned spending.
+        const fresh = await this.getTokenBalance(key, baseUrl, options.mode);
+        const delta = getAvailableBalanceInSats(fresh.amount, fresh.unit) - startAvailable;
+        if (fresh.balanceUnknown || fresh.isInvalidApiKey || !Number.isFinite(delta)) {
+          return partial({ success: false, message: "Cannot confirm provider credit after deposit" });
+        }
+        persistApiKeyBalance(this.storageAdapter, baseUrl, key, fresh);
+        credited = Math.max(0, Math.min(dispatched, delta));
+        // Reservation releases can cover the request without being our credit.
+        availableGain = delta;
+        if (delta >= required) break;
+      }
+    } catch (error) {
+      if ((error as Error)?.name !== "AbortError" || credited === 0 || isProviderPrewriteError(error)) throw error;
+      return partial({ success: false, message: `Funding cancelled after crediting ${credited} sats` });
+    }
+
+    if (availableGain < required) {
+      return partial({
+        success: false,
+        message: `Multi-mint funding credited ${credited} of ${required} sats`,
+      });
+    }
+    return { success: true, toppedUpAmount: credited, creditedSats: credited };
+  }
+
+  /**
+   * Resolve the canonical `sk-` credential a Lightning top-up must credit and
+   * swap a bootstrap Cashu token for it in one storage write.
+   *
+   * Returns `undefined` when the stored key changed underneath us or the
+   * provider did not confirm a canonical key; the caller must not melt then.
+   */
+  async canonicalKeyForLightning(
+    baseUrl: string,
+    apiKey: string,
+    mode?: EnclavaMode,
+    signal?: AbortSignal,
+  ): Promise<{ key: string; availableSats?: number } | undefined> {
+    if (apiKey.startsWith("sk-")) return { key: apiKey };
+    if (this.storageAdapter.getApiKey(baseUrl)?.key !== apiKey) return undefined;
+    throwIfFundingAborted(signal);
+    const read = await this.getTokenBalance(apiKey, baseUrl, mode);
+    throwIfFundingAborted(signal);
+    const canonical = read.apiKey;
+    if (read.balanceUnknown || !canonical?.startsWith("sk-")) return undefined;
+    if (this.isApiKeyRefundPending(baseUrl, apiKey)) return undefined;
+    if (canonical !== apiKey && !this._swapStoredApiKey(baseUrl, apiKey, canonical)) return undefined;
+    await this.storageAdapter.flush?.();
+    persistApiKeyBalance(this.storageAdapter, baseUrl, canonical, read);
+    return {
+      key: canonical,
+      availableSats: getAvailableBalanceInSats(read.amount, read.unit),
+    };
+  }
+
+  /**
+   * Swap one stored credential for another in a single write, carrying an
+   * unresolved refund marker across. Refuses when the stored key is no longer
+   * `previousKey`, so a concurrent replacement is never overwritten.
+   */
+  private _swapStoredApiKey(baseUrl: string, previousKey: string, key: string): boolean {
+    if (this.storageAdapter.getApiKey(baseUrl)?.key !== previousKey) return false;
+    const refundPending = this.isApiKeyRefundPending(baseUrl, previousKey);
+    if (this.storageAdapter.replaceApiKey) {
+      this.storageAdapter.replaceApiKey(baseUrl, key);
+      if (refundPending) this.markApiKeyRefundPending(baseUrl, key);
+    } else {
+      this.storageAdapter.removeApiKey(baseUrl);
+      this.storageAdapter.setApiKey(baseUrl, key);
+      if (refundPending) this.markApiKeyRefundPending(baseUrl, key);
+    }
+    return true;
+  }
+
   private async _topUpImpl(
     options: ResolvedTopUpOptions,
     excludeMints: string[] = []
   ): Promise<TopUpResult> {
     throwIfFundingAborted(options.signal);
-    const { mintUrl, baseUrl, amount, token: apiKey } = options;
+    const { mintUrl, baseUrl, amount, token: apiKey, pinnedMintUrl } = options;
 
     // Re-checked here because a queued or retried batch can reach this point
     // after the key was quarantined by a concurrent refund.
@@ -1292,30 +2108,42 @@ export class BalanceManager {
     if (refundPending) return refundPending;
     this.assertNoUnresolvedTopUp(baseUrl);
 
+    const pendingLightning = await this._reconcilePendingLightningTopUp(
+      baseUrl,
+      apiKey,
+      Math.ceil(amount),
+      options.mode,
+      options.signal,
+      options.sizing,
+    );
+    if (pendingLightning) return pendingLightning;
+
     let cashuToken: string | null = null;
     let dispatchPossible = false;
     let requestId: string | undefined;
 
     try {
-      const now = Date.now();
-      const rateLimited = [...(rateLimitedMints.get(this.walletAdapter) ?? [])]
-        .filter(([key, until]) => until > now && key.startsWith(`${baseUrl}|`))
-        .map(([key]) => key.slice(baseUrl.length + 1))
-        .filter((mint) => !excludeMints.includes(mint));
-      const tokenResult = await this.createProviderToken({
+      const rateLimited = this.getRateLimitedMints(baseUrl);
+      const tokenOptions = {
         mintUrl,
         baseUrl,
         amount,
-        excludeMints: [...excludeMints, ...rateLimited],
+        excludeMints: [...new Set([...excludeMints, ...rateLimited])],
+        rateLimitedMints: rateLimited,
+        pinnedMintUrl,
         signal: options.signal,
         mode: options.mode,
-      }, true);
+      };
+      const tokenResult = options.refundTimedOut
+        ? await this.createProviderToken(tokenOptions, true, options.refundTimedOut)
+        : await this.createProviderToken(tokenOptions, true);
 
       if (!tokenResult.success || !tokenResult.token) {
-        return {
+        const failure: TopUpResult = {
           success: false,
           message: tokenResult.error || "Unable to create top up token",
           providerMintsShort: tokenResult.providerMintsShort,
+          fundingUnavailable: tokenResult.fundingUnavailable,
           providerBaseUrl: tokenResult.providerBaseUrl,
           acceptedMints: tokenResult.acceptedMints,
           required: tokenResult.requiredAmount,
@@ -1323,6 +2151,18 @@ export class BalanceManager {
           maxMintBalance: tokenResult.maxMintBalance,
           maxMintUrl: tokenResult.maxMintUrl,
         };
+        if (options.lightningFallback === "never") return failure;
+        const lightning = await this._tryLightningTopUp(
+          baseUrl,
+          apiKey,
+          Math.ceil(amount),
+          options.mode,
+          tokenResult.fundingUnavailable,
+          failure,
+          options.signal,
+          { sizing: options.sizing, maxFee: options.lightningMaxFeeSats, mintUrl: pinnedMintUrl },
+        );
+        return lightning ?? failure;
       }
 
       cashuToken = tokenResult.token;
@@ -1363,10 +2203,8 @@ export class BalanceManager {
           tokenResult.selectedMintUrl &&
           topUpResult.parsedError?.type === CoreErrorType.MINT_RATE_LIMITED
         ) {
-          const skip = rateLimitedMints.get(this.walletAdapter) ?? new Map();
-          const skipMs = topUpResult.retryAfterSeconds ? topUpResult.retryAfterSeconds * 1000 : RATE_LIMITED_MINT_SKIP_MS;
-          skip.set(`${baseUrl}|${tokenResult.selectedMintUrl}`, Date.now() + skipMs);
-          rateLimitedMints.set(this.walletAdapter, skip);
+          this.recordMintRateLimit(baseUrl, tokenResult.selectedMintUrl,
+            topUpResult.retryAfterSeconds ? Date.now() + topUpResult.retryAfterSeconds * 1000 : undefined);
         }
 
         // A foreign-mint swap failure / untrusted source mint can be retried
@@ -1379,6 +2217,7 @@ export class BalanceManager {
         // errors do not qualify.
         if (
           recoveredToken &&
+          !pinnedMintUrl &&
           tokenResult.selectedMintUrl &&
           topUpResult.parsedError &&
           shouldFailoverToAnotherMint(topUpResult.parsedError) &&
@@ -1387,10 +2226,35 @@ export class BalanceManager {
           this.logger.warn(
             `topUp: mint ${tokenResult.selectedMintUrl} failed for ${baseUrl}; retrying with another supported mint`
           );
-          return this._topUpImpl(options, [
+          const nextExcludeMints = [
             ...excludeMints,
             tokenResult.selectedMintUrl,
-          ]);
+          ];
+          let nextOptions = options;
+          if (options.sizing) {
+            // Recovery is confirmed. Re-read both balances and exclude failed
+            // mints on both rails, including any subsequent Lightning fallback.
+            const fresh = await this.getTokenBalance(apiKey, baseUrl, options.mode);
+            const available = getAvailableBalanceInSats(fresh.amount, fresh.unit);
+            if (fresh.balanceUnknown || fresh.isInvalidApiKey || !Number.isFinite(available)) {
+              return { success: false, message: "Cannot confirm provider balance after mint failure" };
+            }
+            const shortfall = Math.ceil(options.sizing.requiredSats - available);
+            if (shortfall <= 0) return { success: true, toppedUpAmount: 0 };
+            const sizing = { ...options.sizing, providerKeyAvailableSats: available, excludeMints: nextExcludeMints };
+            const { plan, spendable, computed } = await this.planProviderFunding({
+              baseUrl, mintUrl, sizing, requiredSats: shortfall, excludeMints: nextExcludeMints,
+              lightningFeeReserveSats: options.lightningMaxFeeSats, signal: options.signal,
+            });
+            if (plan.feasible && plan.legs.length > 1) {
+              return this._executePlannedLegs({ baseUrl, token: apiKey, mode: options.mode,
+                signal: options.signal, legs: plan.legs, startAvailableSats: available,
+                requiredSats: shortfall, excludeMints: nextExcludeMints });
+            }
+            nextOptions = { ...options, sizing: { ...sizing, walletSpendableSats: spendable },
+              amount: plan.feasible ? plan.totalSats : computed!.cashuAttemptSats };
+          }
+          return this._topUpImpl(nextOptions, nextExcludeMints);
         }
 
         return {
@@ -1436,20 +2300,22 @@ export class BalanceManager {
 
   async createProviderToken(
     options: CreateProviderTokenOptions,
-    forTopUp = false
+    forTopUp = false,
+    refundTimedOut?: Set<string>,
   ): Promise<ProviderTokenResult> {
     // Snapshot before the wallet send queue: a mode flip while this waits must
     // not change which transport pays the mint run.
     const mode = options.mode ?? this.readMode();
     return runWalletSend(this.walletAdapter, () => {
       throwIfFundingAborted(options.signal);
-      return this._createProviderToken({ ...options, mode }, forTopUp);
+      return this._createProviderToken({ ...options, mode }, forTopUp, refundTimedOut);
     });
   }
 
   private async _createProviderToken(
     options: CreateProviderTokenOptions & { mode: EnclavaMode },
-    forTopUp: boolean
+    forTopUp: boolean,
+    refundTimedOut?: Set<string>,
   ): Promise<ProviderTokenResult> {
     const {
       mintUrl,
@@ -1457,7 +2323,9 @@ export class BalanceManager {
       amount,
       retryCount = 0,
       excludeMints = [],
+      rateLimitedMints = [],
       p2pkPubkey,
+      pinnedMintUrl,
     } = options;
 
     throwIfFundingAborted(options.signal);
@@ -1468,10 +2336,12 @@ export class BalanceManager {
       return { success: false, error: "Invalid top up amount" };
     }
 
-    // Clear the timed-out set on a fresh (top-level) call so that providers
-    // that were unreachable during a previous createProviderToken run get a
-    // fresh chance.
-    if (retryCount === 0) this._refundTimedOutProviders.clear();
+    // Share the caller's timed-out donors (from liquidity raising) when given;
+    // otherwise clear the per-manager set on a fresh top-level call.
+    const timedOut = refundTimedOut ?? this._refundTimedOutProviders;
+    if (retryCount === 0 && refundTimedOut === undefined) {
+      this._refundTimedOutProviders.clear();
+    }
 
     const balanceState = await this.getBalanceState();
     const balances = await this.walletAdapter.getBalances();
@@ -1496,22 +2366,47 @@ export class BalanceManager {
         : [];
     const supportedMintsOnly = providerMints.length > 0;
 
+    const canFundFromAnyMint = (currentBalances: Record<string, number>, currentUnits: Record<string, "sat" | "msat">) =>
+      this._selectCandidateMints({
+        balances: currentBalances,
+        units: currentUnits,
+        amount: adjustedAmount,
+        preferredMintUrl: mintUrl,
+        excludeMints,
+        allowedMints: supportedMintsOnly ? providerMints : undefined,
+      }).length > 0;
+
+    const rateLimitedSet = new Set(rateLimitedMints);
+    const excludedForSizing = new Set([...excludeMints, ...rateLimitedSet]);
+    let eligibleMaxBalance = 0;
+    let blockedMaxBalance = 0;
+    for (const url in balances) {
+      const sats = Math.floor(getBalanceInSats(balances[url], units[url]));
+      if (!Number.isFinite(sats) || sats <= 0) continue;
+      const accepted = !supportedMintsOnly || providerMints.includes(url);
+      if (accepted && !excludedForSizing.has(url)) {
+        if (sats > eligibleMaxBalance) eligibleMaxBalance = sats;
+      } else if (!accepted || rateLimitedSet.has(url)) {
+        if (sats > blockedMaxBalance) blockedMaxBalance = sats;
+      }
+    }
+
     if (
-      totalMintBalance < adjustedAmount &&
-      totalMintBalance + refundableProviderBalance >= adjustedAmount &&
+      !pinnedMintUrl && refundTimedOut === undefined &&
+      !canFundFromAnyMint(balances, units) &&
+      eligibleMaxBalance < adjustedAmount &&
+      // A funded blocked mint already explains the failure and must route to
+      // Lightning fallback / provider failover instead of forcing refunds.
+      blockedMaxBalance < adjustedAmount &&
+      eligibleMaxBalance + refundableProviderBalance >= adjustedAmount &&
+      refundableProviderBalance > 0 &&
       retryCount < 3
     ) {
       const canFund = async () => {
         throwIfFundingAborted(options.signal);
-        return (
-          this._selectCandidateMints({
-            balances: await this.walletAdapter.getBalances(),
-            units: this.walletAdapter.getMintUnits(),
-            amount: adjustedAmount,
-            preferredMintUrl: mintUrl,
-            excludeMints,
-            allowedMints: supportedMintsOnly ? providerMints : undefined,
-          }).length > 0
+        return canFundFromAnyMint(
+          await this.walletAdapter.getBalances(),
+          this.walletAdapter.getMintUnits(),
         );
       };
       await this._refundOtherProvidersForTopUp(
@@ -1520,12 +2415,13 @@ export class BalanceManager {
         retryCount,
         canFund,
         options.signal,
-        options.mode
+        options.mode,
+        timedOut,
       );
       return this._createProviderToken({
         ...options,
         retryCount: retryCount + 1,
-      }, forTopUp);
+      }, forTopUp, timedOut);
     }
 
     if (totalMintBalance < adjustedAmount) {
@@ -1554,6 +2450,29 @@ export class BalanceManager {
       allowedMints: supportedMintsOnly ? providerMints : undefined,
     });
 
+    if (pinnedMintUrl) {
+      // Pinning is a promise to the caller: spend this mint or report why it
+      // cannot, but never move the deposit to a mint the plan did not budget.
+      if (!candidates.includes(pinnedMintUrl)) {
+        const balanceInSats = getBalanceInSats(
+          balances[pinnedMintUrl] ?? 0,
+          units[pinnedMintUrl],
+        );
+        this.logger.error(
+          `createProviderToken: pinned mint cannot cover required=${requiredAmount} mint=${pinnedMintUrl} balance=${balanceInSats}`
+        );
+        return {
+          success: false,
+          error: `Pinned mint ${pinnedMintUrl} cannot cover ${requiredAmount} sats`,
+          requiredAmount,
+          availableBalance: totalMintBalance,
+          maxMintBalance: balanceInSats,
+          maxMintUrl: pinnedMintUrl,
+        };
+      }
+      candidates = [pinnedMintUrl];
+    }
+
     if (candidates.length === 0) {
       let maxBalance = 0;
       let maxMintUrl = "";
@@ -1564,6 +2483,8 @@ export class BalanceManager {
       let acceptableMaxBalance = 0;
       let acceptableMaxMintUrl = "";
       let fundedOutsideBalance = 0;
+      let throttledMaxBalance = 0;
+      let throttledMaxMintUrl = "";
       for (const url in balances) {
         const balanceInSats = getBalanceInSats(balances[url], units[url]);
         const accepted = !supportedMintsOnly || providerMints.includes(url);
@@ -1576,9 +2497,35 @@ export class BalanceManager {
             acceptableMaxBalance = balanceInSats;
             acceptableMaxMintUrl = url;
           }
+          if (
+            rateLimitedMints.includes(url) &&
+            balanceInSats > throttledMaxBalance
+          ) {
+            throttledMaxBalance = balanceInSats;
+            throttledMaxMintUrl = url;
+          }
         } else if (balanceInSats > fundedOutsideBalance) {
           fundedOutsideBalance = balanceInSats;
         }
+      }
+
+      // A funded accepted mint is more specific than unrelated funds on
+      // an incompatible mint, even when both could cover the deposit.
+      if (throttledMaxBalance >= requiredAmount) {
+        this.logger.warn(
+          `createProviderToken: funded accepted mint is rate-limited required=${requiredAmount} baseUrl=${baseUrl} mint=${throttledMaxMintUrl}`
+        );
+        return {
+          success: false,
+          error: `Mint ${throttledMaxMintUrl} is rate-limiting requests; retry later`,
+          fundingUnavailable: "rate-limited-mint",
+          providerBaseUrl: baseUrl,
+          acceptedMints: providerMints,
+          requiredAmount,
+          availableBalance: totalMintBalance,
+          maxMintBalance: throttledMaxBalance,
+          maxMintUrl: throttledMaxMintUrl,
+        };
       }
 
       // A funded mint outside the provider's advertised set that could cover
@@ -1603,6 +2550,7 @@ export class BalanceManager {
           success: false,
           error: error.message,
           providerMintsShort: true,
+          fundingUnavailable: "no-compatible-mint",
           providerBaseUrl: baseUrl,
           acceptedMints: providerMints,
           requiredAmount,
@@ -1758,17 +2706,14 @@ export class BalanceManager {
     retryCount: number,
     canFund: () => Promise<boolean>,
     signal: AbortSignal | undefined,
-    mode: EnclavaMode
+    mode: EnclavaMode,
+    timedOut: Set<string> = this._refundTimedOutProviders,
   ): Promise<void> {
     const apiKeyDistribution = this.storageAdapter.getApiKeyDistribution();
+    const fiveMinutesAgo = Date.now() - 5 * 60 * 1000;
 
-    // If retryCount >= 2, force refund even if API keys were used recently
-    const forceRefund = retryCount >= 2;
-
-    // Build full candidate list sorted by lastUsed, oldest first.
-    // This way providers outside the 5-min window are tried first (natural
-    // refund succeeds), and if we must force-refund, we target the oldest
-    // (closest to expiring) locked providers first.
+    // Build full candidate list sorted by lastUsed, oldest first. Oldest keys
+    // are the safest to force-refund: they are closest to naturally expiring.
     const candidates = apiKeyDistribution
       .filter((apiKey) => apiKey.baseUrl !== baseUrl && apiKey.amount > 0)
       .map((apiKey) => {
@@ -1780,75 +2725,54 @@ export class BalanceManager {
           key: full?.key,
         } as const;
       })
-      .filter((c) => c.key != null && !this._refundTimedOutProviders.has(c.baseUrl))
+      .filter((c) => c.key != null && !timedOut.has(c.baseUrl))
       .sort((a, b) => a.lastUsed - b.lastUsed); // oldest first
 
     throwIfFundingAborted(signal);
     if (candidates.length === 0) return;
 
-    if (forceRefund) {
-      // Sequential: refund one at a time until we have enough liquid balance
-      // for the target provider, so we only force-refund as few providers as
-      // necessary.
-      //
-      // NOTE: refundApiKey() already calls removeApiKey() on success, so we
-      // don't need to update the balance here — the key is gone.
-      for (const candidate of candidates) {
-        throwIfFundingAborted(signal);
-        try {
-          const refundResult = await this.refundApiKey({
-            mintUrl,
-            baseUrl: candidate.baseUrl,
-            apiKey: candidate.key!,
-            forceRefund: true,
-            mode,
-          });
-          if (!refundResult.success && refundResult.message?.includes("timed out")) {
-            this._refundTimedOutProviders.add(candidate.baseUrl);
-          }
-        } catch (error) {
-          if (!isProviderPrewriteError(error)) throw error;
-          // A blocked refund belongs to this donor, not to the provider being funded.
-          this._refundTimedOutProviders.add(candidate.baseUrl);
+    // Sequential: refund one at a time until we have enough liquid balance for
+    // the target provider, so only as few providers as necessary are touched.
+    // A key used within the last 5 minutes is force-refunded only when it is
+    // actually needed; otherwise the normal guard still applies.
+    const oneMinuteAgo = Date.now() - 60_000;
+    for (const candidate of candidates) {
+      throwIfFundingAborted(signal);
+      // Never force-refund a key that may still be serving a recent request.
+      // Keys idle for at least one minute are eligible; within five minutes
+      // they are force-refunded past the normal guard, older keys refund
+      // naturally.
+      if (candidate.lastUsed > oneMinuteAgo) continue;
+      const current = this.storageAdapter.getApiKey(candidate.baseUrl);
+      // The donor changed while this sweep was waiting: skip the stale entry.
+      if (!current || current.key !== candidate.key) continue;
+      if (this.isApiKeyRefundPending(candidate.baseUrl, candidate.key!)) continue;
+      const forceRefund = retryCount >= 2 || candidate.lastUsed > fiveMinutesAgo;
+      try {
+        const refundResult = await this.refundApiKey({
+          mintUrl,
+          baseUrl: candidate.baseUrl,
+          apiKey: candidate.key!,
+          forceRefund,
+          mode,
+        });
+        if (!refundResult.success && refundResult.message?.includes("timed out")) {
+          timedOut.add(candidate.baseUrl);
         }
-
-        // Check whether the top-up can be paid now, from any mint this
-        // provider accepts — not just the preferred one, and never counting
-        // the target key's own sats, which cannot pay for its own top-up.
-        if (await canFund()) {
-          this.logger.log(
-            "_refundOtherProvidersForTopUp: the top-up can be paid now, stopping early"
-          );
-          return;
-        }
+      } catch (error) {
+        if (!isProviderPrewriteError(error)) throw error;
+        // A blocked refund belongs to this donor, not to the provider being funded.
+        timedOut.add(candidate.baseUrl);
       }
-    } else {
-      // Non-force: try all in parallel (existing behavior, now sorted by
-      // lastUsed for determinism). Providers outside the 5-min window will
-      // succeed and be cleaned up by refundApiKey; recently-used ones are
-      // skipped without side effects.
-      const results = await Promise.allSettled(
-        candidates.map((candidate) =>
-          this.refundApiKey({
-            mintUrl,
-            baseUrl: candidate.baseUrl,
-            apiKey: candidate.key!,
-            forceRefund: false,
-            mode,
-          })
-        )
-      );
 
-      // Track which providers timed out so we skip them on subsequent retry
-      // rounds.
-      results.forEach((r, i) => {
-        if (
-          (r.status === "fulfilled" && !r.value.success && r.value.message?.includes("timed out")) ||
-          (r.status === "rejected" && isProviderPrewriteError(r.reason))
-        ) {
-          this._refundTimedOutProviders.add(candidates[i].baseUrl);
-        }
-      });
+      // Check whether the top-up can be paid now, from any mint this provider
+      // accepts — never counting the target key's own sats.
+      if (await canFund()) {
+        this.logger.log(
+          "_refundOtherProvidersForTopUp: the top-up can be paid now, stopping early"
+        );
+        return;
+      }
     }
   }
 

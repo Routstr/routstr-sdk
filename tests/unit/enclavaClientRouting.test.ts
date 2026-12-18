@@ -1,8 +1,10 @@
+import { createMemoryRequestLifecycleDriver } from "../../storage/requestLifecycle";
+import { safeEventData, sanitizeFields } from "../../storage/requestLifecycle/privacy";
 import { createMemoryUsageTrackingDriver } from "../../storage/usageTracking/memory";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { RoutstrClient, type EnclavaOperation, type RoutstrClientConfig, type RouteRequestParams } from "../../client/RoutstrClient";
 import { ambientProviderFetch, ProviderDeadlineError, ProviderPrewriteError, type ProviderFetch } from "../../client/ProviderFetch";
-import { isEnclavaNotEligibleError } from "../../client/EnclavaErrors";
+import { EnclavaProviderPrewriteError, isEnclavaNotEligibleError } from "../../client/EnclavaErrors";
 import type { EnclavaTransport } from "../../client/EnclavaTrust";
 import { setAttestationMetadata } from "../../client/attestationMetadata";
 import { ProviderTopUpUnresolvedError } from "../../wallet/BalanceManager";
@@ -161,22 +163,56 @@ describe("Enclava client routing on the API-key flow", () => {
     expect(h.wire).not.toHaveBeenCalled();
   });
 
-  it.each(["off", "auto", "required", "exclude"] as const)("direct requests use current mode %s", async mode => {
+  it.each(["off", "auto", "required"] as const)("direct requests use current mode %s", async mode => {
     const h = harness();
     h.client.setEnclavaMode(mode);
     vi.stubGlobal("fetch", vi.fn().mockImplementation(async () => Response.json(PASS)));
-    const fetch = vi.spyOn(h.transport, "fetch");
+    const transportFetch = vi.spyOn(h.transport, "fetch");
     for (const [baseUrl, pinned] of [[A, true], [OPEN, false]] as const) {
       const attempt = h.request({ baseUrl, pinnedProvider: true });
-      if ((mode === "required" && !pinned) || (mode === "exclude" && pinned)) {
-        await expect(attempt).rejects.toMatchObject({ mode, reason: pinned ? "pinned-excluded" : "not-pinned" });
+      if (mode === "required" && !pinned) {
+        await expect(attempt).rejects.toMatchObject({ mode, reason: "no-enclave-claim" });
       } else {
         const response = await attempt;
         expect(response.status).toBe(200);
         await response.finalize?.();
       }
     }
-    if (mode === "off") expect(fetch).not.toHaveBeenCalled();
+    if (mode === "off") expect(transportFetch).not.toHaveBeenCalled();
+  });
+
+  it("rejects exclude: the mode no longer exists", () => {
+    const h = harness();
+    expect(() => h.client.setEnclavaMode("exclude" as never)).toThrow(/Invalid Enclava mode/);
+  });
+
+  it.each(["ENCLAVA_PROOF_TIMEOUT", "ENCLAVA_PROOF_NETWORK", "ENCLAVA_PROOF_HTTP_TRANSIENT",
+    "ENCLAVA_PROOF_HTTP", "ENCLAVA_PROOF_UNAVAILABLE", "ENCLAVA_PROOF_MALFORMED", "ENCLAVA_CHANNEL_UNVERIFIED"] as const)("fails over with appropriate cooldown for %s", async code => {
+    const h = harness();
+    const strike = vi.spyOn(h.client.getProviderManager(), "markFailed");
+    h.wire.mockRejectedValueOnce(new EnclavaProviderPrewriteError(code, "failed before write"));
+    const response = await h.routedRequest();
+    await response.finalize?.();
+    expect(h.names().slice(0, 2)).toEqual([`${A}v1/responses`, `${B}v1/responses`]);
+    const transient = ["ENCLAVA_PROOF_TIMEOUT", "ENCLAVA_PROOF_NETWORK", "ENCLAVA_PROOF_HTTP_TRANSIENT"].includes(code);
+    expect(strike).toHaveBeenCalledTimes(transient ? 0 : 1);
+    if (!transient) expect(strike.mock.calls[0]?.[1]).toContain(`code=${code}`);
+  });
+
+  it.each(["ENCLAVA_PROOF_TIMEOUT", "ENCLAVA_PROOF_NETWORK", "ENCLAVA_PROOF_HTTP_TRANSIENT",
+    "ENCLAVA_PROOF_HTTP", "ENCLAVA_PROOF_UNAVAILABLE", "ENCLAVA_PROOF_MALFORMED"] as const)("persists %s but not remote text", async code => {
+    const h = harness();
+    const driver = createMemoryRequestLifecycleDriver();
+    const error = new EnclavaProviderPrewriteError(code, "private upstream text");
+    h.wire.mockRejectedValueOnce(error);
+    await expect(h.request({ trackLifecycle: true, requestLifecycleDriver: driver, pinnedProvider: true })).rejects.toBe(error);
+    const [request] = await driver.list();
+    const trace = await driver.getTrace(request.requestId);
+    const fields = { failurePhase: "attestation", errorType: error.name, errorCode: code };
+    expect(trace?.attempts[0]).toMatchObject(fields);
+    expect(JSON.stringify(trace)).not.toContain(error.message);
+    expect(sanitizeFields(fields)).toEqual(fields);
+    expect(safeEventData(fields)).toEqual(fields);
   });
 
   it("selects a TEE node instead of the cheapest ambient node; fails over prewrite to another pin", async () => {
@@ -212,7 +248,7 @@ describe("Enclava client routing on the API-key flow", () => {
     expect(noModel).toMatchObject({ mode: "required", reason: "no-eligible-provider" });
     const unpinned = await h.request({ baseUrl: OPEN }).catch(error => error);
     expect(isEnclavaNotEligibleError(unpinned)).toBe(true);
-    expect(unpinned).toMatchObject({ mode: "required", reason: "not-pinned", baseUrl: OPEN });
+    expect(unpinned).toMatchObject({ mode: "required", reason: "no-enclave-claim", baseUrl: OPEN });
     expect(() => new RoutstrClient(h.wallet, h.storage, h.discovery, "min", "apikeys", { enclava: { mode: "required" }, logger }))
       .toThrow(TypeError);
     expect(h.onReady).not.toHaveBeenCalled();
@@ -325,30 +361,33 @@ describe("Enclava client routing on the API-key flow", () => {
     expect(ambient).not.toHaveBeenCalled();
   });
 
-  it.each(["auto", "exclude"] as const)("allows %s without pins and warns only once", async mode => {
+  it("allows auto without a transport, warns only once, and refuses required", async () => {
     const h = harness();
     const warn = vi.fn();
-    const client = new RoutstrClient(h.wallet, h.storage, h.discovery, "min", "apikeys", { logger: { ...logger, warn }, enclava: { mode } });
-    expect(client.getEnclavaMode()).toBe(mode);
-    client.setEnclavaMode(mode);
+    const client = new RoutstrClient(h.wallet, h.storage, h.discovery, "min", "apikeys", { logger: { ...logger, warn }, enclava: { mode: "auto" } });
+    expect(client.getEnclavaMode()).toBe("auto");
+    client.setEnclavaMode("auto");
     expect(warn).toHaveBeenCalledTimes(1);
     expect(await client.primeEnclavaProviders()).toEqual(new Map());
     expect(() => client.setEnclavaMode("required")).toThrow(TypeError);
-    expect(client.getEnclavaMode()).toBe(mode);
+    expect(client.getEnclavaMode()).toBe("auto");
   });
 
-  it("stops before inference and failover when a proactive transfer is unresolved", async () => {
-    const h = harness({ balance: 1 });
+  it("attests and uses B in required mode when A is blocked before inference", async () => {
+    const h = harness();
+    h.keys.get(A)!.balance = 1;
     vi.spyOn(h.client.getProviderManager(), "getRequiredSatsForModel").mockReturnValue(10);
     const failure = new ProviderTopUpUnresolvedError(A);
     const ensure = vi.spyOn(h.client.getBalanceManager(), "ensureBalance").mockRejectedValue(failure);
-    await expect(h.request()).rejects.toBe(failure);
+    const response = await h.request();
+    await response.finalize?.();
+    expect(response.status).toBe(200);
     expect(ensure).toHaveBeenCalledOnce();
-    expect(h.names()).toEqual([]);
-    expect(h.readyOrigins()).not.toContain(new URL(B).origin);
+    expect(h.names()).toEqual([`${B}v1/responses`, `${B}v1/wallet/info`]);
+    expect(h.readyOrigins()).toContain(new URL(B).origin);
   });
 
-  it("stops after a 402 when its reactive transfer is unresolved", async () => {
+  it("retries B in required mode after an unresolved reactive top-up on A", async () => {
     const h = harness();
     vi.spyOn(h.client.getProviderManager(), "getRequiredSatsForModel").mockReturnValue(10);
     h.wire.mockResolvedValueOnce(Response.json({ error: {
@@ -357,10 +396,12 @@ describe("Enclava client routing on the API-key flow", () => {
     h.wire.mockResolvedValueOnce(Response.json({ balance: 0, api_key: KEY }));
     const failure = new ProviderTopUpUnresolvedError(A);
     const ensure = vi.spyOn(h.client.getBalanceManager(), "ensureBalance").mockRejectedValue(failure);
-    await expect(h.request()).rejects.toBe(failure);
+    const response = await h.request();
+    await response.finalize?.();
+    expect(response.status).toBe(200);
     expect(ensure).toHaveBeenCalledOnce();
-    expect(h.names()).toEqual([`${A}v1/responses`, `${A}v1/wallet/info`]);
-    expect(h.readyOrigins()).not.toContain(new URL(B).origin);
+    expect(h.names()).toEqual([`${A}v1/responses`, `${A}v1/wallet/info`, `${B}v1/responses`, `${B}v1/wallet/info`]);
+    expect(h.readyOrigins()).toContain(new URL(B).origin);
   });
 
   it("keeps the configured client and the TEE policy in the auto-discovery streaming helper", async () => {
@@ -410,8 +451,54 @@ describe("Enclava client routing on the API-key flow", () => {
     await response.finalize?.();
   });
 
-  it("keeps an unresolved topup authoritative over a fresh bootstrap", async () => {
+  it("can use an ordinary provider in auto mode after an attested failover candidate is blocked", async () => {
+    const ambient = vi.fn(async () => Response.json(PASS));
+    vi.stubGlobal("fetch", ambient);
     const h = harness({ noKeys: true });
+    h.client.setEnclavaMode("auto");
+    const failure = new ProviderTopUpUnresolvedError(B, "req-B", undefined, "dispatched");
+    vi.spyOn(h.client.getBalanceManager(), "assertNoUnresolvedTopUp").mockImplementation(
+      (baseUrl: string) => {
+        if (baseUrl === B) throw failure;
+      }
+    );
+    // A -> B -> OPEN, driven by what was already attempted: the loop asks for
+    // the next best candidate, it does not pass in the candidate that failed.
+    vi.spyOn(h.client.getProviderManager(), "findNextBestProvider").mockImplementation(
+      ((_modelId: string, _current: string, attempted: ReadonlySet<string>) =>
+        !attempted.has(B) ? B : !attempted.has(OPEN) ? OPEN : null) as never
+    );
+    h.wire.mockImplementation(async (input) => {
+      const url = new URL(input instanceof Request ? input.url : input);
+      if (url.pathname === "/v1/wallet/info") return Response.json({ balance: 0, api_key: KEY });
+      // Let A fund itself; only its inference request fails, which is what
+      // starts the failover chain.
+      if (url.pathname === "/v1/wallet/topup") return Response.json({ ok: true });
+      // A's only failure is a spent bootstrap credential: enough to start the
+      // failover chain, with no refund/recovery detour of its own.
+      if (url.origin === new URL(A).origin && url.pathname === "/v1/responses") {
+        return Response.json(
+          { detail: { error: { message: "token already spent", type: "token_already_spent" } } },
+          { status: 409 }
+        );
+      }
+      const response = Response.json(PASS);
+      setAttestationMetadata(response, PROOF);
+      return response;
+    });
+
+    const response = await h.request();
+    await response.finalize?.();
+    expect(response.status).toBe(200);
+    expect(h.readyOrigins()).toContain(new URL(B).origin);
+    expect(h.keys.has(B)).toBe(false);
+    expect(h.keys.has(OPEN)).toBe(true);
+    expect(ambient).toHaveBeenCalledWith(`${OPEN}v1/responses`, expect.anything());
+    expect(h.readyOrigins()).not.toContain(new URL(OPEN).origin);
+  });
+
+  it("does not bootstrap an ordinary provider when required has no eligible fallback", async () => {
+    const h = harness({ noKeys: true, pins: [A] });
     const failure = new ProviderTopUpUnresolvedError(A);
     const check = vi.spyOn(h.client.getBalanceManager(), "assertNoUnresolvedTopUp").mockImplementation(() => { throw failure; });
     await expect(h.request()).rejects.toBe(failure);

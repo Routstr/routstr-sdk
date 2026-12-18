@@ -314,6 +314,30 @@ describe("route-level allowances replace the model aggregate", () => {
     expect(mixed).toBeLessThan(20);
   });
 
+  it("sizes the hold on the pinned route's own limits, not the catalog entry's", async () => {
+    const { parseModelPathsPayload, resolveModelPathSelectors } = await import("../../utils/modelPaths");
+    // A real node's shape: the catalog entry lists 163,840 tokens, all of them
+    // usable as output; the pinned endpoint lists 1,048,576 with 65,536 output.
+    const nodePaths = parseModelPathsPayload({ data: [{ id: "deepseek-v4.1-flash", paths: [{
+      path: SELECTOR,
+      model: { context_length: 1_048_576, max_completion_tokens: 65_536, sats_pricing: {
+        prompt: 0.00028, completion: 0.00042, request: 0.001,
+        max_prompt_cost: 293.6, max_completion_cost: 27.53, max_cost: 302.78 } },
+    }] }] })!;
+    const route = resolveModelPathSelectors(nodePaths, "deepseek-v4.1-flash",
+      [{ url: "https://openrouter.ai/api/v1", endpoint: "deepseek" }])!;
+    const catalog = { ...makeModel(), context_length: 163_840,
+      top_provider: { context_length: 163_840, max_completion_tokens: 163_840 } } as Model;
+    const chat = [{ role: "user", content: "What is the capital of France?" }];
+    const hold = new ProviderManager(createRegistry()).getRequiredSatsForModel(
+      catalog, chat, 4000, { messages: chat, max_tokens: 4000 },
+      route.satsPricing[0]!, route.limits[0]!
+    );
+    // That node gates this request at 1.692 sats on that route.
+    expect(hold).toBeGreaterThanOrEqual(1.692);
+    expect(hold).toBeLessThan(2.5);
+  });
+
   it("parsePathMetadata keeps the full advertised sats_pricing", async () => {
     const { parseModelPathsPayload } = await import("../../utils/modelPaths");
     const payload = {

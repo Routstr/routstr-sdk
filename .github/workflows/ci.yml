@@ -48,6 +48,9 @@ jobs:
       - name: Unit tests
         run: pnpm test:sdk
 
+      - name: Wire tests
+        run: pnpm test:sdk:wire
+
       - name: Integration tests
         run: pnpm test:sdk:integration
 

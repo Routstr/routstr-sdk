@@ -180,13 +180,14 @@ describe("402 topup sizing uses the node's available balance", () => {
 
     await handle402(client);
 
-    // available = 0 → shortfall = 100 → 100 x TOPUP_MARGIN(1.4) = 140.
-    // Deducting `reserved` again would ask for (100 + 500) x 1.4 = 840.
+    // available = 0 → wallet cannot cover the request, so the Cashu probe uses
+    // the minimum needed 100 (not the unclamped 1.4x target). Deducting
+    // `reserved` again would ask for 600.
     expect(topUp).toHaveBeenCalledOnce();
     expect(topUp.mock.calls[0][0]).toMatchObject({
       mintUrl: MINT_URL,
       baseUrl: BASE_URL,
-      amount: 140,
+      amount: 100,
       token: API_KEY,
     });
   });
@@ -204,11 +205,10 @@ describe("402 topup sizing uses the node's available balance", () => {
 
     await handle402(client);
 
-    // available = -6.297 sat → shortfall = 106.297 → deposit 106.297 x 1.4.
-    // The old double subtraction saw -4416.933 available and deposited
-    // ~6324 sat, i.e. the hold (4410 sat) plus the real gap, with margin.
+    // available = -6.297 sat → minimum needed = ceil(100 - (-6.297)) = 107.
+    // The old double subtraction saw -4416.933 available and deposited ~6324 sat.
     const deposited = topUp.mock.calls[0][0].amount as number;
-    expect(deposited).toBeCloseTo(106.297 * 1.4, 4);
+    expect(deposited).toBe(107);
     expect(deposited).toBeLessThan(200);
   });
 

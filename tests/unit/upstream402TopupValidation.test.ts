@@ -177,30 +177,58 @@ describe("RoutstrClient 402 top-up validation", () => {
 
     expect(response.status).toBe(200);
     expect(topUp).toHaveBeenCalledOnce();
-    expect(topUp).toHaveBeenCalledWith({
+    expect(topUp).toHaveBeenCalledWith(expect.objectContaining({
       mode: "off",
       signal: expect.any(AbortSignal),
       mintUrl: MINT_URL,
       baseUrl: BASE_URL,
-      amount: 80 * 1.4,
+      // minimum needed to cover the request: 100 − 20 available = 80
+      amount: 80,
       token: API_KEY,
-    });
+      sizing: expect.objectContaining({ requiredSats: 100, providerKeyAvailableSats: 20 }),
+    }));
     expect(retry).toHaveBeenCalledOnce();
   });
 
-  it("does not retry inference or fail over when a top-up outcome is unresolved", async () => {
-    const { client, providerManager } = createClient("https://next.example.com/");
+  it("fails over instead of surfacing a top-up whose outcome is unresolved", async () => {
+    const NEXT = "https://next.example.com/";
+    const { client, providerManager } = createClient(NEXT);
+    providerManager.recordSuccess = vi.fn();
+    const manager = client.getBalanceManager();
+    vi.spyOn(manager, "getTokenBalance").mockResolvedValue({
+      amount: 20_000, reserved: 0, unit: "msat", apiKey: API_KEY, readSeq: 1,
+    });
+    const error = new ProviderTopUpUnresolvedError(BASE_URL, undefined, undefined, "guard");
+    const deposit = vi.spyOn(manager as any, "_topUpImpl").mockRejectedValue(error);
+    const spend = vi.spyOn(client as any, "_spendToken").mockResolvedValue({
+      token: API_KEY, tokenBalance: 20, tokenBalanceUnit: "sat", selectedMintUrl: MINT_URL,
+    });
+    const retry = vi
+      .spyOn(client as any, "_makeRequest")
+      .mockResolvedValue(new Response("ok", { status: 200 }));
+    vi.spyOn(client as any, "_handlePostResponseBalanceUpdate").mockResolvedValue(0);
+
+    const response = await handle402(client, localInsufficientBalanceBody);
+
+    // The deposit may be in flight, so this node is done for the request — but
+    // its ledger row does not condemn the caller's request.
+    expect(response.status).toBe(200);
+    expect(deposit).toHaveBeenCalledOnce();
+    expect(providerManager.markFailed).toHaveBeenCalledWith(BASE_URL, error.name);
+    expect(spend).toHaveBeenCalledWith(expect.objectContaining({ baseUrl: NEXT }));
+    expect(retry).toHaveBeenCalledWith(expect.objectContaining({ baseUrl: NEXT }));
+  });
+
+  it("surfaces an unresolved top-up when no other provider is fundable", async () => {
+    const { client } = createClient(null);
     const manager = client.getBalanceManager();
     vi.spyOn(manager, "getTokenBalance").mockResolvedValue({
       amount: 20_000, reserved: 0, unit: "msat", apiKey: API_KEY, readSeq: 1,
     });
     const error = new ProviderTopUpUnresolvedError(BASE_URL);
-    const deposit = vi.spyOn(manager as any, "_topUpImpl").mockRejectedValue(error);
-    const retry = vi.spyOn(client as any, "_makeRequest");
+    vi.spyOn(manager as any, "_topUpImpl").mockRejectedValue(error);
+
     await expect(handle402(client, localInsufficientBalanceBody)).rejects.toBe(error);
-    expect(deposit).toHaveBeenCalledOnce();
-    expect(retry).not.toHaveBeenCalled();
-    expect(providerManager.findNextBestProvider).not.toHaveBeenCalled();
   });
 
   const structuredDetails = {
@@ -223,7 +251,7 @@ describe("RoutstrClient 402 top-up validation", () => {
     });
     vi.spyOn(client as any, "_makeRequest").mockResolvedValue(Response.json({}));
     await handle402(client, JSON.stringify({ error: structuredError }));
-    expect(topUp).toHaveBeenCalledWith(expect.objectContaining({ amount: (28.989 - 21) * 1.4 }));
+    expect(topUp).toHaveBeenCalledWith(expect.objectContaining({ amount: 8 }));
   });
 
   it("retains fresh balance validation rather than trusting stale 402 available_msats", async () => {
@@ -236,6 +264,23 @@ describe("RoutstrClient 402 top-up validation", () => {
     await handle402(client, JSON.stringify({ error: structuredError }));
     expect(topUp).not.toHaveBeenCalled();
     expect(retry).toHaveBeenCalledOnce();
+  });
+
+  it("retains throttled wallet amounts and node pricing after failover exhaustion", async () => {
+    const { client } = createClient();
+    const manager = client.getBalanceManager();
+    vi.spyOn(manager, "getTokenBalance").mockResolvedValue({
+      amount: 0, reserved: 0, unit: "msat", apiKey: API_KEY,
+    });
+    vi.spyOn(manager as any, "_topUpImpl").mockResolvedValue({
+      success: false, message: "Mint is throttled", fundingUnavailable: "rate-limited-mint",
+      required: 41, available: 500, maxMintBalance: 300, maxMintUrl: "https://mint.example",
+    });
+    await expect(handle402(client, JSON.stringify({ error: structuredError }))).rejects.toMatchObject({
+      name: "InsufficientBalanceError", fundingUnavailable: "rate-limited-mint",
+      required: 41, available: 500, maxMintBalance: 300, maxMintUrl: "https://mint.example",
+      parsedError: { pricing: structuredDetails.pricing },
+    });
   });
 
   it("maps structured top-up shortfalls to sats and exposes pricing after failover exhaustion", async () => {
@@ -280,14 +325,14 @@ describe("RoutstrClient 402 top-up validation", () => {
       0
     );
 
-    expect(topUp).toHaveBeenCalledWith({
+    expect(topUp).toHaveBeenCalledWith(expect.objectContaining({
       mode: "off",
       signal: expect.any(AbortSignal),
       mintUrl: MINT_URL,
       baseUrl: BASE_URL,
       amount: 7,
       token: API_KEY,
-    });
+    }));
   });
 
   it("does not top up a passed-through upstream-provider 402", async () => {

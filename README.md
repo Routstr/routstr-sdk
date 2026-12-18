@@ -101,8 +101,10 @@ after its last request calls `closeConfidentialConnections()` (from
 ## Enclava routing modes (Node.js and Bun)
 
 Enclava is configured on `RoutstrClient`, not on individual requests. The host
-chooses the mode and supplies the trusted provider pins: origin, listing
-coordinate, release signer and image repository. The Routstr team signs the image
+chooses the mode. A node's identity is the `38421` listing it signs, so there is
+nothing per-origin to configure: the release signer is the SDK's own Routstr
+pubkey, the signed `8428` names its own image repository, and the listing's
+coordinate is derived from the event itself. The Routstr team signs the image
 and its platform profile once in a **v2 kind `8428`**; every node operator can
 reference that event. Each node operator signs the org ID, app ID and keyring
 fingerprint it claims for its own origin. The SDK supplies the global security
@@ -118,30 +120,36 @@ copy of any team-authored policy file, by design rather than by regression.
 
 | Mode | Eligible origins | Enclava attestation |
 | --- | --- | --- |
-| `off` | All otherwise eligible origins | None, even if an origin is pinned |
-| `auto` | All otherwise eligible origins, with no ranking preference for pins | Required when the selected origin is pinned |
-| `required` | Pinned origins only, including for forced routing and failover | Required |
-| `exclude` | Unpinned origins only, including for forced routing and failover | None; only host-configured pins count, not provider claims |
+| `off` | All otherwise eligible origins | None |
+| `auto` | All otherwise eligible origins | Required when the selected origin publishes an enclave claim; a node without one routes normally |
+| `required` | Origins that publish an enclave claim, including for forced routing and failover | Required, and the live proof is the admission decision |
 
 Omitting `enclava` defaults to `off`. A transport without an explicit mode
-selects `auto`; an empty options object warns and defaults to `off`. Without
-pins, `auto` has nothing to attest and `exclude` has nothing to exclude; the
-client warns once for each such mode. `required` needs a transport at
-construction and when switching modes; an empty pin set cannot route in
-`required`. `off` retains configured trust for a later switch but does not
-use the transport for provider requests.
+selects `auto`; an empty options object warns and defaults to `off`. `required`
+needs a transport at construction and when switching modes. `off` retains the
+transport for a later switch but does not use it for provider requests.
+
+`required` means "prove it", not "someone reviewed it": a signed claim is enough
+to become a candidate, and the appraisal decides. No review label, manual enable
+or pin is needed. A negative review label, an explicit manual disable, a
+withdrawn listing or a failed proof still refuse the node. `auto` keeps the
+review gate, so nothing starts appraising nodes nobody vetted.
+**`exclude` has been removed**: node identity no longer comes from a host pin
+list, so "unpinned nodes only" no longer names a set. Passing it is an error.
 
 Use `client.getEnclavaMode()` to read the mode and `client.setEnclavaMode(mode)`
 to switch it without network I/O. An operation keeps the mode it starts with
 through dispatch, failover, and any top-ups it has already queued. A switch
-only affects new operations. `client.isEnclavaPinned(baseUrl)` reports a pin
-regardless of mode, not whether the provider is currently eligible or whether
-its appraisal passed.
+only affects later operations. `client.isEnclavaPinned(baseUrl)` reports whether
+this transport covers the origin — it publishes an enclave claim, or is named in
+an explicit pin list — not whether its appraisal passed. The name predates the
+removal of provider pins; a `required` refusal for an uncovered origin carries
+reason `no-enclave-claim` (there is no pin list left to check).
 
 Mode governs routing, not whether money can be recovered. For example, a
-`required` client can still refund existing balances at unpinned origins over
-an unattested connection. Pinned wallet operations are attested in `auto` and
-`required`; `off` and `exclude` do not attest. An eligible provider may still
+`required` client can still refund existing balances at origins that publish no
+claim, over an unattested connection. Operations at a claiming origin are
+attested in `auto` and `required`; `off` does not attest. An eligible provider may still
 need a bootstrap deposit or top-up; use an isolated wallet for tests.
 
 ### Load trust and configure a shared client
@@ -153,46 +161,34 @@ Import the transport and trust APIs from `@routstr/sdk/node` or
 (verified on Bun 1.4) provide it; the transport is not available in browsers,
 Deno, or workers. Browsers cannot inspect the TLS peer key.
 
-1. Pin the canonical HTTPS origin (no path or trailing slash), the full
-   `38421:<hex node pubkey>:<d>` coordinate, the kind `8428` release signer's
-   hex pubkey and the GHCR image repository. The listing does not name a
-   release; the client resolves one from the attested image digest and SNP measurement. Remove `policyPath` and
-   `policySha256`: no local policy file is needed or accepted. Configure the trusted review
-   signer on the shared manager if not using the default. An enabled review
-   must match the pinned node's pubkey; another node's review at that URL is
-   not enough. An explicit manual enable (`setManuallyEnabledProviders`) is the
-   operator's own trust decision and can stand in for a missing or disabled
-   review label; a later negative review still blocks.
-2. `{ pins }` uses the bundled v0.1.22 verifier.
-   To use an independently approved custom verifier instead, supply `verifier: { jsPath, jsSha256, wasmPath, wasmSha256 }`.
-   `validateEnclavaTrustSpec` validates configuration without I/O;
-   `loadEnclavaTrust` checks those files and returns transport pins. Paths
-   starting with `~/` resolve from the home directory; other relative paths
-   resolve from `process.cwd()`.
-3. Bootstrap providers and fetch models normally. Trust pins are **not** a
-   provider registry. Use the **same** `ModelManager` and discovery adapter for
-   the transport and the routing helpers. Prime the signed identities before
-   routing and inspect each result. Prime again on discovery refresh; pass
-   `true` to force a refresh. Request-time identity checks use loaded discovery
-   state, not relays. Priming signed listings and reviews is **not** TLS appraisal.
-   Forcing a provider does not create a failover pool.
+1. Configure the discovery relays and the trusted review signer on the shared
+   manager if not using the defaults. Nothing else: the `38421` the node signs is
+   its identity, the listing supplies its own coordinate, and the signed `8428`
+   release names its own image and digest. `coordinate`, per-pin
+   `releasePubkey`, `imageRepository`, `policyPath` and `policySha256` are
+   refused by name rather than ignored.
+2. The bundled verifier is the only one: a node's trust root is the SDK build,
+   not a host-supplied file. Passing a pin list is optional and narrows transport
+   budgets only (`origin`, `ttlMs`, `timeoutMs`, `proofTimeoutMs`, `failureTtlMs`,
+   `ca`); omitting it covers every origin that publishes a claim. Use the
+   transport-level `ca` for a loopback or private enclave that has no public
+   chain.
+3. Bootstrap providers and fetch models normally. Pins are **not** a provider
+   registry. Use the **same** `ModelManager` and discovery adapter for the
+   transport and the routing helpers. Prime signed identities before routing if
+   you want the first request not to wait, and inspect each result. Request-time
+   identity checks use loaded discovery state, not relays. Priming signed
+   listings and reviews is **not** TLS appraisal. Forcing a provider does not
+   create a failover pool.
 
 ```ts
-import {
-  ModelManager,
-  RoutstrClient,
-  createEnclavaTransport,
-  loadEnclavaTrust,
-  validateEnclavaTrustSpec,
-} from "@routstr/sdk/node";
+import { ModelManager, RoutstrClient, createEnclavaTransport } from "@routstr/sdk/node";
 
-// approvedTrustSpec, discoveryAdapter, walletAdapter, and storageAdapter
-// are supplied by the host.
-const pins = await loadEnclavaTrust(validateEnclavaTrustSpec(approvedTrustSpec));
+// discoveryAdapter, walletAdapter, and storageAdapter are supplied by the host.
 const modelManager = new ModelManager(discoveryAdapter);
 const providers = await modelManager.bootstrapProviders(false);
 await modelManager.fetchModels(providers);
-const transport = createEnclavaTransport({ pins, modelManager, discoveryAdapter });
+const transport = createEnclavaTransport({ modelManager, discoveryAdapter });
 const client = new RoutstrClient(walletAdapter, storageAdapter, discoveryAdapter, "min", "apikeys", {
   enclava: { mode: "required", transport },
 });
@@ -205,6 +201,11 @@ for (const [origin, result] of await client.primeEnclavaProviders()) {
 The [typed Node example](examples/enclava-node.ts) also shows how to prepare
 this client. Importing it does not contact a provider or spend funds.
 
+**Migrating to 0.6.3:** `exclude` is gone, `pins` is optional, and a pin no
+longer carries `coordinate`, `releasePubkey`, `imageRepository`, `policyPath` or
+`policySha256`. Those fields are refused by name. `EnclavaNotEligibleReason` no
+longer includes `pinned-excluded`.
+
 **Migrating to 0.6.0:** There is no shim for `NodeRoutstrClient` or
 `teeRequired`. Replace the subclass with a `RoutstrClient` using an injected
 transport, and choose `required` on the client instead of adding a flag to
@@ -215,8 +216,8 @@ an origin selection or eligibility problem, not a failed TLS appraisal.
 
 ### What attestation protects
 
-In `auto` and `required`, a pinned origin requires a `PASS` bound to the TLS
-peer's SPKI before writing inference (including streaming) or `/v1/wallet/info`,
+In `auto` and `required`, an origin that publishes an enclave claim requires a
+`PASS` bound to the TLS peer's SPKI before writing inference (including streaming) or `/v1/wallet/info`,
 `/v1/wallet/topup`, or `/v1/wallet/refund` requests. The sensitive request is
 sent on that same socket. Sensitive provider calls do not follow redirects,
 including when the initial provider is unpinned: a redirect must never
@@ -233,9 +234,11 @@ response metadata records the cached appraisal's `bundle_sha256` and
 re-resolved from the store before every write on both paths, so a release that
 expires, is withdrawn or is superseded inside the window still refuses the
 write. `failureTtlMs` (default 5 s, `0` disables) backs off a rejected or
-inconclusive verdict without fetching again; proof-fetch and HTTP 429 failures
-are never cached that way. Proof-endpoint 429s are retried with bounded
-backoff. A synchronous WASM appraisal can block the Node event loop even when
+inconclusive verdict without fetching again. A separate hold applies only when
+a fresh proof is needed: 10 s for connection failures, 15 s for timeouts or
+HTTP 408/5xx. After bounded retries, a 429 honors `Retry-After` (1–60 s,
+default 15 s). The hold is per origin within a transport, shared across modes.
+It neither marks the provider down nor permits unverified inference. A synchronous WASM appraisal can block the Node event loop even when
 over budget.
 
 **Residual risk of the reuse window.** Within `ttlMs`, a deployment that changes
@@ -357,7 +360,7 @@ a release: the client resolves one from the image digest and SNP measurement in 
 The legacy four-element tag (with a release id) is refused. Exactly one node
 tuple per selected origin; no extra tuple elements. Use the canonical HTTPS origin, lowercase hyphenated org/app UUIDs, and the 64-character lowercase hex SHA-256 fingerprint of the canonical org keyring (not the Nostr signing pubkey). The operator obtains those values from its own Enclava deployment. A tuple for another origin cannot be borrowed. The SDK never fills absent values from the proof. No `deploy_id` is required.
 
-**Migration.** CI prepares the v2 event using approved platform facts and the build's actual provenance. The Routstr team signs **once per image/profile, not once per node**. Each operator publishes its own `enclava-node-v1` tuple, not a release ID, digest or publisher key; no listing change is needed for a new team signature. Priming pages the pinned signer's kind-`8428` events so request-time resolution is store-only. Older four-field v1 releases and listings without the tuple fail closed. Replacing the deployment under the same app/keyring and release needs no signature change. If the org/app/keyring changes, the operator updates its listing without requesting a new team signature.
+**Migration.** CI prepares the v2 event using approved platform facts and the build's actual provenance. The Routstr team signs **once per image/profile, not once per node**. Each operator publishes its own `enclava-node-v1` tuple, not a release ID, digest or publisher key; no listing change is needed for a new team signature. Priming pages the release signer's kind-`8428` events so request-time resolution is store-only. Older four-field v1 releases and listings without the tuple fail closed. Replacing the deployment under the same app/keyring and release needs no signature change. If the org/app/keyring changes, the operator updates its listing without requesting a new team signature.
 
 **Release discovery bounds.** Each prime scans each relay independently in pages
 of 50. Page boundaries include the oldest second already read; when that second
@@ -366,14 +369,14 @@ Each relay has a budget of 24 pages and 10 seconds per prime. A partial scan
 retains verified records and is retried from the newest page on the next prime.
 A budget limit, saturated timestamp or relay withholding history can still leave
 an older approval undiscovered. Request-time selection checks all stored releases
-from the pinned signer without a 50-record cutoff and fails closed on a miss.
+from the release signer without a 50-record cutoff and fails closed on a miss.
 
 **Verification.** The bundled v0.1.22 verifier checks the org/app identity and verifies descriptor signatures under the **operator-listed keyring**. Independently, the **team-approved platform signer**, image digest, platform facts, and the SDK’s mandatory checks still have to match. A node cannot authorize a different image, sidecar or platform signer by putting it in a listing. One archived production capture passed all 27 WASM checks when replayed at its capture time. Two-node and transport tests use synthetic signed events; this is not a live attestation of either node.
 
 **Release selection.** Before sending a sensitive request, read the image digest
 from `workload_artifacts_json.descriptor_payload.image_digest` and the 48-byte
 launch measurement from the binary `snp_report`. These are **unverified lookup
-hints**, not trusted expectations. Among the pinned signer's stored, non-expired
+hints**, not trusted expectations. Among the release signer's stored, non-expired
 approvals for that repository and **both** values, select the newest (lowest
 event ID breaks a tie). Two measurements for the same image can have distinct
 approvals. No match means no write; resolution itself never contacts relays.
@@ -385,14 +388,27 @@ and peer key within `ttlMs` (see "What attestation protects"); proof-only caller
 passing their own bundle always appraise it.
 
 **Readiness.** `checkEnclavaPinListing` (formerly `checkEnclavaPinIdentity`)
-checks only that a review-admitted signed listing with a valid
-`enclava-node-v1` claim is stored for the origin and coordinate. It cannot
+checks only that a policy-admitted signed listing with a valid
+`enclava-node-v1` claim is stored for the origin (its coordinate is derived from
+the event). Pass `"attested"` as the third argument to apply the `required`
+policy, where a valid claim is enough and the live proof decides. It cannot
 verify a release, because the digest is only known at request time, and it
 performs no I/O, no expiry check and no appraisal. Release expiry is enforced
 when the release is resolved for a request and again immediately before the paid
 write. `policy_sha256` hashes the exact **effective** policy bytes (including
 the lossless u64 mask), not the `8428` content. Retain the listing, release and
 SDK version to reproduce it.
+
+**Cold priming.** A transport with no pin list primes an origin once, on its
+first request, and remembers that it did. Readiness no longer infers "priming
+ran" from the presence of *any* kind-`8428`: only an unexpired
+`routstr.enclava-image-release.v2` can authorize a proof, so a store holding
+just a legacy v1 record primes again instead of skipping the fetch that would
+obtain v2. When nothing the release signer published could authorize a proof,
+readiness fails with code `ENCLAVA_RELEASE_UNAUTHORIZABLE`; a valid release that
+merely names a different image or measurement fails at resolution with
+`ENCLAVA_RELEASE_NOT_FOUND`. The two are deliberately distinguishable: one is
+about the evidence the client holds, the other about the image the node runs.
 
 ## Exponential model cooldowns
 
@@ -489,6 +505,27 @@ projection and queries the newly configured author.
 `getModelIdMappingsEvent`, and `setModelIdMappingsEvent`. Persist the signed event
 and retain the parsed projection for synchronous routing. Missing methods produce
 an explicit initialization error rather than silently retaining static mappings.
+
+### Curated image-model recommendations
+
+Image models are recommended (not restricted) by a signed kind `38423` event
+with the `d` tag `routstr-image-models`, published by
+`routstrImageModelsPubkey` (default: routstr's image curation key):
+
+```json
+{"models":["best-image-model","cheaper-image-model"],"groups":[{"name":"Best","models":["best-image-model"]}]}
+```
+
+`fetchImageModelCuration()` returns the newest accepted snapshot as
+`{ models, groups }` in the published order — best first — and caches it for
+`cacheTTL`. `models` is the ranking; `groups` only labels those ids for display.
+Malformed content or an unknown author is ignored and the last good snapshot is
+kept (an empty list on a fresh install). `refreshNostrEvents()` fetches this
+address alongside the other discovery kinds. The four optional
+`DiscoveryAdapter` methods (`get/setImageModelCuration`,
+`get/setImageModelCurationLastUpdate`) persist the snapshot; without them the
+event store still serves it within the query TTL. Nothing here limits routing:
+every image model a provider advertises stays requestable.
 
 ### Nostr model-path policy snapshots
 
@@ -655,3 +692,107 @@ before depositing. Upstream-provider 402s and spending-limit errors do not autho
 top-ups. `toInsufficientBalanceError(parsed)` converts complete local balances into
 the existing error's **satoshi** units; `error.parsedError` retains millisatoshi
 amounts, pricing, and request context. Retry and provider-failover limits are unchanged.
+
+### Explicit Lightning provider payments
+
+`LightningPayments` is exported from the root and wallet entrypoints. It does not
+pay invoices by itself; automatic funding is described below:
+
+```ts
+const lightning = new LightningPayments();
+const invoice = await lightning.createInvoice({
+  baseUrl: providerUrl, amountSats: 100, purpose: "topup", apiKey: "sk-...",
+});
+// Persist invoice.invoice_id and invoice.bolt11 securely BEFORE external payment.
+const status = await lightning.getInvoiceStatus(providerUrl, invoice.invoice_id);
+if (status.status === "paid") {
+  await lightning.acceptPaidInvoice(providerUrl, status, storageAdapter);
+}
+const refund = await lightning.refundToLightning(providerUrl, "sk-...", "alice@example.com");
+```
+
+Use `purpose: "create"` without an API key for first-time funding. `createInvoice`
+checks that both the provider response and the encoded BOLT11 specify the exact
+requested amount. Use `recoverInvoice(providerUrl, bolt11)` to recover a lost
+status response. Status and recovery credentials can reveal the new API key;
+treat them as secrets. A paid top-up status has `api_key: null` (the caller
+already holds the key), so
+`getInvoiceStatus` / `recoverInvoice` accept a missing key and top-up settlement
+refreshes the stored key with `refreshKeyBalance`; `acceptPaidInvoice` still
+requires a canonical key for a paid create invoice.
+`acceptPaidInvoice` refuses to overwrite a different local provider key and
+refreshes the actual millisat balance instead of adding invoice value locally.
+`refreshKeyBalance` refreshes an existing key after a confirmed payout.
+
+These operations require canonical `sk-` keys (not Cashu bootstrap tokens) for
+top-up/refund and do not retry mutating requests or follow redirects. Unsupported
+v2 endpoints fail explicitly. Persist pending operations in the application and
+coordinate with active requests/refunds/top-ups. An ambiguous payout must remain
+recoverable; do not delete the credential or assume a timeout means funds did not
+move. Refund results preserve provider claim IDs/statuses; `LightningPaymentError`
+preserves the HTTP status and structured detail for reconciliation. The returned
+refund amount is gross debited balance, not necessarily net Lightning proceeds.
+
+A `WalletAdapter` may also implement the optional `sendBolt11(invoice,
+options?)` to pay a BOLT11 as a Cashu melt (NUT-05) from its active mint. It is
+how a provider key can be funded over Lightning when no Cashu token reaches the
+node; the SDK automatic funding paths use it when Cashu funding reports
+`fundingUnavailable`, and an adapter without Lightning capability simply leaves
+it out. One call is one attempt: a melt needs inputs
+covering the invoice amount plus the mint's NUT-05 fee reserve plus input fees,
+so the wallet needs more than the invoice, and `options.maxFee` refuses a quote
+whose reserve is higher before anything is melted. If `options.expectedAmountSats`
+is provided, the adapter must refuse a prepared quote whose amount, converted
+to sats, differs from that authorized amount.
+
+A melt is settled when the mint reports the quote `PAID`, so `state: "paid"`
+carries the `mintUrl`, `quoteId`, `amount` and `unit` the payment is reconciled
+by, plus the effective `feePaid` and any NUT-08 change. A preimage is included
+when the mint supplies one; many do not, and its absence is not evidence that
+the payment failed. `state: "pending"` means a `PENDING` quote or an unknown
+outcome (including unconfirmed release of reserved proofs): confirm with
+`getInvoiceStatus` or `recoverInvoice` and never re-pay.
+`state: "failed"` means the quote ended `UNPAID` and the wallet reclaimed the
+proofs, so another mint or funding path is safe.
+
+`LightningFunding` is the coordinator that combines those pieces: it creates a
+provider invoice (`purpose: "create"` or `"topup"`), pays it once through
+`walletAdapter.sendBolt11` from the active mint when it can cover the amount
+plus the fee reserve, otherwise from the next funded mint in descending balance
+order (a pre-melt adapter refusal or definitive failed melt tries the next
+mint with a fresh invoice; a pending melt never retries), confirms settlement
+with the provider, and stores the new key (`create`) or refreshes the existing
+key's balance (`topup`). Automatic funding sizes its deposit proportionally:
+the total provider-key target is capped at 3× the request price, aims for 20%
+of the chosen mint's spendable balance after an amount-scaled Lightning fee
+reserve (used as the `sendBolt11` cap), and still honours the request minimum
+and the 7-sat node minimum. Before marking or dispatching a melt, it rechecks the
+BOLT11 against the authorized amount and passes that amount as
+`expectedAmountSats`. Each new payment uses an invoice created for that request,
+even if an earlier request authorized the same amount. An abort before dispatch
+or a definitive pre-melt refusal leaves no invoice to retry. Stored records are
+for recovery only: the coordinator checks legacy records with the provider,
+discards unpaid, never-dispatched invoices and reconciles paid or settling ones
+even past local expiry. An inconclusive lookup blocks a new Lightning payment.
+Recovery records live in the SDK
+store (`SDK_STORAGE_KEYS.LIGHTNING_INVOICES`, bound to `StorageAdapter`'s optional
+`getLightningInvoices` / `addLightningInvoice` / `updateLightningInvoice` /
+`removeLightningInvoice` methods), and `paymentPendingAt` is persisted before a
+melt is dispatched so an unresolved payment is never re-paid. `fund()` returns
+`funded`, `pending` (same invoice, confirm later, never re-pay), `failed` or
+`unavailable`; a paid create invoice never overwrites a different stored key.
+Concurrent `fund()` calls for the same `(baseUrl, purpose)` on one coordinator
+share an in-flight run; separate coordinator instances need call-site
+serialization. `create` refuses with `unavailable("key-already-stored")` if a
+provider key is already stored instead of paying for a key it cannot accept,
+and top-up refuses a key with an unresolved refund (`unavailable("refund-pending")`).
+Top-up invoices are bound to the key they credit; a fresh record for a replaced
+key is dropped, and a dispatched melt is never re-paid and is retired only when
+the provider reports an authoritative terminal unpaid status. Results embed the
+provider `invoice` (`bolt11`, `payment_hash`), so treat them as secrets. It is
+exported from the wallet and root entrypoints and used automatically by
+`BalanceManager` (top-ups) and `RoutstrClient` (creates). A throttled node or an
+open/pending Lightning invoice blocks provider failover, and open pending
+invoices are reconciled before new Cashu funding. Both paths route Lightning HTTP
+through the same `providerFetch(baseUrl, mode)` transport as wallet/inference
+traffic, and `sendBolt11` is serialized with other wallet sends.

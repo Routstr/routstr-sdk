@@ -1,6 +1,6 @@
 {
   "name": "@routstr/sdk",
-  "version": "0.6.1",
+  "version": "0.6.3",
   "description": "Framework-agnostic SDK for Routstr API interactions",
   "main": "./dist/index.js",
   "module": "./dist/index.mjs",
@@ -74,6 +74,7 @@
     "typecheck": "tsc --noEmit",
     "test:sdk": "vitest run tests/unit",
     "test:sdk:unit": "vitest run tests/unit",
+    "test:sdk:wire": "vitest run tests/wire",
     "test:sdk:integration": "vitest run tests/integration",
     "test:sdk:bun": "bun test tests/bun"
   },
@@ -88,6 +89,7 @@
     "@peculiar/asn1-schema": "^2.3.13",
     "@peculiar/asn1-x509": "^2.10.0",
     "@peculiar/x509": "^1.12.3",
+    "@scure/base": "^2.4.0",
     "applesauce-core": "^5.1.0",
     "applesauce-relay": "^5.1.0",
     "applesauce-sqlite": "^6.0.0",
@@ -105,6 +107,7 @@
     "@types/node": "^22.0.0",
     "fake-indexeddb": "^6.2.6",
     "joycon": "^3.1.1",
+    "msw": "^3.0.3",
     "tsup": "^8.5.1",
     "typescript": "^5.0.0",
     "vitest": "^4.1.9"

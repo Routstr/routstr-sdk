@@ -518,35 +518,30 @@ describe("handing a token over from the wallet", () => {
     expect(c.storage.getXcashuTokensForBaseUrl(PROVIDER)).toEqual([]);
   });
 
-  it("drops the losing handover copy when two requests create a key at once", async () => {
+  it("serializes concurrent key creation without spending a losing token", async () => {
     const { control, driver } = controlledDriver(SDK_STORAGE_KEYS.XCASHU_TOKENS);
     control.release();
     const c = await client(driver);
-    // Sends from one wallet never overlap, so hold the first one until the
-    // second request has also asked for a token.
     const manager = c.routstr.getBalanceManager();
-    const createProviderToken = manager.createProviderToken.bind(manager);
-    let asks = 0;
-    let bothAsked!: () => void;
-    const bothAsking = new Promise<void>((resolve) => (bothAsked = resolve));
-    vi.spyOn(manager, "createProviderToken").mockImplementation((options) => {
-      if (++asks === 2) bothAsked();
-      return createProviderToken(options);
-    });
-    let sends = 0;
+    const queued = vi.spyOn(manager, "settleProviderFunding");
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
     c.wallet.sendToken.mockImplementation(async (_mint, _amount, _pubkey, persistToken) => {
-      const token = `cashuB_race_${++sends}`;
-      await bothAsking;
-      await persistToken?.(token);
-      return token;
+      await held;
+      await persistToken?.(TOKEN);
+      return TOKEN;
     });
     vi.stubGlobal("fetch", vi.fn(async () => Response.json({ choices: [] })));
-
-    await Promise.all([c.request(), c.request()]);
-
-    const winner = c.storage.getApiKey(PROVIDER)?.key;
-    expect(c.wallet.receiveToken).toHaveBeenCalledOnce();
-    expect(c.wallet.receiveToken.mock.calls[0][0]).not.toBe(winner);
+    const requests = Promise.all([c.request(), c.request()]);
+    try {
+      await vi.waitFor(() => expect(queued).toHaveBeenCalledTimes(2));
+    } finally {
+      release();
+    }
+    await requests;
+    expect(c.wallet.sendToken).toHaveBeenCalledOnce();
+    expect(c.wallet.receiveToken).not.toHaveBeenCalled();
+    expect(c.storage.getApiKey(PROVIDER)?.key).toBe(TOKEN);
     expect(c.storage.getXcashuTokensForBaseUrl(PROVIDER)).toEqual([]);
   });
 

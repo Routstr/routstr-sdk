@@ -9,6 +9,57 @@ import type { DiscoveryAdapter } from "../discovery/interfaces";
 export { ProviderInfo };
 
 /**
+ * Outcome of a BOLT11 melt (NUT-05). Settlement is the quote's `PAID` state,
+ * not the preimage: NUT-05 makes `payment_preimage` nullable, so an absent
+ * preimage is a missing receipt, not evidence the invoice went unpaid.
+ * `pending` covers a `PENDING` quote or an unresolved outcome, including
+ * unconfirmed release of reserved proofs. Do not treat it as success or retry.
+ */
+export type Bolt11PaymentResult =
+  | {
+      /** The mint reported the quote `PAID`. Settled; never re-pay. */
+      state: "paid";
+      /** The mint actually charged, even when the call did not pin one. */
+      mintUrl: string;
+      /** NUT-05 melt quote id. */
+      quoteId: string;
+      /** Melted amount, in `unit`. */
+      amount: number;
+      /** Unit of `amount`, `feePaid` and `changeAmount`. */
+      unit: "sat" | "msat";
+      /** Effective fee in `unit`: inputs spent minus amount minus change. */
+      feePaid?: number;
+      /** NUT-08 change returned, in `unit`. */
+      changeAmount?: number;
+      /** Payment preimage when the mint supplies one; absence is not failure. */
+      preimage?: string;
+      /** Wallet-side operation id, for polling. */
+      operationId?: string;
+    }
+  | {
+      /** Quote `PENDING` or outcome unresolved. */
+      state: "pending";
+      /** The mint handling the payment attempt. */
+      mintUrl: string;
+      /** Melt quote id, if one arrived before the response was lost. */
+      quoteId?: string;
+      /** Wallet-side operation id, for polling. */
+      operationId?: string;
+    }
+  | {
+      /** Quote ended `UNPAID` and proofs were reclaimed; no sats moved. */
+      state: "failed";
+      /** The mint that refused or expired the quote. */
+      mintUrl?: string;
+      /** Melt quote id, when one was created. */
+      quoteId?: string;
+      /** Wallet-side operation id, for logs. */
+      operationId?: string;
+      /** Mint- or wallet-reported reason, for logs. */
+      reason?: string;
+    };
+
+/**
  * WalletAdapter - Abstracts wallet operations (NIP-60 or legacy)
  * The React app implements this using its hooks
  */
@@ -52,6 +103,45 @@ export interface WalletAdapter {
     unit: "sat" | "msat";
     message?: string;
   }>;
+
+  /**
+   * Decode the token with the wallet's keysets and check each proof with the mint (NUT-07).
+   * Return only the secrets the mint reports as SPENT. Throw if the check fails
+   * or the response is incomplete; an empty set means no proofs were reported spent.
+   */
+  checkTokenProofsSpent?(
+    mintUrl: string,
+    token: string,
+  ): Promise<ReadonlySet<string>>;
+
+  /**
+   * Pay a BOLT11 invoice from this wallet's mint as a Cashu melt (NUT-05).
+   * Funds a provider key over Lightning; not used for ordinary spending.
+   *
+   * One attempt: no retries, no automatic top-up. Cost is at least the invoice
+   * amount plus `fee_reserve` plus input fees; NUT-08 change returns the unused
+   * reserve, so report the effective fee as `feePaid` in the quote's unit.
+   * `maxFee` refuses a quote whose reserve exceeds it, before anything melts.
+   * If `expectedAmountSats` is set, refuse a prepared quote whose actual
+   * amount (converted to sats) differs, before executing the melt.
+   *
+   * Melt from `options.mintUrl` or `getActiveMintUrl()`, and throw
+   * `"No trusted mint available for Lightning payment"` when neither exists.
+   * The invoice's own mint is irrelevant: the node may settle from any of its
+   * mints or its own Lightning node.
+   *
+   * Return `paid` when the mint reports the quote `PAID` (`preimage` only when
+   * supplied), `pending` for a `PENDING` quote or unknown outcome, and
+   * `failed` when the quote ends `UNPAID` and the proofs are reclaimed. Throw
+   * only for pre-execution refusals with no unresolved proof reservations;
+   * if release of reserved proofs is unconfirmed, return `pending` instead.
+   *
+   * Optional: absence means Lightning funding is unavailable to this adapter.
+   */
+  sendBolt11?(
+    invoice: string,
+    options?: { mintUrl?: string; maxFee?: number; expectedAmountSats?: number },
+  ): Promise<Bolt11PaymentResult>;
 }
 
 /**
@@ -106,6 +196,27 @@ export interface XCashuTokenEntry {
   topUpState?: TopUpRecoveryState;
   /** @deprecated Compatibility for old persisted rows and storage adapters. */
   topUpPending?: true;
+}
+
+/** Recovery only. Never dispatch a payment from a stored invoice, even without a marker. */
+export interface LightningInvoiceEntry {
+  baseUrl: string;
+  purpose: "create" | "topup";
+  invoiceId: string;
+  bolt11: string;
+  amountSats: number;
+  paymentHash: string;
+  /** Provider invoice expiry, unix seconds (the provider's `expires_at`). */
+  expiresAt: number;
+  /** Local creation time, milliseconds (`Date.now()`). */
+  createdAt: number;
+  /** Set before dispatch or when a legacy invoice is found paid or settling. */
+  paymentPendingAt?: number;
+  /** SHA-256 hex of the canonical `sk-` key a `topup` invoice credits.
+   *  Absent for `create` invoices and legacy records. */
+  targetKeyFingerprint?: string;
+  quoteId?: string;
+  operationId?: string;
 }
 
 export interface RecoveryCredential {
@@ -241,6 +352,27 @@ export interface StorageAdapter {
 
   /** Update try count for a specific token */
   updateXcashuTokenTryCount(token: string, tryCount: number): void;
+
+  // ========== Lightning Funding Invoices (multiple per baseUrl) ==========
+
+  /** Get all stored Lightning funding invoice records grouped by provider. */
+  getLightningInvoices?(): Record<string, LightningInvoiceEntry[]>;
+
+  /** Get Lightning funding invoice records for a provider. */
+  getLightningInvoicesForBaseUrl?(baseUrl: string): LightningInvoiceEntry[];
+
+  /** Add an invoice record, upserting by `invoiceId` for the same provider. */
+  addLightningInvoice?(baseUrl: string, entry: LightningInvoiceEntry): void;
+
+  /** Patch a recovery record, e.g. to attach `quoteId` / `operationId` after dispatch. */
+  updateLightningInvoice?(
+    baseUrl: string,
+    invoiceId: string,
+    patch: Partial<LightningInvoiceEntry>
+  ): void;
+
+  /** Remove an invoice record after settlement, definitive failure or expiry. */
+  removeLightningInvoice?(baseUrl: string, invoiceId: string): void;
 }
 
 /**

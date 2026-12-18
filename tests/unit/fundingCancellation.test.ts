@@ -277,8 +277,8 @@ describe("funding cancellation boundaries", () => {
     blocker.release(); await blocker.pending; await Promise.all([first, live]);
     expect(attempts).toHaveLength(2);
     await expect(attempts[0]).rejects.toMatchObject({ name: "AbortError" });
-    expect(await attempts[1]).toMatchObject({ success: true, toppedUpAmount: 7 });
-    expect(ctx.sendToken.mock.calls.map((call) => call[1])).toEqual([1, 7]);
+    expect(await attempts[1]).toMatchObject({ success: true, toppedUpAmount: 15 });
+    expect(ctx.sendToken.mock.calls.map((call) => call[1])).toEqual([1, 15]);
     expect(deposit).toHaveBeenCalledTimes(1);
   });
 

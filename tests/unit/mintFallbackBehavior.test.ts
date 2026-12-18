@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { BalanceManager, ProviderTopUpUnresolvedError } from "../../wallet/BalanceManager";
 import type { DiscoveryAdapter } from "../../discovery/interfaces";
 import type { StorageAdapter, WalletAdapter } from "../../wallet/interfaces";
+import { PROPORTIONAL_TOPUP_POLICY } from "../../wallet/topupSizing";
 
 const PROVIDER = "https://provider.example.com/";
 const MINT_A = "https://mint-a.example.com";
@@ -156,6 +157,7 @@ describe("BalanceManager request-scoped mint selection", () => {
       baseUrl: PROVIDER,
       amount: 10,
       excludeMints: [],
+      rateLimitedMints: [],
     }, true);
     expect(createTokenSpy).toHaveBeenNthCalledWith(2, {
       mode: "off",
@@ -164,6 +166,7 @@ describe("BalanceManager request-scoped mint selection", () => {
       baseUrl: PROVIDER,
       amount: 10,
       excludeMints: [MINT_A],
+      rateLimitedMints: [],
     }, true);
   });
 
@@ -211,6 +214,7 @@ describe("BalanceManager request-scoped mint selection", () => {
       baseUrl: PROVIDER,
       amount: 10,
       excludeMints: [MINT_A],
+      rateLimitedMints: [],
     }, true);
   });
 
@@ -260,11 +264,14 @@ describe("BalanceManager request-scoped mint selection", () => {
       baseUrl: PROVIDER,
       amount: 10,
       excludeMints: [MINT_A],
+      rateLimitedMints: [MINT_A],
     }, true);
 
     createTokenSpy.mockResolvedValueOnce({ success: true, token: "token-b2", selectedMintUrl: MINT_B });
     postSpy.mockResolvedValueOnce({ success: true });
     await manager.topUp({ mintUrl: MINT_A, baseUrl: PROVIDER, amount: 10, token: "api-key" });
+    // A fresh top-up still carries the recorded throttle, which is what lets
+    // the funding path tell a throttled mint from wallet exhaustion.
     expect(createTokenSpy).toHaveBeenNthCalledWith(3, {
       mode: "off",
       signal: expect.any(AbortSignal),
@@ -272,6 +279,7 @@ describe("BalanceManager request-scoped mint selection", () => {
       baseUrl: PROVIDER,
       amount: 10,
       excludeMints: [MINT_A],
+      rateLimitedMints: [MINT_A],
     }, true);
   });
 });
@@ -304,4 +312,55 @@ describe("topup recovery spending invariant", () => {
     expect(tokens).toEqual([`token:${MINT_A}`]);
     expect(cached).toEqual([]);
   });
+
+  it("re-sizes a sized top-up against the next mint after mint failover", async () => {
+    const testWallet = wallet();
+    testWallet.getBalances = async () => ({ [MINT_A]: 4_000, [MINT_B]: 120 });
+    const manager = new BalanceManager(testWallet, storage, discovery);
+    vi.spyOn(manager, "getTokenBalance").mockResolvedValue({
+      amount: 0, reserved: 0, unit: "sat", apiKey: "api-key", readSeq: 1,
+    });
+    const createSpy = vi
+      .spyOn(manager, "createProviderToken")
+      .mockResolvedValueOnce({ success: true, token: "token-a", selectedMintUrl: MINT_A })
+      .mockResolvedValueOnce({ success: true, token: "token-b", selectedMintUrl: MINT_B });
+    vi.spyOn(manager as any, "_recoverFailedTopUp").mockResolvedValue(true);
+    vi.spyOn(manager as any, "_postTopUp")
+      .mockResolvedValueOnce({
+        success: false,
+        error: "Source mint not trusted",
+        parsedError: {
+          type: "untrusted_mint",
+          code: "cashu_untrusted_source_mint",
+          raw: false,
+        },
+      })
+      .mockResolvedValueOnce({ success: true });
+
+    const result = await (manager as any)._topUpImpl({
+      mintUrl: MINT_A,
+      baseUrl: PROVIDER,
+      amount: 300,
+      token: "api-key",
+      mode: "off",
+      sizing: {
+        requiredSats: 100,
+        providerKeyAvailableSats: 0,
+        policy: PROPORTIONAL_TOPUP_POLICY,
+      },
+    });
+
+    expect(result.success).toBe(true);
+    expect(createSpy).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({ amount: 300 }),
+      true,
+    );
+    expect(createSpy).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({ amount: 120, excludeMints: [MINT_A] }),
+      true,
+    );
+  });
+
 });

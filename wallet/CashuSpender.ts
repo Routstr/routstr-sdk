@@ -37,6 +37,13 @@ export interface SpendOptions {
   /** The mint URL to send from (can be overridden if insufficient balance) */
   mintUrl: string;
 
+  /**
+   * Pin the deposit to this mint instead of letting candidate selection pick
+   * one. A multi-mint plan budgets each leg by mint, so spending from another
+   * one would spend sats the plan promised elsewhere.
+   */
+  pinnedMintUrl?: string;
+
   /** The amount to spend in sats */
   amount: number;
 
@@ -49,11 +56,21 @@ export interface SpendOptions {
   /** Array of mint URLs to exclude (for retry logic) */
   excludeMints?: string[];
 
+  /**
+   * Subset of `excludeMints` skipped only because the mint is throttling the
+   * provider. Kept separate so a failed spend can report a rate limit rather
+   * than wallet exhaustion.
+   */
+  rateLimitedMints?: string[];
+
   /** Current retry count (for internal recursion) */
   retryCount?: number;
 
   /** Specific provider baseUrls to refund (if not provided, refunds all except current) */
   refundBaseUrls?: string[];
+
+  /** Donors that timed out while automatic liquidity raising; shared with mint selection. */
+  refundTimedOut?: Set<string>;
 }
 
 type DebugLevel = "DEBUG" | "WARN" | "ERROR";
@@ -335,8 +352,10 @@ export class CashuSpender {
       baseUrl,
       p2pkPubkey,
       excludeMints = [],
+      rateLimitedMints = [],
       retryCount = 0,
       signal,
+      pinnedMintUrl,
     } = options;
 
     this._isBusy = true;
@@ -349,6 +368,9 @@ export class CashuSpender {
         baseUrl,
         p2pkPubkey,
         excludeMints,
+        rateLimitedMints,
+        pinnedMintUrl,
+        refundTimedOut: options.refundTimedOut,
         retryCount,
         signal,
       });
@@ -374,12 +396,18 @@ export class CashuSpender {
               result.errorDetails.maxMintUrl
             );
           }
-          throw new InsufficientBalanceError(
+          const insufficient = new InsufficientBalanceError(
             result.errorDetails.required,
             result.errorDetails.available,
             result.errorDetails.maxMintBalance,
-            result.errorDetails.maxMintUrl
+            result.errorDetails.maxMintUrl,
+            result.errorDetails.fundingUnavailable ? errorMsg : undefined
           );
+          // Carry the reason past the throw: the caller can fund this key over
+          // Lightning, and "insufficient balance" would send it looking for
+          // funds that are already there.
+          insufficient.fundingUnavailable = result.errorDetails.fundingUnavailable;
+          throw insufficient;
         }
 
         throw new Error(errorMsg);
@@ -413,6 +441,7 @@ export class CashuSpender {
       excludeMints,
       retryCount,
       signal,
+      pinnedMintUrl,
     } = options;
 
     this._log(
@@ -463,16 +492,21 @@ export class CashuSpender {
     let spentAmount = adjustedAmount;
 
     if (this.balanceManager) {
-      const tokenResult = await this.balanceManager.createProviderToken({
+      const tokenOptions = {
         mode: options.enclavaMode,
         mintUrl,
         baseUrl,
         amount: adjustedAmount,
         p2pkPubkey,
         excludeMints,
+        rateLimitedMints: options.rateLimitedMints,
+        pinnedMintUrl,
         retryCount,
         signal,
-      });
+      };
+      const tokenResult = options.refundTimedOut
+        ? await this.balanceManager.createProviderToken(tokenOptions, false, options.refundTimedOut)
+        : await this.balanceManager.createProviderToken(tokenOptions);
 
       if (!tokenResult.success || !tokenResult.token) {
         if (tokenResult.providerMintsShort) {
@@ -492,6 +526,28 @@ export class CashuSpender {
               maxMintBalance: tokenResult.maxMintBalance ?? 0,
               maxMintUrl: tokenResult.maxMintUrl ?? "",
               providerMintsShort: true,
+              fundingUnavailable: "no-compatible-mint",
+              providerBaseUrl: tokenResult.providerBaseUrl,
+              acceptedMints: tokenResult.acceptedMints,
+            },
+          };
+        }
+
+        if (tokenResult.fundingUnavailable === "rate-limited-mint") {
+          // The funded mint the provider accepts is throttled upstream. Do not
+          // report exhaustion: the balance is there, the provider will not take
+          // it as a Cashu token right now.
+          return {
+            token: null,
+            status: "failed",
+            balance: 0,
+            error: tokenResult.error || "Accepted mint is rate-limiting requests",
+            errorDetails: {
+              required: adjustedAmount,
+              available: totalAvailableBalance,
+              maxMintBalance: tokenResult.maxMintBalance ?? 0,
+              maxMintUrl: tokenResult.maxMintUrl ?? "",
+              fundingUnavailable: "rate-limited-mint",
               providerBaseUrl: tokenResult.providerBaseUrl,
               acceptedMints: tokenResult.acceptedMints,
             },
@@ -520,13 +576,13 @@ export class CashuSpender {
     } else {
       try {
         token = await this.walletAdapter.sendToken(
-          mintUrl,
+          pinnedMintUrl ?? mintUrl,
           adjustedAmount,
           p2pkPubkey,
           undefined,
           signal
         );
-        selectedMintUrl = mintUrl;
+        selectedMintUrl = pinnedMintUrl ?? mintUrl;
       } catch (error) {
         const errorMsg = error instanceof Error ? error.message : String(error);
         return {

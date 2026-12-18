@@ -41,6 +41,8 @@ export interface SdkStorageState {
     createdAt: number;
   }>;
   xcashuTokens: Record<string, import("../wallet/interfaces").XCashuTokenEntry[]>;
+  /** Open and recoverable Lightning funding invoices, keyed by provider baseUrl. */
+  lightningInvoices: Record<string, import("../wallet/interfaces").LightningInvoiceEntry[]>;
   modelIdMappingsEvent: import("applesauce-core/helpers").NostrEvent | null;
   modelPathWhitelistEvents: import("../discovery/interfaces").ModelPathWhitelistEvents | null;
   modelPathWhitelistEvent: import("applesauce-core/helpers").NostrEvent | null;
@@ -50,6 +52,11 @@ export interface SdkStorageState {
   lastModelPathWhitelistUpdate: number | null;
   routstr21Models: string[];
   lastRoutstr21ModelsUpdate: number | null;
+  /** Curated image-model recommendation list (kind 38423 `routstr-image-models`). */
+  imageModelCuration: import("../discovery/interfaces").ImageModelCuration | null;
+  lastImageModelCurationUpdate: number | null;
+  /** Replaceable 38421 addresses (`<author>:<d>`) still followed, per origin. */
+  enclavaTrackedAddresses: Record<string, string[]>;
   cachedReceiveTokens: import("../wallet/interfaces").CachedReceiveToken[];
   clientIds: Array<{
     clientId: string;

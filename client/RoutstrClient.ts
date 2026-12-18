@@ -1,6 +1,7 @@
 import { eligibleForMode } from "./EnclavaTrust";
 import type { EnclavaMode, EnclavaOptions, EnclavaTransport } from "./EnclavaTrust";
-import { EnclavaNotEligibleError } from "./EnclavaErrors";
+import { EnclavaNotEligibleError, isEnclavaPrewriteError } from "./EnclavaErrors";
+import { proofBackoffMs } from "./enclavaProofBackoff";
 import {
   guardedProviderFetch,
   ambientProviderFetch,
@@ -28,7 +29,7 @@ import { beginRequestLifecycle, shouldTrackRequestLifecycle, type RequestLifecyc
  * Extracted from utils/apiUtils.ts
  */
 
-import type { SdkLogger, TopUpResult } from "../core/types";
+import type { SdkLogger, TopUpResult, FundingUnavailableReason } from "../core/types";
 import type { Model } from "../core/types";
 import { consoleLogger } from "../core/types";
 import { redactCredentials } from "../core/redact";
@@ -44,15 +45,27 @@ import { safeUrl } from "../storage/requestLifecycle/privacy";
 import type { UsageTrackingDriver } from "../storage/usageTracking";
 import type { SdkStore } from "../storage/store";
 import { CashuSpender } from "../wallet/CashuSpender";
-import { BalanceManager, ProviderTopUpUnresolvedError, isProviderTopUpUnresolvedError } from "../wallet/BalanceManager";
+import { BalanceManager, type PlannedTopUpOptions, ProviderTopUpUnresolvedError, isProviderTopUpUnresolvedError } from "../wallet/BalanceManager";
+import type { FundingLeg } from "../wallet/fundingPlan";
+import { LightningFunding } from "../wallet/LightningFunding";
+import {
+  MIN_DEPOSIT_SATS,
+  PROPORTIONAL_TOPUP_POLICY,
+  PROACTIVE_TOPUP_MIN_FRACTION,
+  REACTIVE_TOPUP_POLICY,
+  TOPUP_MARGIN,
+  validFeeCap,
+  type LightningSizingRequest,
+} from "../wallet/topupSizing";
 import { ProviderManager, completionCapFromBody } from "./ProviderManager";
 import { MODEL_PATH_HEADER, canonicalModelPath, modelPathCandidateKey, selectorModelId } from "../utils/modelPaths";
-import type { ModelPathSatsPricing } from "../utils/modelPaths";
+import type { ModelPathLimits, ModelPathSatsPricing } from "../utils/modelPaths";
 import {
   ProviderError,
   FailoverError,
   InsufficientBalanceError,
   toInsufficientBalanceError,
+  isInsufficientBalanceError,
   ProviderMintBalanceError,
   isProviderMintBalanceError,
   TokenAlreadySpentError,
@@ -137,8 +150,6 @@ export type AlertLevel = "max" | "min";
 export type RoutstrClientMode = "apikeys";
 export type DebugLevel = "DEBUG" | "WARN" | "ERROR";
 
-const TOPUP_MARGIN = 1.4;
-
 // Inference headers the caller intends the provider to see. Payment and
 // attribution credentials are handled separately and never copied from here.
 //
@@ -208,12 +219,56 @@ export function isRefundPendingKeyError(e: unknown): e is RefundPendingKeyError 
   return matchesError(e, "RefundPendingKeyError");
 }
 
+function isThrottledFunding(error: unknown): error is InsufficientBalanceError {
+  return isInsufficientBalanceError(error) && error.fundingUnavailable === "rate-limited-mint";
+}
+
+/** A funding failure that a Lightning invoice can solve. */
+function fundingUnavailableReason(error: unknown): FundingUnavailableReason | undefined {
+  if (typeof error !== "object" || error === null) return undefined;
+  const reason = (error as { fundingUnavailable?: unknown }).fundingUnavailable;
+  return reason === "rate-limited-mint" || reason === "no-compatible-mint"
+    ? reason
+    : undefined;
+}
+
+/** A dispatched Lightning invoice is still open: failover would fund twice. */
+function isLightningPendingFunding(error: unknown): error is InsufficientBalanceError & { lightningPending: true } {
+  return isInsufficientBalanceError(error) && error.lightningPending === true;
+}
+
+type LightningCreateOutcome =
+  | { state: "funded" }
+  | { state: "pending"; message: string }
+  | { state: "unavailable"; reason: string }
+  | { state: "failed"; reason?: string };
+
 // Only the preflight funding block may hand these failures to its failover
 // loop. A typed error from exhausted inference failover must not restart it.
 class PreflightFundingError extends Error {
-  constructor(readonly failure: ProviderPrewriteError | ProviderMintBalanceError | RefundPendingKeyError) {
+  constructor(readonly failure: ProviderPrewriteError | InsufficientBalanceError | RefundPendingKeyError | ProviderTopUpUnresolvedError) {
     super("Provider funding failed before inference", { cause: failure });
   }
+}
+
+/**
+ * Rank an unresolved top-up by how much it can tell an operator. A dispatched
+ * deposit with a node correlation id is strictly better evidence than a guard
+ * refusal, which carries no deposit of its own.
+ */
+function unresolvedTopUpRank(error: ProviderTopUpUnresolvedError): number {
+  if (error.stage === "dispatched") return error.requestId ? 3 : 2;
+  return error.requestId ? 1 : 0;
+}
+
+/** Keep the most informative unresolved top-up across attempts. */
+function keepUnresolvedTopUp(
+  current: ProviderTopUpUnresolvedError | undefined,
+  candidate: ProviderTopUpUnresolvedError | undefined,
+): ProviderTopUpUnresolvedError | undefined {
+  if (!candidate) return current;
+  if (!current) return candidate;
+  return unresolvedTopUpRank(candidate) > unresolvedTopUpRank(current) ? candidate : current;
 }
 
 function providerRequestUrl(baseUrl: string, path: string): string {
@@ -227,6 +282,12 @@ interface RequestFailures {
   attemptedProviders: Set<string>;
   /** Nodes whose ingress rejected this body before choosing a model path. */
   providerWideExclusions: Set<string>;
+  /**
+   * The most informative unresolved top-up seen in this request. Money in doubt
+   * outlives the attempt that discovered it: a later 503 or guard hit on another
+   * node must not swallow the deposit's correlation id.
+   */
+  topUpUnresolved?: ProviderTopUpUnresolvedError;
   statuses: number[];
   /** Earliest valid Retry-After deadline across rate-limited attempts. */
   retryAfterAt?: number;
@@ -327,14 +388,12 @@ function hasImageInput(body: unknown): boolean {
 
 /** Floor for proactive topup amounts as a fraction of the request price,
  *  mirroring the 402 handler's heuristic. */
-const PROACTIVE_TOPUP_MIN_FRACTION = 0.21;
 
 /**
  * Smallest deposit, in sats, for a new API key or a top-up. A cheap request
  * can price well under 1 sat, and a 1-sat token is worth no more than the
  * fee to redeem it at a 100 ppk mint, so the node refuses it.
  */
-const MIN_DEPOSIT_SATS = 7;
 
 // Module-level: `routeRequests` builds a new client per call. Reservations
 // belong to a provider/key, even when callers use different wallet adapters.
@@ -382,14 +441,15 @@ async function awaitUntilDeadline<T>(
 }
 
 /**
- * An SDK-pinned x-routstr-model-path selector and the per-route pricing the
- * node advertised for it. Marks the request as auto-pinned (failover may
- * re-resolve a selector on the next model-path node); caller-supplied
- * selectors never fail over.
+ * An SDK-pinned x-routstr-model-path selector and the per-route pricing and
+ * limits the node advertised for it. Marks the request as auto-pinned
+ * (failover may re-resolve a selector on the next model-path node);
+ * caller-supplied selectors never fail over.
  */
 export interface ModelPathPin {
   selector: string;
   satsPricing?: ModelPathSatsPricing;
+  limits?: ModelPathLimits;
 }
 
 export interface RoutstrResponse extends Response {
@@ -880,6 +940,12 @@ export interface RouteRequestParams {
    * connection with (failover and retries keep it).
    */
   confidential?: ConfidentialRequestOptions;
+  /**
+   * @internal This request's scoped review re-admission, snapshotted from its
+   * operation. Set by `routeRequest`; never set by a caller. Present only under
+   * `required`, where a missing positive review is not a refusal.
+   */
+  reAdmitProvider?: (baseUrl: string) => boolean;
 }
 
 export interface RequestResponseLogRequestInput {
@@ -906,6 +972,13 @@ export interface RequestResponseLogSink {
 
 export interface RoutstrClientConfig {
   enclava?: EnclavaOptions;
+  /**
+   * Whether this URL may be re-admitted under `required` because its only
+   * disable is a missing positive review. Supplied by the discovery owner
+   * (`ModelManager.enclavaReviewDisableIsOverridable`); without it nothing is
+   * re-admitted, so a client that cannot ask fails closed.
+   */
+  enclavaReviewOverridable?: (baseUrl: string) => boolean;
   requestLifecycleDriver?: RequestLifecycleDriver;
   usageTrackingDriver?: UsageTrackingDriver;
   sdkStore?: SdkStore;
@@ -928,13 +1001,35 @@ export interface RoutstrClientConfig {
    * (e.g. inside a routstrd data directory).
    */
   tinfoilCacheSecretPath?: string;
+  /**
+   * Fee ceiling, in sats, reserved on the paying mint for each Lightning leg of
+   * an automatic funding plan, and passed to `sendBolt11` as `maxFee`.
+   *
+   * Defaults to the SDK fee reserve calculated separately for each invoice.
+   */
+  lightningMaxFeeSats?: number;
 }
 
 // The private field cannot be copied (even by spreading a genuine handle).
 const operationIssuer = Symbol("Enclava operation issuer");
 class RoutingOperation {
   readonly #owner: RoutstrClient;
-  constructor(issuer: typeof operationIssuer, owner: RoutstrClient, readonly mode: EnclavaMode) {
+  constructor(
+    issuer: typeof operationIssuer,
+    owner: RoutstrClient,
+    readonly mode: EnclavaMode,
+    /**
+     * Scoped re-admission carried by *this operation*, never by the client.
+     *
+     * A client is shared: the daemon routes concurrent requests, and the same
+     * client survives a mode switch. Turning a review bypass on at the client
+     * would therefore leak it into the next request and into the failover of a
+     * request that started under different policy. It travels with the
+     * operation instead, so initial selection, pre-write failover and dispatch
+     * all answer from one snapshot.
+     */
+    readonly reAdmitProvider?: (baseUrl: string) => boolean,
+  ) {
     if (issuer !== operationIssuer) throw new TypeError("Invalid operation issuer");
     this.#owner = owner;
     Object.freeze(this);
@@ -942,6 +1037,25 @@ class RoutingOperation {
   static modeFor(operation: RoutingOperation, owner: RoutstrClient): EnclavaMode {
     if (operation.#owner !== owner) throw new TypeError("Operation belongs to another client");
     return operation.mode;
+  }
+  static reAdmissionFor(
+    operation: RoutingOperation | undefined, owner: RoutstrClient,
+  ): ((baseUrl: string) => boolean) | undefined {
+    if (operation === undefined) return undefined;
+    if (operation.#owner !== owner) throw new TypeError("Operation belongs to another client");
+    return operation.reAdmitProvider;
+  }
+  /**
+   * Same operation, same snapshotted mode, with a scoped re-admission attached.
+   *
+   * Used when the policy is only known after the manager exists: the mode must
+   * stay the one taken at entry, so this must not go through
+   * `beginEnclavaOperation` (which reads the client's *current* mode).
+   */
+  static withReAdmission(
+    operation: RoutingOperation, reAdmission: (baseUrl: string) => boolean,
+  ): RoutingOperation {
+    return new RoutingOperation(operationIssuer, operation.#owner, operation.mode, reAdmission);
   }
 }
 export type EnclavaOperation = RoutingOperation;
@@ -962,11 +1076,17 @@ export class RoutstrClient {
   private requestResponseLogSink?: RequestResponseLogSink;
   private userCacheSecret?: string;
   private tinfoilCacheSecretPath?: string;
+  /** Per-melt fee ceiling used by automatic funding plans (`undefined`: adapter decides). */
+  private readonly lightningMaxFeeSats?: number;
+  /** Discovery-owned check for "is this URL's disable only a missing review". */
+  private reviewPolicy?: (baseUrl: string) => boolean;
 
   /** In-flight topup promises keyed by `${baseUrl}:${apiKey}`. Concurrent
    *  callers — proactive spin-offs and 402 handlers alike — share a single
    *  topUp call instead of stacking multiple deposits. */
   private _inflightTopups = new Map<string, { promise: Promise<TopUpResult>; callers: FundingCallers }>();
+  /** One Lightning coordinator per client so its in-flight map is shared. */
+  private lightningFundingCoordinator?: LightningFunding;
 
   constructor(
     private walletAdapter: WalletAdapter,
@@ -1009,6 +1129,9 @@ export class RoutstrClient {
     this.requestResponseLogSink = options.requestResponseLogSink;
     this.userCacheSecret = options.userCacheSecret;
     this.tinfoilCacheSecretPath = options.tinfoilCacheSecretPath;
+    if (!validFeeCap(options.lightningMaxFeeSats)) throw new RangeError("lightningMaxFeeSats must be a non-negative integer");
+    this.lightningMaxFeeSats = options.lightningMaxFeeSats;
+    this.reviewPolicy = options.enclavaReviewOverridable;
     // Use provided ProviderManager or create a new one
     this.providerManager =
       options.providerManager ??
@@ -1016,25 +1139,68 @@ export class RoutstrClient {
   }
 
   /** @internal Host-only snapshot; never derive from request data. */
-  beginEnclavaOperation(): EnclavaOperation { return new RoutingOperation(operationIssuer, this, this.getEnclavaMode()); }
+  /**
+   * Snapshot this client's routing policy for one request.
+   *
+   * `reAdmitProvider` is the scoped, `required`-only review bypass the caller
+   * already decided on; storing it on the operation keeps it out of shared
+   * client state. Omitted means "no bypass", which is the safe default.
+   */
+  beginEnclavaOperation(reAdmitProvider?: (baseUrl: string) => boolean): EnclavaOperation {
+    return new RoutingOperation(operationIssuer, this, this.getEnclavaMode(), reAdmitProvider);
+  }
+
+  /** @internal Attach a scoped re-admission to an existing snapshot. */
+  attachEnclavaReAdmission(
+    operation: EnclavaOperation, reAdmission: (baseUrl: string) => boolean,
+  ): EnclavaOperation {
+    return RoutingOperation.withReAdmission(operation, reAdmission) as EnclavaOperation;
+  }
 
   getEnclavaMode(): EnclavaMode { return this.enclavaMode; }
 
   setEnclavaMode(mode: EnclavaMode): void {
-    if (!["off", "auto", "required", "exclude"].includes(mode)) throw new TypeError("Invalid Enclava mode");
+    if (!["off", "auto", "required"].includes(mode)) throw new TypeError("Invalid Enclava mode");
     if (mode === "required" && !this.transport) throw new TypeError("Required Enclava mode needs a transport");
-    if ((mode === "auto" || mode === "exclude") && !this.transport?.pinnedOrigins().length && !this.warnedModes.has(mode)) {
+    if (mode === "auto" && !this.transport && !this.warnedModes.has(mode)) {
       this.warnedModes.add(mode);
-      this.logger.warn(mode === "auto" ? "no pins configured; attestation inactive" : "no pins configured; nothing to exclude");
+      this.logger.warn("no Enclava transport; attestation inactive");
     }
     this.enclavaMode = mode;
   }
 
+  /**
+   * Whether this origin is covered by the transport, i.e. may be appraised.
+   * Not "is it configured": a node's identity is the claim it signs, so a
+   * client with no pin list answers from discovery. The name predates the
+   * removal of provider pins and is kept for compatibility; an origin can be
+   * covered by an explicit pin as well as by the claim it publishes, so a
+   * refusal under `required` reads `no-enclave-claim` rather than
+   * `not-pinned` — there is no pin list left to check.
+   */
   isEnclavaPinned(baseUrl: string): boolean {
     if (!this.transport) return false;
     let origin: string;
     try { origin = new URL(baseUrl).origin; } catch { return false; }
     return this.transport.isPinned(origin);
+  }
+
+  /**
+   * Whether this origin's traffic goes over the attested dispatch in this mode.
+   * This is the decision `providerFetch` makes, so grading an attempt's outcome
+   * (was a paid request possibly written?) must ask the same question about the
+   * same origin. Rediscovering coverage after a failure can answer differently
+   * from what the attempt was dispatched under — a listing withdrawn mid-flight
+   * would turn a submitted failure into a retry.
+   */
+  private dispatchedAttested(baseUrl: string, mode: EnclavaMode): boolean {
+    if (mode === "off" || !this.transport) return false;
+    let origin: string;
+    try { origin = new URL(baseUrl).origin; } catch { return false; }
+    const requires = this.transport.requiresAttestation;
+    // A transport that cannot answer covers exactly its pinned origins; without
+    // the method there is no narrower claim to make.
+    return requires ? requires.call(this.transport, origin, mode) : this.transport.isPinned(origin);
   }
 
   async primeEnclavaProviders(force = false): Promise<Map<string, PromiseSettledResult<void>>> {
@@ -1045,13 +1211,59 @@ export class RoutstrClient {
     return mode === "off" || !this.transport ? ambientProviderFetch(baseUrl) : this.transport.fetch(new URL(baseUrl).origin, mode);
   }
 
+  /**
+   * Choose the dispatch for one provider operation and say what it is, from a
+   * single reading of the policy.
+   *
+   * The two answers must come from one decision. Asking "may I dispatch this
+   * attested?" and then separately "was that attested?" lets a claim change in
+   * between, and the second answer is what decides whether an ambiguous failure
+   * may be retried.
+   *
+   * Inference is the operation that may not degrade. Under `required`, an
+   * inference request is refused rather than sent over plain HTTPS even when the
+   * origin's claim has just disappeared (the node we selected as an enclave is
+   * not one any more; the honest answer is failure, not a paid ambient write).
+   * Wallet and refund traffic is deliberately different: recovering an existing
+   * balance does not require the node to attest, and that exception is passed in
+   * explicitly so it is never inherited by inference.
+   */
+  private selectProviderDispatch(
+    baseUrl: string, mode: EnclavaMode, operation: { inference: boolean },
+  ): { fetch: ProviderFetch; attested: boolean } {
+    const transport = this.transport;
+    if (mode === "off" || !transport) {
+      return { fetch: ambientProviderFetch(baseUrl), attested: false };
+    }
+    let origin: string;
+    try { origin = new URL(baseUrl).origin; } catch {
+      return { fetch: ambientProviderFetch(baseUrl), attested: false };
+    }
+    const requires = transport.requiresAttestation;
+    const attested = requires ? requires.call(transport, origin, mode) : transport.isPinned(origin);
+    if (attested) return { fetch: transport.fetch(origin, mode), attested: true };
+    if (operation.inference && mode === "required") {
+      // No attested dispatch for a request `required` says must be attested.
+      // Refuse before any byte is written, so the failure stays retryable
+      // elsewhere without having paid this provider.
+      return {
+        attested: true,
+        fetch: async () => {
+          throw new ProviderPrewriteError(
+            `No attested transport covers ${baseUrl} under required mode`,
+          );
+        },
+      };
+    }
+    return { fetch: ambientProviderFetch(baseUrl), attested: false };
+  }
+
   private treatAsTee(baseUrl: string, mode: EnclavaMode): boolean {
-    return (mode === "auto" || mode === "required") && this.isEnclavaPinned(baseUrl);
+    return this.dispatchedAttested(baseUrl, mode);
   }
 
   private _assertModeAllowsProvider(baseUrl: string, mode: EnclavaMode): void {
-    if (mode === "required" && !this.isEnclavaPinned(baseUrl)) throw new EnclavaNotEligibleError(mode, "not-pinned", baseUrl);
-    if (mode === "exclude" && this.isEnclavaPinned(baseUrl)) throw new EnclavaNotEligibleError(mode, "pinned-excluded", baseUrl);
+    if (mode === "required" && !this.isEnclavaPinned(baseUrl)) throw new EnclavaNotEligibleError(mode, "no-enclave-claim", baseUrl);
   }
 
   protected async _assertFundingReady(baseUrl: string, mode: EnclavaMode, signal?: AbortSignal): Promise<void> {
@@ -1153,7 +1365,12 @@ export class RoutstrClient {
     if (lifecycle) params.signal?.addEventListener("abort", abort, { once: true });
     if (params.signal?.aborted) abort();
     const transportState: { nodeRequestId?: string; baseUrl?: string; attemptId?: string; errorType?: string; errorCode?: string } = {};
-    const local = { ...params, mode, lifecycle, signal: lifecycle ? controller.signal : params.signal, transportState };
+    // The scoped re-admission belongs to this request. Reading it off the
+    // operation (not the client) is what lets a supplied client, and the
+    // pre-write failover inside it, answer with the policy the caller chose.
+    const reAdmitProvider = RoutingOperation.reAdmissionFor(operation, this);
+    const local = { ...params, mode, lifecycle, signal: lifecycle ? controller.signal : params.signal, transportState,
+      ...(reAdmitProvider ? { reAdmitProvider } : {}) };
     try {
       let response = await this._routeRequest(local) as RoutstrResponse;
       if (!lifecycle) { params.signal?.removeEventListener("abort", abort); return response; }
@@ -1501,12 +1718,15 @@ export class RoutstrClient {
     // error is the one reported when no other node qualifies either.
     let firstQualifyError: unknown;
     const cooling: ConfidentialCooling = new Map();
+    // Survives later hops: the deposit pointer belongs to the request, not to
+    // the candidate that happened to fail last.
+    let unresolvedTopUp: ProviderTopUpUnresolvedError | undefined;
     for (;;) {
       if (current.signal?.aborted) throw new DOMException("The operation was aborted.", "AbortError");
       try {
         if (current !== params) await current.lifecycle?.event("preflight_provider_failover", { from: previousPreflightBaseUrl, to: current.baseUrl, reason: failoverReason });
         previousPreflightBaseUrl = current.baseUrl;
-        return await this._prepareRoutedRequest(current, attempted);
+        return await this._prepareRoutedRequest(current, attempted, unresolvedTopUp);
       } catch (caught) {
         throwIfFundingAborted(current.signal);
         // A node whose signed offer does not qualify (unreachable, not signed
@@ -1572,16 +1792,32 @@ export class RoutstrClient {
         if (!(caught instanceof PreflightFundingError)) throw caught;
         const error = caught.failure;
         failoverReason = "preflight_funding";
-        if (isProviderPrewriteError(error)) this.providerManager.markFailed(current.baseUrl, error.name);
+        // A throttled node gets funded over Lightning, not abandoned for
+        // another provider; a pending Lightning invoice also must not fund a
+        // second provider. Propagate the typed funding error instead.
+        if (isThrottledFunding(error) || isLightningPendingFunding(error)) throw error;
+        if (isProviderTopUpUnresolvedError(error)) {
+          unresolvedTopUp = keepUnresolvedTopUp(unresolvedTopUp, error);
+        }
+        // A blocked deposit does not establish that the node is down, but it
+        // does rule it out for funding, so it earns a provider-wide strike and
+        // a skip for the rest of this request.
+        if (isProviderPrewriteError(error) || isProviderTopUpUnresolvedError(error)) {
+          if (proofBackoffMs(error) === 0) {
+            this.providerManager.markFailed(current.baseUrl, isEnclavaPrewriteError(error) ? error.code : error.name);
+          }
+        }
         const reason = isProviderPrewriteError(error) ? "provider_prewrite"
+          : isProviderTopUpUnresolvedError(error) ? "provider_topup_unresolved"
           : isRefundPendingKeyError(error) ? "refund_pending" : "provider_mint_balance";
         await current.lifecycle?.event("preflight_funding_failed", { reason }, { baseUrl: current.baseUrl });
         const selector = this._findModelPathHeader(current.headers ?? {});
+        // A caller pin fixes the origin. Otherwise rank alternatives in the caller's mode.
         if (current.pinnedProvider || (selector && !current.autoModelPath)) {
-          throw error;
+          throw unresolvedTopUp ?? error;
         }
         attempted.add(current.baseUrl);
-        if (!current.modelId) throw error;
+        if (!current.modelId) throw unresolvedTopUp ?? error;
         // Prefer providers the funded mints can already pay. A provider that
         // needs a fresh bootstrap key is still a candidate: the deposit is
         // sized by this request, exactly as for any other provider.
@@ -1596,7 +1832,7 @@ export class RoutstrClient {
               excludeBaseUrls: attempted,
               excludeModelPaths: triedModelPaths,
               acceptableMintUrls: fundedMints,
-              ...this._enclavaRankingOptions(current.mode),
+              ...this._enclavaRankingOptions(current.mode, current.reAdmitProvider),
             }
           );
           const nextSelector = next?.selector;
@@ -1614,9 +1850,10 @@ export class RoutstrClient {
               attempted,
               fundedMints,
               current.mode,
-              Boolean(current.confidential)
+              Boolean(current.confidential),
+              current.reAdmitProvider
             );
-            if (!fallback || attempted.has(fallback)) throw error;
+            if (!fallback || attempted.has(fallback)) throw unresolvedTopUp ?? error;
             this._log(params.logger,
               "WARN",
               `[RoutstrClient] routeRequest: ${reason} on ${current.baseUrl} and no model-path route left; failing over unpinned to ${fallback}`
@@ -1636,6 +1873,7 @@ export class RoutstrClient {
             autoModelPath: {
               selector: nextSelector,
               satsPricing: next.satsPricing ?? undefined,
+              limits: next.limits,
             },
           };
           continue;
@@ -1646,9 +1884,10 @@ export class RoutstrClient {
           attempted,
           fundedMints,
           current.mode,
-          Boolean(current.confidential)
+          Boolean(current.confidential),
+          current.reAdmitProvider
         );
-        if (!nextProvider || attempted.has(nextProvider)) throw error;
+        if (!nextProvider || attempted.has(nextProvider)) throw unresolvedTopUp ?? error;
         this._log(params.logger,
           "WARN",
           `[RoutstrClient] routeRequest: ${reason} on ${current.baseUrl}; failing over to ${nextProvider}`
@@ -1665,7 +1904,11 @@ export class RoutstrClient {
       .map(([mintUrl]) => (mintUrl.endsWith("/") ? mintUrl.slice(0, -1) : mintUrl));
   }
 
-  private async _prepareRoutedRequest(params: RouteRequestParams & { mode: EnclavaMode }, priorExclusions?: ReadonlySet<string>): Promise<{
+  private async _prepareRoutedRequest(
+    params: RouteRequestParams & { mode: EnclavaMode },
+    priorExclusions?: ReadonlySet<string>,
+    priorUnresolvedTopUp?: ProviderTopUpUnresolvedError,
+  ): Promise<{
     response: Response;
     tokenUsed: string;
     baseUrlUsed: string;
@@ -1782,12 +2025,13 @@ export class RoutstrClient {
           requestMessages,
           requestMaxTokens,
           requestBodyForPricing,
-          params.autoModelPath?.satsPricing
+          params.autoModelPath?.satsPricing,
+          params.autoModelPath?.limits
         );
       }
     }
 
-    if ((params.mode === "required" || params.mode === "exclude") && modelId && !selectedModel) {
+    if (params.mode === "required" && modelId && !selectedModel) {
       throw new EnclavaNotEligibleError(params.mode, "no-eligible-provider");
     }
     // A confidential image request: the deposit is the signed per-image price.
@@ -1922,7 +2166,7 @@ export class RoutstrClient {
         });
         return spendResult;
       } catch (error) {
-        if (isProviderPrewriteError(error) || isProviderMintBalanceError(error) || isRefundPendingKeyError(error)) {
+        if (isProviderPrewriteError(error) || isProviderMintBalanceError(error) || isThrottledFunding(error) || isLightningPendingFunding(error) || isRefundPendingKeyError(error) || isProviderTopUpUnresolvedError(error)) {
           throw new PreflightFundingError(error);
         }
         throw error;
@@ -1965,12 +2209,16 @@ export class RoutstrClient {
       // it can get lost.
       autoModelPath: params.autoModelPath,
       pinnedProvider: params.pinnedProvider,
+      // Carried into every attempt and every retry so pre-write failover asks
+      // the same admission question initial selection did.
+      reAdmitProvider: params.reAdmitProvider,
       logger: params.logger, mode: params.mode,
       requestedModelId: modelId,
       confidential: params.confidential,
-      ...(priorExclusions?.size ? { failures: {
-        attemptedProviders: new Set(priorExclusions),
-        providerWideExclusions: new Set(priorExclusions),
+      ...(priorExclusions?.size || priorUnresolvedTopUp ? { failures: {
+        attemptedProviders: new Set(priorExclusions ?? []),
+        providerWideExclusions: new Set(priorExclusions ?? []),
+        ...(priorUnresolvedTopUp ? { topUpUnresolved: priorUnresolvedTopUp } : {}),
         statuses: [], errors: [],
       } } : {}),
     });
@@ -2175,6 +2423,11 @@ export class RoutstrClient {
     /** Caller forced a provider: never fail over to another node. */
     pinnedProvider?: boolean;
     mode: EnclavaMode;
+    /**
+     * This request's scoped review re-admission, snapshotted from the
+     * operation. Present only under `required`; absent means no bypass.
+     */
+    reAdmitProvider?: (baseUrl: string) => boolean;
     logger?: SdkLogger;
     /**
      * The model id the caller originally requested. Cooldown keys, failover
@@ -2251,6 +2504,11 @@ export class RoutstrClient {
     if (params.transportState) params.transportState.attemptId = attempt?.attemptId;
     params = { ...params, attemptKind: undefined, reservationWait: params.reservationWait ?? {} };
     let headersReceived = false;
+    // Chosen synchronously just before the network call, so the error handler
+    // grades the dispatch that actually ran. Undefined means the attempt failed
+    // before any dispatch was selected: nothing was written, so ordinary
+    // retry/failover is correct.
+    let dispatchDecision: { fetch: ProviderFetch; attested: boolean } | undefined;
     const releaseHold = trackInFlight(providerKey(baseUrl, token), signal);
     try {
       const url = providerRequestUrl(baseUrl, path);
@@ -2295,6 +2553,26 @@ export class RoutstrClient {
       // Request headers contain bearer payment credentials. The
       // request-response sink has its own header redaction; do not log raw headers.
 
+      // Select the dispatch and its classification *together*, synchronously,
+      // after the last await and immediately before the network call. Two
+      // reasons:
+      //
+      // - Selecting earlier lets a listing be withdrawn (or a claim appear) in
+      //   between, so the fetch actually used and the class later used to grade
+      //   its failure would disagree.
+      // - The classification must describe the fetch that really ran. Deriving
+      //   it separately is how a submitted attested failure could be read as
+      //   "nothing was sent" and retried elsewhere.
+      //
+      // `required` additionally refuses an ambient inference dispatch outright,
+      // including for a would-be enclave whose claim vanished after readiness:
+      // re-checking "does it claim?" at this point would answer false and send
+      // paid bytes over plain HTTPS.
+      // A confidential request has no provider dispatch: its transport is
+      // the TLS relay below.
+      dispatchDecision = params.confidential
+        ? undefined
+        : this.selectProviderDispatch(baseUrl, params.mode, { inference: true });
       let response: Response;
       try {
         // A confidential request never goes through `providerFetch` (plain
@@ -2302,7 +2580,7 @@ export class RoutstrClient {
         // no plaintext fallback.
         const dispatch = params.confidential
           ? undefined
-          : guardedProviderFetch(baseUrl, this.providerFetch(baseUrl, params.mode));
+          : guardedProviderFetch(baseUrl, dispatchDecision!.fetch);
         response = params.confidential
           ? await requireConfidentialTransport()({
               baseUrl,
@@ -2544,7 +2822,9 @@ export class RoutstrClient {
       releaseHold();
       if (attempt && !headersReceived) await params.lifecycle?.updateAttempt(attempt.attemptId, {
         endedAt: Date.now(), outcome: signal?.aborted || error?.name === "AbortError" ? "aborted" : "failed",
-        failurePhase: "network", errorType: error?.name,
+        ...(isEnclavaPrewriteError(error)
+          ? { failurePhase: "attestation" as const, errorType: error.name, errorCode: error.code }
+          : { failurePhase: "network" as const, errorType: error?.name }),
       });
       if (params.confidential) {
         // The body was released: the provider may have run the request. No
@@ -2593,7 +2873,9 @@ export class RoutstrClient {
       // Even a request using GET can be financially stateful when it carries
       // a bootstrap token. No ambiguous TEE failure can authorize replay or
       // bootstrap-token recovery (only the typed no-write error above can fail over).
-      if (this.treatAsTee(baseUrl, params.mode)) {
+      // Graded by the dispatch this attempt actually used, not by current
+      // discovery: a withdrawal during the request must not unlock a retry.
+      if (dispatchDecision?.attested) {
         // Keep future routing healthy without reusing this paid attempt.
         // Once headers have arrived, a transport rejection can belong to a
         // nested failover attempt, which records its own failure.
@@ -2769,10 +3051,25 @@ export class RoutstrClient {
     return (selector ? selectorModelId(selector) : null) ?? selectedModel?.id ?? bodyModel;
   }
 
-  private _enclavaRankingOptions(mode: EnclavaMode) {
-    if (mode !== "required" && mode !== "exclude") return {};
-    return { providerEligible: (baseUrl: string) =>
-      eligibleForMode(mode, this.isEnclavaPinned(baseUrl)) };
+  /**
+   * Admission options for provider ranking in this mode.
+   *
+   * `providerEligible` only ever removes candidates. Under `required` the
+   * additional `reAdmitProvider` restores a node whose *only* problem is a
+   * missing positive review, which is what makes "prove it" work for an
+   * unreviewed but attestable node. Everything else — a negative review, a
+   * manual disable, a discovery exclusion — stays excluded.
+   */
+  private _enclavaRankingOptions(mode: EnclavaMode, reAdmit?: (baseUrl: string) => boolean) {
+    if (mode !== "required") return {};
+    return {
+      providerEligible: (baseUrl: string) =>
+        eligibleForMode(mode, this.isEnclavaPinned(baseUrl)),
+      // Both sources answer the same question; the operation's snapshot wins so
+      // failover cannot see a different policy than selection did.
+      reAdmitProvider: (baseUrl: string) =>
+        this.isEnclavaPinned(baseUrl) && (reAdmit ?? this.reviewPolicy)?.(baseUrl) === true,
+    };
   }
 
   /**
@@ -2792,24 +3089,23 @@ export class RoutstrClient {
     attempted: ReadonlySet<string>,
     fundedMints: string[],
     mode: EnclavaMode,
-    requireConfidential = false
+    requireConfidential = false,
+    reAdmit?: (baseUrl: string) => boolean,
   ): string | null {
-    if (fundedMints.length === 0 && mode !== "required" && mode !== "exclude" && !requireConfidential) {
+    if (fundedMints.length === 0 && mode !== "required" && !requireConfidential) {
       return this.providerManager.findNextBestProvider(
         modelId,
         currentBaseUrl,
         attempted
       );
     }
-    const eligibility = this._enclavaRankingOptions(mode);
+    const eligibility = this._enclavaRankingOptions(mode, reAdmit);
     const candidate = this.providerManager.findNextBestProvider(
       modelId,
       currentBaseUrl,
       attempted,
       {
-        ...(fundedMints.length > 0 || mode === "required" || mode === "exclude"
-          ? { acceptableMintUrls: fundedMints }
-          : {}),
+        acceptableMintUrls: fundedMints,
         ...eligibility,
         ...(requireConfidential ? { requireConfidential: true } : {}),
       }
@@ -2889,6 +3185,8 @@ export class RoutstrClient {
       /** Caller forced a provider: never fail over to another node. */
       pinnedProvider?: boolean;
       mode: EnclavaMode;
+      /** This request's scoped review re-admission (see RouteRequestParams). */
+      reAdmitProvider?: (baseUrl: string) => boolean;
       logger?: SdkLogger;
       /** The originally requested model id (see _makeRequest). */
       requestedModelId?: string;
@@ -2942,6 +3240,7 @@ export class RoutstrClient {
       }
     }
 
+    const enclave = isEnclavaPrewriteError(prewriteError) ? prewriteError : undefined;
     const errorMessage = responseBody;
 
     // ── Parse structured error from routstr-core ────────────────────────
@@ -2952,10 +3251,16 @@ export class RoutstrClient {
     let recoverySucceeded = false;
     // Thrown only once no other provider is left to try.
     let insufficientBalance: InsufficientBalanceError | undefined;
+    // A throttled node must be funded over Lightning instead of failed over.
+    let throttledFunding = false;
     // A provider-mint shortfall is retryable: another provider may accept a
     // mint this one does not. Deferred so it surfaces (as a 402) only when
     // every provider is exhausted, never mid-failover.
     let providerMintBalance: ProviderMintBalanceError | undefined;
+    // A top-up whose outcome is unknown blocks deposits to that provider, not
+    // the request: another node can still serve it. It lives in the request's
+    // shared history so a later failure on another node cannot swallow this
+    // deposit's correlation id.
     // routstr-core's own API-key balance error authorizes a top-up. It is a
     // local wallet condition, so the provider must not be cooled down for it.
     const localWalletShortfall =
@@ -2965,7 +3270,7 @@ export class RoutstrClient {
 
     this._log(params.logger,
       "DEBUG",
-      `[RoutstrClient] _handleErrorResponse: status=${status}, baseUrl=${baseUrl}, token=${REDACTED_CREDENTIAL}, requestId=${resolvedRequestId}, errorType=${parsedError.type ?? "unknown"}, errorCode=${parsedError.code ?? "unknown"}, errorMessage=${errorMessage}`
+      `[RoutstrClient] _handleErrorResponse: status=${status}, baseUrl=${baseUrl}, token=${REDACTED_CREDENTIAL}, requestId=${resolvedRequestId}, errorType=${enclave?.name ?? parsedError.type ?? "unknown"}, errorCode=${enclave?.code ?? parsedError.code ?? "unknown"}, errorMessage=${enclave?.code.startsWith("ENCLAVA_PROOF_") ? enclave.message : errorMessage}`
     );
 
     // Missing metadata also takes this protective fallback. This is a heuristic:
@@ -3087,6 +3392,11 @@ export class RoutstrClient {
       retryCount < MAX_RETRIES_PER_PROVIDER
     ) {
       const failedMintUrl = params.selectedMintUrl || mintUrl;
+      if (parsedError.type === CoreErrorType.MINT_RATE_LIMITED) {
+        this.balanceManager.recordMintRateLimit(
+          baseUrl, failedMintUrl, retryAfterDeadline(upstream?.headers["retry-after"])
+        );
+      }
       const excludeMints = Array.from(
         new Set([...(params.excludeMints || []), failedMintUrl])
       );
@@ -3110,9 +3420,13 @@ export class RoutstrClient {
           signal: params.signal,
         });
       } catch (error) {
+        if (isThrottledFunding(error) || isLightningPendingFunding(error)) {
+          insufficientBalance = error;
+          throttledFunding = true;
+        }
         this._log(params.logger,
           "WARN",
-          `[RoutstrClient] _handleErrorResponse: no compatible alternative mint for ${baseUrl}; trying provider failover`,
+          `[RoutstrClient] _handleErrorResponse: no compatible alternative mint for ${baseUrl}; ${isThrottledFunding(error) || isLightningPendingFunding(error) ? "not failing over a funding-blocked node" : "trying provider failover"}`,
           error
         );
       }
@@ -3248,38 +3562,99 @@ export class RoutstrClient {
           // this key — join it instead of stacking a second deposit.
           const pendingReservations = [...(inFlightRequests.get(providerKey(baseUrl, params.token)) ?? [])];
           await params.lifecycle?.event("topup_started", undefined, { baseUrl });
-          const topupResult = await this._topUpOnce(
-            JSON.stringify([params.mode, baseUrl, params.token]),
-            (signal) =>
-              this._ensureProviderBalance({
-                mode: params.mode, signal, mintUrl, baseUrl, token: params.token,
-                requiredSats: params.requiredSats,
-                targetSats: params.requiredSats,
-                shortfallMultiplier: TOPUP_MARGIN,
-                minimumFraction: 0.21 * TOPUP_MARGIN,
-                minimumDeposit: MIN_DEPOSIT_SATS,
-              }),
-            params.signal
-          ).catch(error => {
-            if (isProviderPrewriteError(error)) return error;
-            throw error;
-          });
+          // A deposit to this provider may already be in flight. That makes the
+          // provider unfit for this request, but it must not cost the caller the
+          // response: another provider may still serve it, and the unresolved
+          // row belongs to this node alone.
+          let unresolvedTopUp: ProviderTopUpUnresolvedError | undefined;
+          let topupResult: TopUpResult | ProviderPrewriteError | undefined;
+          try {
+            topupResult = await this._topUpOnce(
+              JSON.stringify([params.mode, baseUrl, params.token]),
+              (signal) =>
+                this._ensureProviderBalance({
+                  mode: params.mode, signal, mintUrl, baseUrl, token: params.token,
+                  requiredSats: params.requiredSats,
+                  targetSats: params.requiredSats,
+                  minimumFraction: 0.21 * TOPUP_MARGIN,
+                  minimumDeposit: MIN_DEPOSIT_SATS,
+                  sizingPolicy: REACTIVE_TOPUP_POLICY,
+                  lightningMaxFeeSats: this.lightningMaxFeeSats,
+                }),
+              params.signal
+            );
+          } catch (error) {
+            if (isProviderPrewriteError(error)) topupResult = error;
+            else if (isProviderTopUpUnresolvedError(error)) unresolvedTopUp = error;
+            else throw error;
+          }
           if (isProviderPrewriteError(topupResult)) {
             return this._handleErrorResponse(params, token, -1, undefined, undefined, retryCount, undefined, topupResult);
           }
-          this._log(params.logger,
-            "DEBUG",
-            `[RoutstrClient] _handleErrorResponse: Topup result for ${baseUrl}: success=${topupResult.success}, message=${topupResult.message}`
-          );
+          if (topupResult === undefined) {
+            // Stop planning against this node's balance, skip it for the rest
+            // of this request, and let funding move to a node we can fund. The
+            // unresolved row stays put; recovery clears it out of band.
+            const unresolved = unresolvedTopUp!;
+            this.providerManager.markFailed(baseUrl, unresolved.name);
+            failures.providerWideExclusions.add(baseUrl);
+            failures.topUpUnresolved = keepUnresolvedTopUp(failures.topUpUnresolved, unresolved);
+            await params.lifecycle?.event(
+              "topup_unresolved",
+              { stage: unresolved.stage },
+              { baseUrl }
+            );
+            this._log(params.logger,
+              unresolved.isPreDispatch ? "WARN" : "ERROR",
+              `[RoutstrClient] _handleErrorResponse: ${unresolved.isPreDispatch
+                ? "provider funding is blocked by an earlier unresolved top-up"
+                : "top-up outcome unresolved; a deposit may be in flight"} on ${baseUrl}; failing over`
+            );
+            tryNextProvider = true;
+          } else {
+            this._log(params.logger,
+              "DEBUG",
+              `[RoutstrClient] _handleErrorResponse: Topup result for ${baseUrl}: success=${topupResult.success}, message=${topupResult.message}`
+            );
 
-          await params.lifecycle?.event(topupResult.success ? "topup_succeeded" : "topup_failed", undefined, { baseUrl });
-          if (!topupResult.success) {
+            await params.lifecycle?.event(topupResult.success ? "topup_succeeded" : "topup_failed", undefined, { baseUrl });
+          }
+          if (topupResult !== undefined && !topupResult.success) {
             const message = topupResult.message || "";
             const nodeBalanceError = topupResult.parsedError
               ? toInsufficientBalanceError(topupResult.parsedError) : undefined;
             const legacyInsufficient = !topupResult.parsedError?.details &&
               message.includes("Insufficient balance");
-            if (topupResult.providerMintsShort) {
+            if (topupResult.fundingUnavailable === "rate-limited-mint") {
+              insufficientBalance = new InsufficientBalanceError(
+                topupResult.required ?? params.requiredSats,
+                topupResult.available ?? 0,
+                topupResult.maxMintBalance,
+                topupResult.maxMintUrl,
+                message
+              );
+              insufficientBalance.fundingUnavailable = topupResult.fundingUnavailable;
+              insufficientBalance.parsedError = parsedError;
+              if (topupResult.lightningPending) insufficientBalance.lightningPending = true;
+              // A throttled node is funded over Lightning; never fail over to
+              // another provider. `throttledFunding` also skips the same-
+              // provider 402 retry below when Lightning did not settle it.
+              throttledFunding = true;
+            } else if (topupResult.lightningPending) {
+              // A Lightning top-up invoice is open; keep the funding reason
+              // and do not fail over or retry into a second payment.
+              insufficientBalance = new InsufficientBalanceError(
+                topupResult.required ?? params.requiredSats,
+                topupResult.available ?? 0,
+                topupResult.maxMintBalance,
+                topupResult.maxMintUrl,
+                message
+              );
+              insufficientBalance.fundingUnavailable = topupResult.fundingUnavailable;
+              insufficientBalance.parsedError = parsedError;
+              insufficientBalance.lightningPending = true;
+              throttledFunding = true;
+            } else if (topupResult.providerMintsShort) {
               // The wallet is funded, but not on a mint this provider
               // accepts. Fail over to a provider that does; only surface
               // this (as a 402) if every provider is exhausted.
@@ -3354,7 +3729,7 @@ export class RoutstrClient {
               );
               tryNextProvider = true;
             }
-          } else {
+          } else if (topupResult !== undefined) {
             this._log(params.logger,
               "DEBUG",
               `[RoutstrClient] _handleErrorResponse: Topup successful, will retry with new token`
@@ -3362,7 +3737,7 @@ export class RoutstrClient {
           }
         }
         if (prewriteError) return this._handleErrorResponse(params, token, -1, undefined, undefined, retryCount, undefined, prewriteError);
-        if (!tryNextProvider) {
+        if (!tryNextProvider && !throttledFunding) {
           if (reservationRetry || retryCount < MAX_RETRIES_PER_PROVIDER) {
             this._log(params.logger,
               "DEBUG",
@@ -3587,6 +3962,7 @@ export class RoutstrClient {
 
     const failReason = [
       `status=${status}`,
+      enclave ? `code=${enclave.code}` : null,
       resolvedRequestId ? `requestId=${resolvedRequestId}` : null,
       parsedError.type ? `type=${parsedError.type}` : null,
       parsedError.code ? `code=${parsedError.code}` : null,
@@ -3612,7 +3988,9 @@ export class RoutstrClient {
       !upstreamRequestError &&
       !requestPayloadTooLarge &&
       !unknownPathError &&
-      !localWalletShortfall
+      proofBackoffMs(prewriteError) === 0 &&
+      !localWalletShortfall &&
+      !throttledFunding
     ) {
       if (status === -1 && !prewriteError) {
         this.providerManager.markFailed(baseUrl, failReason, undefined, undefined, true);
@@ -3633,6 +4011,10 @@ export class RoutstrClient {
       );
     }
 
+    // A throttled node's typed funding error propagates instead of failing
+    // over (the node, not another provider, is what Lightning funds).
+    if (throttledFunding && insufficientBalance) throw insufficientBalance;
+
     // Unknown-path 404 with no model to fail over on: return it verbatim.
     if (unknownPathError && !selectedModel) {
       const response = this._upstreamErrorResponse(upstream, responseBody, baseUrl);
@@ -3647,6 +4029,9 @@ export class RoutstrClient {
     }
 
     if (!selectedModel) {
+      // Same precedence as exhaustion: a deposit in doubt is the one failure a
+      // caller cannot work around.
+      if (failures.topUpUnresolved) throw failures.topUpUnresolved;
       if (prewriteError) throw prewriteError;
       if (handledRedemptionError) {
         throw this._createRedemptionError({
@@ -3695,6 +4080,7 @@ export class RoutstrClient {
     let nextProvider: string | null;
     let nextModelPathSelector: string | undefined;
     let nextModelPathPricing: ModelPathSatsPricing | undefined;
+    let nextModelPathLimits: ModelPathLimits | undefined;
     let nextTriedModelPaths: string[] | undefined;
     // Set when an auto-pinned request fails over to a provider outside the
     // model-path ranking: the retry must carry no selector, since a node
@@ -3741,13 +4127,14 @@ export class RoutstrClient {
               ...((providerWideFailure || providerMintBalance)
                 ? { excludeBaseUrl: baseUrl } : {}),
               acceptableMintUrls: fundedMintUrlsForFailover,
-              ...this._enclavaRankingOptions(params.mode),
+              ...this._enclavaRankingOptions(params.mode, params.reAdmitProvider),
             }
           );
         const next = ranking[0];
         nextProvider = next?.baseUrl ?? null;
         nextModelPathSelector = next?.selector;
         nextModelPathPricing = next?.satsPricing ?? undefined;
+        nextModelPathLimits = next?.limits;
         if (nextProvider) {
           this._log(params.logger,
             "DEBUG",
@@ -3767,13 +4154,15 @@ export class RoutstrClient {
             failures.attemptedProviders,
             fundedMintUrlsForFailover,
             params.mode,
-            Boolean(params.confidential)
+            Boolean(params.confidential),
+            params.reAdmitProvider
           );
           if (nextProvider && failures.attemptedProviders.has(nextProvider)) {
             nextProvider = null;
           }
           nextModelPathSelector = undefined;
           nextModelPathPricing = undefined;
+          nextModelPathLimits = undefined;
           if (nextProvider) {
             dropModelPathPin = true;
             this._log(params.logger,
@@ -3790,7 +4179,8 @@ export class RoutstrClient {
         failures.attemptedProviders,
         fundedMintUrlsForFailover,
         params.mode,
-        Boolean(params.confidential)
+        Boolean(params.confidential),
+        params.reAdmitProvider
       );
     }
 
@@ -3850,7 +4240,8 @@ export class RoutstrClient {
             body && typeof body === "object"
               ? (body as Record<string, unknown>)
               : undefined,
-            nextModelPathPricing
+            nextModelPathPricing,
+            nextModelPathLimits
           );
         let failoverOffer: ConfidentialDepositOffer | undefined;
         // An image request's deposit is the signed per-image price on this
@@ -3937,15 +4328,29 @@ export class RoutstrClient {
           break;
         } catch (error) {
           throwIfFundingAborted(params.signal);
-          if (isProviderMintBalanceError(error) || isRefundPendingKeyError(error) || isProviderPrewriteError(error)) {
-            if (isProviderPrewriteError(error)) {
-              prewriteError ??= error;
-              this.providerManager.markFailed(nextProvider, error.name);
+          // A throttled node is funded over Lightning, not abandoned for
+          // another provider; a pending Lightning invoice also must not fund
+          // a second provider. Propagate the typed funding error.
+          if (isThrottledFunding(error) || isLightningPendingFunding(error)) throw error;
+          if (isProviderMintBalanceError(error) || isRefundPendingKeyError(error) || isProviderPrewriteError(error) || isProviderTopUpUnresolvedError(error)) {
+            if (isProviderPrewriteError(error) || isProviderTopUpUnresolvedError(error)) {
+              if (isProviderPrewriteError(error)) prewriteError ??= error;
+              // A funded but blocked node is not a transport failure; strike it
+              // provider-wide so routing stops offering it while it is stuck.
+              if (proofBackoffMs(error) === 0) {
+                this.providerManager.markFailed(nextProvider, isEnclavaPrewriteError(error) ? error.code : error.name);
+              }
+            }
+            if (isProviderTopUpUnresolvedError(error)) {
+              failures.topUpUnresolved = keepUnresolvedTopUp(failures.topUpUnresolved, error);
             }
             // Neither another route on this provider nor a fresh deposit can
-            // resolve a quarantined key. Skip the node, just as for a mint shortfall.
+            // resolve a quarantined key or a possibly-dispatched deposit.
             if (params.pinnedProvider || (pinnedModelPath && !params.autoModelPath)) {
-              throw error;
+              // This is an exhaustion for the request even though the chain had
+              // candidates left, so the same precedence applies: a deposit
+              // pointer already recorded outranks this candidate's failure.
+              throw failures.topUpUnresolved ?? error;
             }
             this._log(params.logger,
               "WARN",
@@ -3966,12 +4371,13 @@ export class RoutstrClient {
                   excludeBaseUrls: attemptedForSpend,
                   excludeModelPaths: tried,
                   acceptableMintUrls: fundedMintUrlsForFailover,
-                  ...this._enclavaRankingOptions(params.mode),
+                  ...this._enclavaRankingOptions(params.mode, params.reAdmitProvider),
                 }
               );
               nextProvider = next?.baseUrl ?? null;
               nextModelPathSelector = next?.selector;
               nextModelPathPricing = next?.satsPricing ?? undefined;
+              nextModelPathLimits = next?.limits;
               nextTriedModelPaths = [...tried];
               if (!nextProvider) {
                 // Same degradation as above: no fundable model-path route
@@ -3982,13 +4388,18 @@ export class RoutstrClient {
                   attemptedForSpend,
                   fundedMintUrlsForFailover,
                   params.mode,
-                  Boolean(params.confidential)
+                  // CashuSpender fallback: the third selection in this request.
+                  // It must ask the same admission question as the first, or a
+                  // review-disabled node is reachable on hop one and lost here.
+                  Boolean(params.confidential),
+                  params.reAdmitProvider
                 );
                 if (nextProvider && attemptedForSpend.has(nextProvider)) {
                   nextProvider = null;
                 }
                 nextModelPathSelector = undefined;
                 nextModelPathPricing = undefined;
+                nextModelPathLimits = undefined;
                 dropModelPathPin = nextProvider !== null;
               } else {
                 dropModelPathPin = false;
@@ -4001,7 +4412,9 @@ export class RoutstrClient {
               attemptedForSpend,
               fundedMintUrlsForFailover,
               params.mode,
-              Boolean(params.confidential)
+              // Same third-hop selection as above (non-model-path branch).
+              Boolean(params.confidential),
+              params.reAdmitProvider
             );
             if (nextProvider && attemptedForSpend.has(nextProvider)) {
               nextProvider = null;
@@ -4092,6 +4505,7 @@ export class RoutstrClient {
               ? {
                   selector: nextModelPathSelector,
                   satsPricing: nextModelPathPricing,
+                  limits: nextModelPathLimits,
                 }
               : undefined,
           headers: this._withAuthAndTinfoilHeaders(
@@ -4118,6 +4532,11 @@ export class RoutstrClient {
     // FailoverError so callers can branch on the specific failure.
     // A provider-mint shortfall that survived every provider is genuine
     // exhaustion from this request's perspective: surface the honest 402.
+    // Money in doubt outranks every other deferred failure, including a
+    // pre-write refusal from a later candidate: it is the only one an operator
+    // must act on, and the only one carrying a deposit pointer.
+    if (failures.topUpUnresolved) throw failures.topUpUnresolved;
+
     if (prewriteError) throw prewriteError;
 
     if (providerMintBalance) throw providerMintBalance;
@@ -4585,7 +5004,12 @@ export class RoutstrClient {
     const totalBalance = Object.values(balances).reduce((sum, v) => sum + v, 0);
 
     if (totalBalance <= 0) {
-      throw new InsufficientBalanceError(1, 0);
+      // Other provider keys may hold refundable balance that liquidity raising
+      // will pull back before creating this key.
+      const refundable = this.storageAdapter
+        .getApiKeyDistribution()
+        .some((entry) => entry.baseUrl !== baseUrl && entry.amount > 0);
+      if (!refundable) throw new InsufficientBalanceError(1, 0);
     }
   }
 
@@ -4699,6 +5123,8 @@ export class RoutstrClient {
         targetSats: snapshot.requiredSats * TOPUP_MARGIN,
         minimumFraction: PROACTIVE_TOPUP_MIN_FRACTION,
         minimumDeposit: MIN_DEPOSIT_SATS,
+        sizingPolicy: PROPORTIONAL_TOPUP_POLICY,
+        lightningMaxFeeSats: this.lightningMaxFeeSats,
       });
     } catch (e) {
       // Preserve explicit pre-send cancellation for _topUpOnce's live-newcomer
@@ -4757,8 +5183,306 @@ export class RoutstrClient {
     return awaitWithAbort(entry.promise, signal);
   }
 
-  private _bootstrapDepositAmount(requiredSats: number): number {
-    return Math.max(Math.ceil(requiredSats * TOPUP_MARGIN), MIN_DEPOSIT_SATS);
+  private getLightningFunding(): LightningFunding {
+    if (!this.lightningFundingCoordinator) {
+      this.lightningFundingCoordinator = new LightningFunding(
+        this.walletAdapter,
+        this.storageAdapter,
+        undefined,
+        this.logger,
+      );
+    }
+    return this.lightningFundingCoordinator;
+  }
+
+  /** Route Lightning provider HTTP through the same transport policy as inference/wallet. */
+  private _lightningFetcher(baseUrl: string, mode: EnclavaMode): ProviderFetch {
+    return guardedProviderFetch(baseUrl, this.providerFetch(baseUrl, mode));
+  }
+
+  private _pendingFundingError(
+    error: unknown,
+    requiredSats: number,
+    message?: string,
+  ): InsufficientBalanceError {
+    const source = isInsufficientBalanceError(error) ? error : undefined;
+    const pending = new InsufficientBalanceError(
+      source?.required ?? requiredSats,
+      source?.available ?? 0,
+      source?.maxMintBalance ?? 0,
+      source?.maxMintUrl ?? "",
+      message ??
+        "A Lightning invoice is open for this provider's key, but payment is not confirmed yet",
+    );
+    pending.fundingUnavailable = source?.fundingUnavailable ?? fundingUnavailableReason(error);
+    pending.parsedError = source?.parsedError;
+    pending.lightningPending = true;
+    return pending;
+  }
+
+  /** Fund a new provider key over Lightning after Cashu funding failed. */
+  private async _tryLightningCreate(
+    baseUrl: string,
+    sizing: LightningSizingRequest | number,
+    mode: EnclavaMode,
+    signal?: AbortSignal,
+    logger?: SdkLogger,
+    options: { mintUrl?: string; maxFee?: number; recoveryOnly?: boolean } = {},
+  ): Promise<LightningCreateOutcome> {
+    const coordinator = this.getLightningFunding();
+    try {
+      const result = await coordinator.fund({
+        baseUrl,
+        purpose: "create",
+        ...(typeof sizing === "number" ? { amountSats: sizing } : { sizing }),
+        maxFee: options.maxFee ?? this.lightningMaxFeeSats,
+        mintUrl: options.mintUrl,
+        recoveryOnly: options.recoveryOnly,
+        signal,
+        fetcher: this._lightningFetcher(baseUrl, mode),
+      });
+      if (result.state === "funded") {
+        this._log(logger, "DEBUG", `[RoutstrClient] _spendToken: Funded ${baseUrl} over Lightning`);
+        return { state: "funded" };
+      }
+      if (result.state === "unavailable" && result.reason === "key-already-stored") {
+        // Another funding path stored the key while this create ran.
+        if (this.storageAdapter.getApiKey(baseUrl)) {
+          this._log(logger, "DEBUG", `[RoutstrClient] _spendToken: Key already stored for ${baseUrl} during Lightning funding`);
+          return { state: "funded" };
+        }
+      }
+      if (result.state === "pending") {
+        this._log(logger, "WARN", `[RoutstrClient] _spendToken: Lightning funding for ${baseUrl} is pending`);
+        return {
+          state: "pending",
+          message: result.reason ?? "A Lightning invoice is open for this provider's key, but payment is not confirmed yet",
+        };
+      }
+      this._log(
+        logger,
+        "WARN",
+        `[RoutstrClient] _spendToken: Lightning funding for ${baseUrl} did not settle (state=${result.state})`,
+      );
+      if (result.state === "unavailable") return { state: "unavailable", reason: result.reason };
+      return { state: "failed", reason: result.reason };
+    } catch (error) {
+      if (isProviderPrewriteError(error) && !coordinator.hasOpenPendingInvoice(baseUrl, "create")) {
+        throw error;
+      }
+      this._log(logger, "WARN", `[RoutstrClient] _spendToken: Lightning funding failed for ${baseUrl}`, error);
+      return { state: "failed", reason: error instanceof Error ? error.message : "unknown error" };
+    }
+  }
+
+  /**
+   * Before Cashu creates a fresh provider key, confirm or block an existing
+   * dispatched Lightning create invoice. Returns the stored key when the
+   * invoice settles; throws a non-failover pending error while it remains open;
+   * returns `undefined` after a terminal unpaid invoice is cleared.
+   */
+  private async _reconcilePendingLightningCreate(
+    baseUrl: string,
+    sizing: LightningSizingRequest,
+    mode: EnclavaMode,
+    signal?: AbortSignal,
+    logger?: SdkLogger,
+  ): Promise<{ key: string } | undefined> {
+    const coordinator = this.getLightningFunding();
+    if (!coordinator.hasOpenPendingInvoice(baseUrl, "create")) return undefined;
+    const outcome = await this._tryLightningCreate(baseUrl, sizing, mode, signal, logger, { recoveryOnly: true });
+    if (outcome.state === "funded") {
+      const stored = this.storageAdapter.getApiKey(baseUrl);
+      if (!stored) {
+        throw new Error(
+          `[RoutstrClient] _spendToken: Lightning funding did not store an API key for ${baseUrl}`
+        );
+      }
+      return { key: stored.key };
+    }
+    if (coordinator.hasOpenPendingInvoice(baseUrl, "create")) {
+      throw this._pendingFundingError(
+        undefined,
+        sizing.requiredSats,
+        outcome.state === "pending"
+          ? outcome.message
+          : "A previous Lightning funding invoice is still open; not starting a second deposit",
+      );
+    }
+    return undefined;
+  }
+
+  /**
+   * Store a freshly minted bootstrap Cashu token as the provider credential.
+   *
+   * The token is the only credential for its deposit, so it must reach storage
+   * before the provider sees it; a failure gives the proofs back to the wallet.
+   * Returns the key now stored for `baseUrl`, which is the token itself unless
+   * another writer won the race.
+   */
+  private async _adoptBootstrapCashuKey(
+    baseUrl: string,
+    cashuToken: string,
+    logger?: SdkLogger,
+  ): Promise<string | undefined> {
+    // Legacy wallet adapters may ignore persistToken. Establish a recovery
+    // owner before attempting either key persistence or wallet recovery.
+    this.storageAdapter.addXcashuToken(baseUrl, cashuToken);
+    try {
+      this.storageAdapter.setApiKey(baseUrl, cashuToken);
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        error.message.includes("ApiKey already exists")
+      ) {
+        const receiveResult = await this.cashuSpender.receiveToken(cashuToken, false);
+        if (receiveResult.success) {
+          this.storageAdapter.removeXcashuToken(baseUrl, cashuToken);
+          this._log(logger,
+            "DEBUG",
+            `[RoutstrClient] _spendToken: Token restored successfully, amount=${receiveResult.amount}`
+          );
+        } else {
+          this._log(logger,
+            "DEBUG",
+            `[RoutstrClient] _spendToken: Token restore failed: ${receiveResult.message}`
+          );
+        }
+        this._log(logger,
+          "DEBUG",
+          `[RoutstrClient] _spendToken: API key already exists for ${baseUrl}, using existing key`
+        );
+      } else {
+        throw error;
+      }
+    }
+    const stored = this.storageAdapter.getApiKey(baseUrl);
+
+    // This token is now the only credential for its deposit, so it must be
+    // stored before the provider sees it. If it cannot be stored, give the
+    // proofs back to the wallet instead of paying with it.
+    if (stored?.key === cashuToken) {
+      try {
+        await this.storageAdapter.flush?.();
+      } catch (error) {
+        const receiveResult = await this.cashuSpender.receiveToken(cashuToken, false);
+        if (receiveResult.success) {
+          this.storageAdapter.removeXcashuToken(baseUrl, cashuToken);
+          if (this.storageAdapter.getApiKey(baseUrl)?.key === cashuToken) {
+            this.storageAdapter.removeApiKey(baseUrl);
+          }
+        }
+        throw error;
+      }
+      // The key record now holds the token; drop the wallet handover copy.
+      this.storageAdapter.removeXcashuToken(baseUrl, cashuToken);
+    }
+    return this.storageAdapter.getApiKey(baseUrl)?.key;
+  }
+
+  /**
+   * The first pinned deposit creates the credential. Only the confirmed
+   * shortfall may be funded by the remaining legs, and only on that key.
+   */
+  private async _createKeyFromPlan(params: {
+    baseUrl: string;
+    amount: number;
+    legs: FundingLeg[];
+    continuePlan: (options: PlannedTopUpOptions) => Promise<TopUpResult>;
+    mode: EnclavaMode;
+    excludeMints?: string[];
+    signal?: AbortSignal;
+    logger?: SdkLogger;
+  }): Promise<{ key: string; selectedMintUrl?: string } | undefined> {
+    const [first, ...rest] = params.legs;
+    throwIfFundingAborted(params.signal);
+    this.balanceManager.assertNoUnresolvedTopUp(params.baseUrl);
+    if (this.getLightningFunding().hasOpenPendingInvoice(params.baseUrl, "create")) {
+      throw this._pendingFundingError(undefined, params.amount);
+    }
+    // Another caller may have created the key while this waited its turn.
+    const existing = this.storageAdapter.getApiKey(params.baseUrl);
+    if (existing) return { key: existing.key };
+
+    let key: string | undefined;
+    let selectedMintUrl: string | undefined;
+    if (first.rail === "lightning") {
+      const outcome = await this._tryLightningCreate(
+        params.baseUrl,
+        first.amountSats,
+        params.mode,
+        params.signal,
+        params.logger,
+        { mintUrl: first.mintUrl, maxFee: first.maxFeeSats },
+      );
+      if (outcome.state === "pending" || this.getLightningFunding().hasOpenPendingInvoice(params.baseUrl, "create")) {
+        throw this._pendingFundingError(undefined, params.amount, outcome.state === "pending" ? outcome.message : undefined);
+      }
+      key = this.storageAdapter.getApiKey(params.baseUrl)?.key;
+    } else {
+      selectedMintUrl = first.mintUrl;
+      const rateLimitedMints = this.balanceManager.getRateLimitedMints(params.baseUrl);
+      const spend = await this.cashuSpender.spend({
+        enclavaMode: params.mode,
+        mintUrl: first.mintUrl,
+        amount: first.amountSats,
+        baseUrl: params.baseUrl,
+        pinnedMintUrl: first.mintUrl,
+        excludeMints: [...new Set([...(params.excludeMints ?? []), ...rateLimitedMints])],
+        rateLimitedMints,
+        signal: params.signal,
+      });
+      if (spend.token) key = await this._adoptBootstrapCashuKey(params.baseUrl, spend.token, params.logger);
+      // If another key won the storage race, the rest of this plan no longer applies.
+      if (key && key !== spend.token) return { key };
+    }
+    if (!key) return undefined;
+    if (rest.length === 0) return { key, selectedMintUrl };
+    // The key is funded and stored: a cancellation now keeps it rather than
+    // discarding a credential that already cost sats.
+    if (params.signal?.aborted) return { key, selectedMintUrl };
+
+    const bootstrap = await this.balanceManager.getTokenBalance(key, params.baseUrl, params.mode);
+    const available = getAvailableBalanceInSats(bootstrap.amount, bootstrap.unit);
+    if (bootstrap.balanceUnknown || bootstrap.isInvalidApiKey || !Number.isFinite(available)) {
+      return { key, selectedMintUrl };
+    }
+    persistApiKeyBalance(this.storageAdapter, params.baseUrl, key, bootstrap);
+    const shortfall = Math.ceil(params.amount - available);
+    if (shortfall <= 0) return { key, selectedMintUrl };
+    const topped = await params.continuePlan({
+      baseUrl: params.baseUrl,
+      token: key,
+      legs: rest,
+      requiredSats: shortfall,
+      startAvailableSats: available,
+      excludeMints: params.excludeMints,
+      signal: params.signal,
+      mode: params.mode,
+    }).catch((error): TopUpResult => {
+      if ((error as Error)?.name !== "AbortError" || isProviderPrewriteError(error)) throw error;
+      // Creation already persisted the bootstrap credit. Cancellation must not
+      // cause a new credential to be created or the first deposit to be lost.
+      return { success: false, partial: true, creditedSats: 0, message: "Funding cancelled after bootstrap" };
+    });
+    if (topped.lightningPending) {
+      // A melt is in flight: fail over nowhere, or another provider gets
+      // funded for the same request.
+      throw this._pendingFundingError(
+        undefined,
+        params.amount,
+        topped.message,
+      );
+    }
+    if (!topped.success) {
+      // Keep the credit already earned; the caller's request may still be
+      // served, and the reactive top-up can plan again from fresh balances.
+      this._log(params.logger,
+        "WARN",
+        `[RoutstrClient] _spendToken: planned funding for ${params.baseUrl} credited ${topped.creditedSats ?? 0} sats, short of ${shortfall}`,
+      );
+    }
+    return { key, selectedMintUrl };
   }
 
   /**
@@ -4835,104 +5559,138 @@ export class RoutstrClient {
 
     throwIfFundingAborted(params.signal);
     if (!parentApiKey) {
-      this.balanceManager.assertNoUnresolvedTopUp(baseUrl);
-      this._log(params.logger,
-        "DEBUG",
-        `[RoutstrClient] _spendToken: No existing API key for ${baseUrl}, creating new one via Cashu`
-      );
-      const initialAmount = this._bootstrapDepositAmount(amount);
-      const spendResult = await this.cashuSpender.spend({
-        enclavaMode: params.mode,
-        mintUrl: mintUrl,
-        amount: initialAmount,
-        baseUrl,
-        excludeMints,
-        signal: params.signal,
-      });
+      await this.balanceManager.settleProviderFunding(baseUrl, async continuePlan => {
+        throwIfFundingAborted(params.signal);
+        parentApiKey = this.storageAdapter.getApiKey(baseUrl);
+        if (parentApiKey) return;
+        this.balanceManager.assertNoUnresolvedTopUp(baseUrl);
+        const policy = PROPORTIONAL_TOPUP_POLICY;
+        const lightningSizing: LightningSizingRequest = {
+          requiredSats: amount,
+          providerKeyAvailableSats: 0,
+          policy,
+        };
 
-      selectedMintUrl = spendResult.selectedMintUrl;
-
-      if (!spendResult.token) {
-        this._log(params.logger,
-          "ERROR",
-          `[RoutstrClient] _spendToken: Failed to create Cashu token for API key creation, error:`,
-          spendResult.error
+        // Confirm or block an already-dispatched Lightning create invoice
+        // before a wallet read or Cashu attempt can strand the open invoice.
+        const reconciled = await this._reconcilePendingLightningCreate(
+          baseUrl,
+          lightningSizing,
+          params.mode,
+          params.signal,
+          params.logger,
         );
-        throw new Error(
-          `[RoutstrClient] _spendToken: Failed to create Cashu token for API key creation, error: ${spendResult.error}`
-        );
-      } else {
-        this._log(params.logger,
-          "DEBUG",
-          `[RoutstrClient] _spendToken: Cashu token created, token=${REDACTED_CREDENTIAL}`
-        );
-      }
+        if (reconciled) parentApiKey = this.storageAdapter.getApiKey(baseUrl);
 
-      this._log(params.logger,
-        "DEBUG",
-        `[RoutstrClient] _spendToken: Created API key for ${baseUrl}, key=${REDACTED_CREDENTIAL}, balance: ${spendResult.balance}`
-      );
-
-      // Legacy wallet adapters may ignore persistToken. Establish a recovery
-      // owner before attempting either key persistence or wallet recovery.
-      this.storageAdapter.addXcashuToken(baseUrl, spendResult.token);
-      try {
-        this.storageAdapter.setApiKey(baseUrl, spendResult.token);
-      } catch (error) {
-        if (
-          error instanceof Error &&
-          error.message.includes("ApiKey already exists")
-        ) {
-          const receiveResult = await this.cashuSpender.receiveToken(
-            spendResult.token,
-            false
-          );
-          if (receiveResult.success) {
-            this.storageAdapter.removeXcashuToken(baseUrl, spendResult.token);
-            this._log(params.logger,
-              "DEBUG",
-              `[RoutstrClient] _handleErrorResponse: Token restored successfully, amount=${receiveResult.amount}`
+        if (!parentApiKey) {
+          const refundTimedOut = new Set<string>();
+          const prepare = () => this.balanceManager.planProviderFunding({
+            baseUrl, mintUrl, requiredSats: amount, excludeMints, signal: params.signal,
+            sizing: lightningSizing, lightningFeeReserveSats: this.lightningMaxFeeSats,
+          });
+          let snapshot = await prepare();
+          if (!snapshot.plan.feasible && amount > 0) {
+            await this.balanceManager.raiseCashuLiquidity(
+              baseUrl, mintUrl, Math.max(Math.ceil(amount), policy.minimumDeposit),
+              params.signal, params.mode, excludeMints, refundTimedOut, this.lightningMaxFeeSats,
             );
+            snapshot = await prepare();
+          }
+          throwIfFundingAborted(params.signal);
+          const { plan, spendable, computed } = snapshot;
+          lightningSizing.walletSpendableSats = spendable;
+          lightningSizing.excludeMints = excludeMints;
+          const initialAmount = plan.feasible ? plan.totalSats : computed!.cashuAttemptSats;
+          if (plan.feasible && plan.legs.length > 1) {
+            const planned = await this._createKeyFromPlan({ ...params, legs: plan.legs, continuePlan });
+            if (!planned) throw new InsufficientBalanceError(amount, spendable, 0, "");
+            selectedMintUrl = planned.selectedMintUrl;
           } else {
             this._log(params.logger,
               "DEBUG",
-              `[RoutstrClient] _handleErrorResponse: Token restore failed: ${receiveResult.message}`
+              `[RoutstrClient] _spendToken: No existing API key for ${baseUrl}, creating new one via Cashu (amount=${initialAmount}, required=${amount}, walletSpendable=${spendable})`
             );
-          }
-          this._log(params.logger,
-            "DEBUG",
-            `[RoutstrClient] _spendToken: API key already exists for ${baseUrl}, using existing key`
-          );
-        } else {
-          throw error;
-        }
-      }
-      parentApiKey = this.storageAdapter.getApiKey(baseUrl);
+            const rateLimitedMints = this.balanceManager.getRateLimitedMints(baseUrl);
+            const excludedForCashu = [...new Set([...excludeMints, ...rateLimitedMints])];
+            let spendResult: Awaited<ReturnType<CashuSpender["spend"]>> | undefined;
+            let createdKey: string | undefined;
+            let cashuFailure: unknown;
+            try {
+              spendResult = await this.cashuSpender.spend({
+                enclavaMode: params.mode,
+                mintUrl: mintUrl,
+                amount: initialAmount,
+                baseUrl,
+                excludeMints: excludedForCashu,
+                rateLimitedMints,
+                signal: params.signal,
+                refundTimedOut,
+              });
+              if (spendResult.token) {
+                selectedMintUrl = spendResult.selectedMintUrl;
+                createdKey = await this._adoptBootstrapCashuKey(
+                  baseUrl,
+                  spendResult.token,
+                  params.logger,
+                );
+              }
+            } catch (error) {
+              cashuFailure = error;
+              // Split plans ran above. Only a funding gap can trigger the
+              // single-invoice Lightning fallback, never an ambiguous failure.
+              if (isProviderPrewriteError(error) || !isInsufficientBalanceError(error)) throw error;
+            }
 
-      // This token is now the only credential for its deposit, so it must be
-      // stored before the provider sees it. If it cannot be stored, give the
-      // proofs back to the wallet instead of paying with it.
-      if (parentApiKey?.key === spendResult.token) {
-        try {
-          await this.storageAdapter.flush?.();
-        } catch (error) {
-          const receiveResult = await this.cashuSpender.receiveToken(
-            spendResult.token,
-            false
-          );
-          if (receiveResult.success) {
-            this.storageAdapter.removeXcashuToken(baseUrl, spendResult.token);
-            if (
-              this.storageAdapter.getApiKey(baseUrl)?.key === spendResult.token
-            ) {
-              this.storageAdapter.removeApiKey(baseUrl);
+            const cashuUnavailable = cashuFailure
+              ? fundingUnavailableReason(cashuFailure)
+              : spendResult?.errorDetails?.fundingUnavailable;
+
+            if (!createdKey && cashuUnavailable) {
+              const outcome = await this._tryLightningCreate(
+                baseUrl, lightningSizing, params.mode, params.signal, params.logger
+              );
+              if (outcome.state === "funded") {
+                createdKey = this.storageAdapter.getApiKey(baseUrl)?.key;
+              } else if (
+                outcome.state === "pending" ||
+                this.getLightningFunding().hasOpenPendingInvoice(baseUrl, "create")
+              ) {
+                const fundingError = cashuFailure ??
+                  Object.assign(
+                    new Error(`Cashu funding unavailable: ${spendResult?.error ?? "unknown error"}`),
+                    { fundingUnavailable: spendResult?.errorDetails?.fundingUnavailable },
+                  );
+                throw this._pendingFundingError(
+                  fundingError,
+                  initialAmount,
+                  outcome.state === "pending"
+                    ? outcome.message
+                    : "A Lightning funding invoice is still open; not starting a second deposit",
+                );
+              }
+            }
+
+            if (!createdKey) {
+              if (cashuFailure) throw cashuFailure;
+              this._log(params.logger,
+                "ERROR",
+                `[RoutstrClient] _spendToken: Failed to create Cashu token for API key creation, error:`,
+                spendResult?.error
+              );
+              throw new Error(
+                `[RoutstrClient] _spendToken: Failed to create Cashu token for API key creation, error: ${spendResult?.error}`
+              );
             }
           }
-          throw error;
+          parentApiKey = this.storageAdapter.getApiKey(baseUrl);
+          if (!parentApiKey) {
+            throw new Error(
+              `[RoutstrClient] _spendToken: funding did not store an API key for ${baseUrl}`
+            );
+          }
         }
-        // The key record now holds the token; drop the wallet handover copy.
-        this.storageAdapter.removeXcashuToken(baseUrl, spendResult.token);
-      }
+      });
+      parentApiKey = this.storageAdapter.getApiKey(baseUrl);
     } else {
       this._log(params.logger,
         "DEBUG",

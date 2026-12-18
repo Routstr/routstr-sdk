@@ -1,5 +1,5 @@
 import type { NostrEvent } from "applesauce-core/helpers";
-import { EnclavaPolicyError, verifyEnclavaListing, type EnclavaListingClaim } from "./EnclavaRelease";
+import { enclavaCoordinateOf, EnclavaPolicyError, verifyEnclavaListing, type EnclavaListingClaim } from "./EnclavaRelease";
 import { buildEnclavaVerifierPolicy, ENCLAVA_PLATFORM_REQUIRED_CHECKS, parseEnclavaReleasePlatform } from "./EnclavaPlatformPolicy";
 
 /** Store state an admission decision is derived from; nothing here is fetched. */
@@ -8,12 +8,18 @@ export interface EnclavaIdentityEvents {
   readonly releases: readonly NostrEvent[];
 }
 
-/** Validate the signed listing for one pin. Performs no I/O. */
+/**
+ * Validate the signed listing for one origin. Performs no I/O.
+ *
+ * The coordinate is derived from the announcement itself, so the binding under
+ * test is the node's own signature over author + d + origin, not a value the
+ * client was configured with.
+ */
 export function verifyEnclavaListingClaim(
   announcement: NostrEvent,
-  pin: { coordinate: string; origin: string },
+  pin: { origin: string },
 ): EnclavaListingClaim {
-  return verifyEnclavaListing(announcement, pin.coordinate, pin.origin);
+  return verifyEnclavaListing(announcement, enclavaCoordinateOf(announcement), pin.origin);
 }
 
 /**
