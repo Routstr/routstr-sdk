@@ -32,7 +32,7 @@ import {
 import type { EnclavaMode } from "../client/EnclavaTrust";
 import type { RefundResult, TopUpResult, SdkLogger, FundingUnavailableReason } from "../core/types";
 import { consoleLogger } from "../core/types";
-import { InsufficientBalanceError, ProviderMintBalanceError } from "../core/errors";
+import { InsufficientBalanceError, ProviderMintBalanceError, formatMintShortfall, type MintShortfallInput } from "../core/errors";
 import { markError, matchesError } from "../core/errorBrand";
 import {
   parseCoreError,
@@ -318,6 +318,12 @@ export interface ProviderTokenResult {
   error?: string;
   selectedMintUrl?: string;
   amountSpent?: number;
+  /**
+   * True when the wallet cannot fund the deposit from mints the provider
+   * accepts (with the numbers below explaining where the sats actually are).
+   * Callers must key off this flag, not the wording of `error`.
+   */
+  insufficientBalance?: boolean;
   /** True when the wallet is funded, but not on a mint this provider accepts. */
   providerMintsShort?: boolean;
   /** Provider the token was requested for (when fundingUnavailable is set). */
@@ -444,6 +450,62 @@ interface RefundMarkers {
   settlements: Map<string, Promise<unknown>>;
 }
 const refundMarkersByStorage = new WeakMap<object, RefundMarkers>();
+
+/**
+ * Split the wallet's mint balances into the three facts the failure message
+ * needs: sats this request can spend (accepted and not excluded), accepted
+ * mints that hold sats but cannot spend them right now (rate-limited or
+ * excluded), and sats on mints the provider does not accept at all.
+ */
+function mintShortfallBreakdown(args: {
+  balances: Record<string, number>;
+  units: Record<string, "sat" | "msat">;
+  required: number;
+  acceptedMints: string[];
+  supportedMintsOnly: boolean;
+  excludeMints: string[];
+  rateLimitedMints: string[];
+  providerBaseUrl: string;
+}): MintShortfallInput {
+  const {
+    balances, units, required, acceptedMints, supportedMintsOnly,
+    excludeMints, rateLimitedMints, providerBaseUrl,
+  } = args;
+  const excludedSet = new Set(excludeMints);
+  const rateLimitedSet = new Set(rateLimitedMints);
+  let usableSats = 0;
+  let largestUsableMint: { mintUrl: string; sats: number } | undefined;
+  const held: NonNullable<MintShortfallInput["held"]> = [];
+  const unaccepted: NonNullable<MintShortfallInput["unaccepted"]> = [];
+
+  for (const mintUrl in balances) {
+    const sats = getBalanceInSats(balances[mintUrl], units[mintUrl]);
+    if (!Number.isFinite(sats) || sats <= 0) continue;
+    const accepted = !supportedMintsOnly || acceptedMints.includes(mintUrl);
+    if (!accepted) {
+      unaccepted.push({ mintUrl, sats });
+    } else if (rateLimitedSet.has(mintUrl)) {
+      held.push({ mintUrl, sats, reason: "rate-limited" });
+    } else if (excludedSet.has(mintUrl)) {
+      held.push({ mintUrl, sats, reason: "excluded" });
+    } else {
+      usableSats += sats;
+      if (!largestUsableMint || sats > largestUsableMint.sats) {
+        largestUsableMint = { mintUrl, sats };
+      }
+    }
+  }
+
+  return {
+    required,
+    usableSats,
+    largestUsableMint,
+    held,
+    unaccepted,
+    providerBaseUrl,
+    acceptedMints: supportedMintsOnly ? acceptedMints : undefined,
+  };
+}
 
 /**
  * BalanceManager handles token refunds and topups from providers
@@ -1613,7 +1675,7 @@ export class BalanceManager {
     if (
       !result.success &&
       batch.amount > options.amount &&
-      result.message?.includes("Insufficient balance")
+      (result.insufficientBalance === true || result.message?.includes("Insufficient balance"))
     ) {
       return this._settleTopUp(options.baseUrl, () => this._topUpImpl(options));
     }
@@ -2142,6 +2204,7 @@ export class BalanceManager {
         const failure: TopUpResult = {
           success: false,
           message: tokenResult.error || "Unable to create top up token",
+          insufficientBalance: tokenResult.insufficientBalance,
           providerMintsShort: tokenResult.providerMintsShort,
           fundingUnavailable: tokenResult.fundingUnavailable,
           providerBaseUrl: tokenResult.providerBaseUrl,
@@ -2425,18 +2488,27 @@ export class BalanceManager {
     }
 
     if (totalMintBalance < adjustedAmount) {
+      const breakdown = mintShortfallBreakdown({
+        balances, units, required: adjustedAmount, acceptedMints: providerMints,
+        supportedMintsOnly, excludeMints, rateLimitedMints, providerBaseUrl: baseUrl,
+      });
       const error = new InsufficientBalanceError(
         adjustedAmount,
         totalMintBalance,
-        totalMintBalance,
-        Object.entries(balanceState.mintBalances).reduce(
-          (max, [url, balance]) =>
-            balance > max.balance ? { url, balance } : max,
-          { url: "", balance: 0 }
-        ).url
+        breakdown.largestUsableMint?.sats ?? 0,
+        breakdown.largestUsableMint?.mintUrl ?? "",
+        formatMintShortfall(breakdown),
       );
       this.logger.error(`createProviderToken: insufficient balance required=${adjustedAmount} available=${totalMintBalance}`);
-      return { success: false, error: error.message };
+      return {
+        success: false,
+        error: error.message,
+        insufficientBalance: true,
+        requiredAmount: adjustedAmount,
+        availableBalance: totalMintBalance,
+        maxMintBalance: breakdown.largestUsableMint?.sats ?? 0,
+        maxMintUrl: breakdown.largestUsableMint?.mintUrl ?? "",
+      };
     }
 
     const requiredAmount = adjustedAmount;
@@ -2512,12 +2584,19 @@ export class BalanceManager {
       // A funded accepted mint is more specific than unrelated funds on
       // an incompatible mint, even when both could cover the deposit.
       if (throttledMaxBalance >= requiredAmount) {
+        const breakdown = mintShortfallBreakdown({
+          balances, units, required: requiredAmount, acceptedMints: providerMints,
+          supportedMintsOnly, excludeMints, rateLimitedMints, providerBaseUrl: baseUrl,
+        });
         this.logger.warn(
           `createProviderToken: funded accepted mint is rate-limited required=${requiredAmount} baseUrl=${baseUrl} mint=${throttledMaxMintUrl}`
         );
         return {
           success: false,
-          error: `Mint ${throttledMaxMintUrl} is rate-limiting requests; retry later`,
+          error: formatMintShortfall({
+            ...breakdown,
+            rateLimitedMint: { mintUrl: throttledMaxMintUrl, sats: throttledMaxBalance },
+          }),
           fundingUnavailable: "rate-limited-mint",
           providerBaseUrl: baseUrl,
           acceptedMints: providerMints,
@@ -2535,6 +2614,10 @@ export class BalanceManager {
         supportedMintsOnly && fundedOutsideBalance >= requiredAmount;
 
       if (providerMintsShort) {
+        const breakdown = mintShortfallBreakdown({
+          balances, units, required: requiredAmount, acceptedMints: providerMints,
+          supportedMintsOnly, excludeMints, rateLimitedMints, providerBaseUrl: baseUrl,
+        });
         this.logger.error(
           `createProviderToken: no mint accepted by provider required=${requiredAmount} baseUrl=${baseUrl} accepted=[${providerMints.join(", ")}] fundedOutside=${fundedOutsideBalance} acceptableMax=${acceptableMaxBalance}`
         );
@@ -2544,7 +2627,8 @@ export class BalanceManager {
           baseUrl,
           providerMints,
           acceptableMaxBalance,
-          acceptableMaxMintUrl
+          acceptableMaxMintUrl,
+          formatMintShortfall(breakdown)
         );
         return {
           success: false,
@@ -2561,14 +2645,27 @@ export class BalanceManager {
       }
 
       this.logger.error(`createProviderToken: no candidate mints required=${requiredAmount} totalMint=${totalMintBalance} maxBalance=${maxBalance} maxMint=${maxMintUrl}`);
+      const breakdown = mintShortfallBreakdown({
+        balances, units, required: requiredAmount, acceptedMints: providerMints,
+        supportedMintsOnly, excludeMints, rateLimitedMints, providerBaseUrl: baseUrl,
+      });
       const error = new InsufficientBalanceError(
         adjustedAmount,
         totalMintBalance,
         maxBalance,
-        maxMintUrl
+        maxMintUrl,
+        formatMintShortfall(breakdown),
       );
 
-      return { success: false, error: error.message };
+      return {
+        success: false,
+        error: error.message,
+        insufficientBalance: true,
+        requiredAmount: adjustedAmount,
+        availableBalance: totalMintBalance,
+        maxMintBalance: maxBalance,
+        maxMintUrl,
+      };
     }
 
     let lastError: string | undefined;
@@ -2965,6 +3062,15 @@ export class BalanceManager {
     balanceUnknown?: boolean;
     /** Order this read was issued in. */
     readSeq: number;
+    /**
+     * The structured error envelope for a non-OK response, when the body was
+     * JSON. Callers use it to distinguish a dead key from a mint the provider
+     * could not reach or was rate-limited by — the balance alone cannot tell
+     * those apart.
+     */
+    parsedError?: ParsedCoreError;
+    /** Raw Retry-After header from a non-OK response, for rate-limit cooldowns. */
+    retryAfter?: string;
   }> {
     // Taken before the request goes out, so a read issued later always wins
     // even when it settles first.
@@ -3024,6 +3130,8 @@ export class BalanceManager {
           isInvalidApiKey,
           balanceUnknown: true,
           readSeq,
+          parsedError: parsedError.json ? parsedError : undefined,
+          retryAfter: response.headers.get("retry-after") ?? undefined,
         };
       }
     } catch (error) {

@@ -103,7 +103,10 @@ describe("BalanceManager provider-mint shortfall", () => {
 
     expect(sendToken).not.toHaveBeenCalled();
     expect(result.providerMintsShort).toBeFalsy();
-    expect(result.error).toContain("Insufficient balance");
+    expect(result.insufficientBalance).toBe(true);
+    expect(result.error).toBe(
+      `Need 10000 sats on a mint this provider accepts; have 434 sats on ${MINIBITS} (not accepted by ${PROVIDER}) and 63 sats on other accepted mints. Short by 9937 sats.`
+    );
   });
 
   it("propagates the shortfall through topUp()", async () => {

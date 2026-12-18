@@ -1,6 +1,7 @@
 import type { EnclavaMode } from "../client/EnclavaTrust";
 import { awaitWithAbort } from "../client/abortable";
 import { isProviderPrewriteError } from "../client/ProviderFetch";
+import { readAfterWalletSends } from "./walletSendQueue";
 import { throwIfFundingAborted } from "./fundingCancellation";
 /**
  * CashuSpender - Core spending logic for Cashu tokens
@@ -17,7 +18,7 @@ import { throwIfFundingAborted } from "./fundingCancellation";
 import type { RecoveryCredential, WalletAdapter, StorageAdapter } from "./interfaces";
 import type { SpendResult, SdkLogger } from "../core/types";
 import { consoleLogger } from "../core/types";
-import { InsufficientBalanceError, ProviderMintBalanceError } from "../core/errors";
+import { InsufficientBalanceError, ProviderMintBalanceError, formatMintShortfall, formatSats } from "../core/errors";
 import {
   CoreErrorType,
   isHandledRedemptionError,
@@ -393,7 +394,8 @@ export class CashuSpender {
               result.errorDetails.providerBaseUrl ?? baseUrl,
               result.errorDetails.acceptedMints ?? [],
               result.errorDetails.maxMintBalance,
-              result.errorDetails.maxMintUrl
+              result.errorDetails.maxMintUrl,
+              errorMsg || undefined
             );
           }
           const insufficient = new InsufficientBalanceError(
@@ -401,7 +403,9 @@ export class CashuSpender {
             result.errorDetails.available,
             result.errorDetails.maxMintBalance,
             result.errorDetails.maxMintUrl,
-            result.errorDetails.fundingUnavailable ? errorMsg : undefined
+            // BalanceManager and _createInsufficientBalanceError already
+            // phrase the shortfall with the usable/held breakdown; keep it.
+            errorMsg || undefined
           );
           // Carry the reason past the throw: the caller can fund this key over
           // Lightning, and "insufficient balance" would send it looking for
@@ -465,7 +469,9 @@ export class CashuSpender {
     }
 
     // Get current balance state
-    const balanceState = await this._getBalanceState();
+    const balanceState = await readAfterWalletSends(
+      this.walletAdapter, () => this._getBalanceState(), signal
+    );
     throwIfFundingAborted(signal);
     const totalAvailableBalance = balanceState.totalBalance;
 
@@ -554,6 +560,30 @@ export class CashuSpender {
           };
         }
 
+        if (tokenResult.insufficientBalance) {
+          // BalanceManager already separated usable sats from sats held on a
+          // mint this request cannot spend (rate-limited, excluded, or not
+          // accepted). Pass its message and numbers through; rebuilding from
+          // the unfiltered wallet snapshot is what made the error claim the
+          // blocked mint's balance was "available".
+          return {
+            token: null,
+            status: "failed",
+            balance: 0,
+            error: tokenResult.error || `Need ${formatSats(adjustedAmount)} sats on a mint this provider accepts`,
+            errorDetails: {
+              required: tokenResult.requiredAmount ?? adjustedAmount,
+              available: tokenResult.availableBalance ?? 0,
+              maxMintBalance: tokenResult.maxMintBalance ?? 0,
+              maxMintUrl: tokenResult.maxMintUrl ?? "",
+              fundingUnavailable: tokenResult.fundingUnavailable,
+              providerBaseUrl: tokenResult.providerBaseUrl,
+              acceptedMints: tokenResult.acceptedMints,
+            },
+          };
+        }
+
+        // Legacy prose from an adapter that did not report structured details.
         if ((tokenResult.error || "").includes("Insufficient balance")) {
           return this._createInsufficientBalanceError(
             adjustedAmount,
@@ -1090,11 +1120,17 @@ export class CashuSpender {
       }
     }
 
+    const total = availableBalance ?? maxBalance;
     const error = new InsufficientBalanceError(
       required,
-      availableBalance ?? maxBalance,
+      total,
       maxBalance,
-      maxMintUrl
+      maxMintUrl,
+      formatMintShortfall({
+        required,
+        usableSats: total,
+        largestUsableMint: maxMintUrl ? { mintUrl: maxMintUrl, sats: maxBalance } : undefined,
+      })
     );
 
     return {

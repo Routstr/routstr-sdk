@@ -535,7 +535,10 @@ describe("BalanceManager force-refund escalation", () => {
       });
 
       expect(result.success).toBe(false);
-      expect(result.error).toContain("Insufficient balance");
+      expect(result.insufficientBalance).toBe(true);
+      expect(result.error).toBe(
+        "Need 3000 sats on a mint this provider accepts; accepted mints hold 500 sats (largest 500 sats on https://mint.example.com). Short by 2500 sats."
+      );
       // Even total (500+1500=2000) < 3000, so the refund is never attempted.
       expect(storage.getApiKey(ProviderA)).not.toBeNull();
     } finally {
@@ -1014,6 +1017,42 @@ describe("BalanceManager non-JSON error responses", () => {
 
       expect(result.isInvalidApiKey).toBe(true);
       expect(result.balanceUnknown).toBe(true);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("getTokenBalance surfaces the parsed mint failure and Retry-After for a 503 mint_rate_limited", async () => {
+    const manager = new BalanceManager(createWallet(), createStorage());
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = mockFetchResponse(
+      503,
+      "Service Unavailable",
+      JSON.stringify({
+        detail: {
+          error: {
+            message: "Cashu mint is rate-limiting requests; retry later",
+            type: "mint_rate_limited",
+            code: "cashu_mint_rate_limited",
+          },
+        },
+      }),
+      { "retry-after": "30" }
+    ) as unknown as typeof globalThis.fetch;
+
+    try {
+      const result = await manager.getTokenBalance(
+        "cashu_bootstrap_token",
+        "https://provider.example.com/"
+      );
+
+      expect(result.balanceUnknown).toBe(true);
+      expect(result.isInvalidApiKey).toBe(false);
+      expect(result.parsedError).toMatchObject({
+        type: "mint_rate_limited",
+        code: "cashu_mint_rate_limited",
+      });
+      expect(result.retryAfter).toBe("30");
     } finally {
       globalThis.fetch = originalFetch;
     }

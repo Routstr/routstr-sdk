@@ -1,3 +1,4 @@
+import { getTokenMetadata } from "@cashu/cashu-ts";
 import { eligibleForMode } from "./EnclavaTrust";
 import type { EnclavaMode, EnclavaOptions, EnclavaTransport } from "./EnclavaTrust";
 import { EnclavaNotEligibleError, isEnclavaPrewriteError } from "./EnclavaErrors";
@@ -12,6 +13,7 @@ import {
   type ProviderFetch,
 } from "./ProviderFetch";
 import { copyAttestationMetadata, setAttestationMetadata, usageAttestationMetadata, type AttestationMetadata } from "./attestationMetadata";
+import { readAfterWalletSends } from "../wallet/walletSendQueue";
 import { FundingCallers, throwIfFundingAborted } from "../wallet/fundingCancellation";
 import { awaitWithAbort } from "./abortable";
 import { providerKey } from "../utils/providerKey";
@@ -201,6 +203,15 @@ const isForwardableHeaderValue = (value: string): boolean =>
  * fresh budget (see `networkRetryCount` reset in `_handleErrorResponse`).
  */
 const MAX_NETWORK_RETRIES_PER_PROVIDER = 1;
+
+/**
+ * Same-provider mint rotations allowed when the pre-dispatch balance probe
+ * reports that a freshly funded bootstrap token's mint could not be redeemed
+ * (rate-limited or unreachable). Each rotation restores the rejected token to
+ * the wallet and excludes its mint, so a bounded budget only stops a wallet
+ * with several failing mints from depositing forever.
+ */
+const MAX_BOOTSTRAP_MINT_ROTATIONS = 2;
 
 /** Never put spendable credentials (including even a prefix) in SDK logs. */
 const REDACTED_CREDENTIAL = "[REDACTED]";
@@ -2153,7 +2164,7 @@ export class RoutstrClient {
         if (this.treatAsTee(baseUrl, params.mode) && !this.storageAdapter.getApiKey(baseUrl)) {
           this.balanceManager.assertNoUnresolvedTopUp(baseUrl);
         }
-        await this._checkBalance(baseUrl);
+        await this._checkBalance(baseUrl, params.signal);
         const spendResult = await this._spendToken({
           logger: params.logger, mode: params.mode,
           mintUrl, amount: requiredSats, baseUrl, signal: params.signal,
@@ -3629,8 +3640,10 @@ export class RoutstrClient {
             const message = topupResult.message || "";
             const nodeBalanceError = topupResult.parsedError
               ? toInsufficientBalanceError(topupResult.parsedError) : undefined;
+            // BalanceManager marks its own shortfall results; prose matching
+            // stays only for older adapters that returned an untyped message.
             const legacyInsufficient = !topupResult.parsedError?.details &&
-              message.includes("Insufficient balance");
+              (topupResult.insufficientBalance === true || message.includes("Insufficient balance"));
             if (topupResult.fundingUnavailable === "rate-limited-mint") {
               insufficientBalance = new InsufficientBalanceError(
                 topupResult.required ?? params.requiredSats,
@@ -3674,7 +3687,8 @@ export class RoutstrClient {
                 topupResult.providerBaseUrl ?? baseUrl,
                 topupResult.acceptedMints ?? [],
                 topupResult.maxMintBalance ?? 0,
-                topupResult.maxMintUrl ?? ""
+                topupResult.maxMintUrl ?? "",
+                message || undefined
               );
               tryNextProvider = true;
             } else if (
@@ -3696,22 +3710,22 @@ export class RoutstrClient {
               insufficientBalance = nodeBalanceError;
               tryNextProvider = true;
             } else if (legacyInsufficient) {
-              // Legacy local-wallet prose, not the node's structured 402 amounts.
-              // Parse decimals and the largest-mint hint so the final 402
-              // JSON reports the real shortfall instead of 0/"".
+              // Local-wallet shortfall, not the node's structured 402 amounts.
+              // Prefer BalanceManager's typed numbers; fall back to parsing
+              // legacy prose so the final 402 JSON still reports real amounts.
               const needMatch = message.match(/need ([\d.]+)/);
               const haveMatch = message.match(/have ([\d.]+)/);
               const maxMintMatch = message.match(
                 /Largest mint balance: ([\d.]+) sats from (\S+)/
               );
-              const required = needMatch
-                ? parseFloat(needMatch[1])
-                : params.requiredSats;
-              const available = haveMatch ? parseFloat(haveMatch[1]) : 0;
-              const maxMintBalance = maxMintMatch
-                ? parseFloat(maxMintMatch[1])
-                : 0;
-              const maxMintUrl = maxMintMatch ? maxMintMatch[2] : "";
+              const required = topupResult.required ??
+                (needMatch ? parseFloat(needMatch[1]) : params.requiredSats);
+              const available = topupResult.available ??
+                (haveMatch ? parseFloat(haveMatch[1]) : 0);
+              const maxMintBalance = topupResult.maxMintBalance ??
+                (maxMintMatch ? parseFloat(maxMintMatch[1]) : 0);
+              const maxMintUrl = topupResult.maxMintUrl ??
+                (maxMintMatch ? maxMintMatch[2] : "");
               this._log(params.logger,
                 "DEBUG",
                 `[RoutstrClient] _handleErrorResponse: Insufficient balance, need=${required}, have=${available}; trying next provider`
@@ -4999,14 +5013,16 @@ export class RoutstrClient {
   /**
    * Check wallet balance and throw if insufficient
    */
-  private async _checkBalance(baseUrl: string): Promise<void> {
+  private async _checkBalance(baseUrl: string, signal?: AbortSignal): Promise<void> {
     // If a funded API key already exists in storage its balance lives on the
     // provider — skip the local wallet check.
     if (this.storageAdapter.getApiKey(baseUrl)) {
       return;
     }
 
-    const balances = await this.walletAdapter.getBalances();
+    const balances = await readAfterWalletSends(
+      this.walletAdapter, () => this.walletAdapter.getBalances(), signal
+    );
     const totalBalance = Object.values(balances).reduce((sum, v) => sum + v, 0);
 
     if (totalBalance <= 0) {
@@ -5492,6 +5508,126 @@ export class RoutstrClient {
   }
 
   /**
+   * The mint URL encoded in a Cashu token, or undefined when the token cannot
+   * be decoded. Used only to attribute a provider-reported mint failure to the
+   * mint whose entry in the exclusion set will trigger rotation.
+   */
+  private _mintOfCashuToken(token: string): string | undefined {
+    try {
+      const mint = getTokenMetadata(token).mint;
+      return typeof mint === "string" && mint.length > 0 ? mint : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * A structured mint failure from the provider's balance probe: the provider
+   * could not credit this Cashu credential because its mint was unreachable,
+   * rate-limited, or refused. Sending the inference request would fail with
+   * the same error, so callers rotate the mint before dispatch.
+   */
+  private _mintFailureFromBalance(info: {
+    parsedError?: ParsedCoreError;
+  }): ParsedCoreError | undefined {
+    const parsed = info.parsedError;
+    return parsed && shouldFailoverToAnotherMint(parsed) ? parsed : undefined;
+  }
+
+  /** Funding failure used when a bootstrap token cannot be credited and no
+   *  usable alternative mint exists: the request must not be dispatched. */
+  private _bootstrapMintFailureError(
+    parsedError: ParsedCoreError,
+    failedMintUrl: string,
+    amount: number,
+  ): InsufficientBalanceError {
+    const rateLimited =
+      parsedError.type === CoreErrorType.MINT_RATE_LIMITED ||
+      parsedError.code === CoreErrorCode.CASHU_MINT_RATE_LIMITED;
+    const need = `${Math.ceil(amount)} sats`;
+    // Do not call these sats "available": the mint holds them but the provider
+    // just refused to credit them. Say what failed, what was not sent, and
+    // what the caller can do.
+    const message = rateLimited
+      ? `${failedMintUrl} is rate-limiting requests right now: the ${need} this request needs cannot be credited, so nothing was sent. Retry in a moment, or add funds on another mint this provider accepts.`
+      : `${failedMintUrl} could not be reached or refused the token, so the ${need} this request needs cannot be credited and nothing was sent. Retry with another mint this provider accepts.`;
+    const error = new InsufficientBalanceError(amount, 0, 0, failedMintUrl, message);
+    if (rateLimited) error.fundingUnavailable = "rate-limited-mint";
+    return error;
+  }
+
+  /**
+   * Reclaim a bootstrap token whose mint the provider's balance probe rejected,
+   * record the rate limit, and drop the now-dead stored credential. Returns
+   * true only when the proofs are back in the wallet — an ambiguous or pending
+   * recovery keeps the key/record in place and returns false, because the
+   * background recovery owns cleanup from then on.
+   */
+  private async _restoreRejectedBootstrapToken(args: {
+    baseUrl: string;
+    token: string;
+    failedMintUrl: string;
+    parsedError: ParsedCoreError;
+    retryAfter?: string;
+    signal?: AbortSignal;
+    logger?: SdkLogger;
+  }): Promise<boolean> {
+    const { baseUrl, token, failedMintUrl, parsedError, retryAfter, signal, logger } = args;
+    if (
+      parsedError.type === CoreErrorType.MINT_RATE_LIMITED ||
+      parsedError.code === CoreErrorCode.CASHU_MINT_RATE_LIMITED
+    ) {
+      this.balanceManager.recordMintRateLimit(
+        baseUrl,
+        failedMintUrl,
+        retryAfterDeadline(retryAfter)
+      );
+    }
+    this._log(logger,
+      "WARN",
+      `[RoutstrClient] _spendToken: ${parsedError.type ?? "mint_error"} from ${failedMintUrl} while crediting a bootstrap token at ${baseUrl}; restoring it before dispatch`
+    );
+    let receiveResult:
+      | Awaited<ReturnType<CashuSpender["receiveTokenForRecovery"]>>
+      | undefined;
+    try {
+      receiveResult = await this.cashuSpender.receiveTokenForRecovery(
+        token,
+        signal,
+        { mode: "apikeys", baseUrl, token }
+      );
+    } catch (error) {
+      throwIfFundingAborted(signal);
+      if ((error as Error | undefined)?.name === "AbortError" || isProviderPrewriteError(error)) {
+        throw error;
+      }
+      this._log(logger,
+        "WARN",
+        `[RoutstrClient] _spendToken: Could not restore bootstrap token for ${baseUrl}:`,
+        error
+      );
+    }
+    if (!receiveResult?.success) {
+      this._log(logger,
+        "WARN",
+        `[RoutstrClient] _spendToken: Bootstrap token for ${baseUrl} was not restored (${receiveResult?.pending ? "recovery pending" : receiveResult?.message ?? "unknown error"}); not dispatching a request the provider already rejected`
+      );
+      return false;
+    }
+    this._log(logger,
+      "DEBUG",
+      `[RoutstrClient] _spendToken: Token restored successfully, amount=${receiveResult.amount}`
+    );
+    // Only the credential this probe rejected may be removed: a concurrent
+    // request may have swapped in the provider's canonical API key.
+    if (this.storageAdapter.getApiKey(baseUrl)?.key === token) {
+      this.storageAdapter.removeApiKey(baseUrl);
+    }
+    this.storageAdapter.removeXcashuToken(baseUrl, token);
+    return true;
+  }
+
+  /**
    * Spend a token using CashuSpender with standardized error handling
    */
   private async _spendToken(params: {
@@ -5502,6 +5638,8 @@ export class RoutstrClient {
     baseUrl: string;
     excludeMints?: string[];
     signal?: AbortSignal;
+    /** Internal: rotations already spent on this request's balance probes. */
+    mintPreflightAttempt?: number;
   }): Promise<{
     token: string;
     tokenBalance: number;
@@ -5511,7 +5649,8 @@ export class RoutstrClient {
     selectedMintUrl?: string;
   }> {
     throwIfFundingAborted(params.signal);
-    const { mintUrl, amount, baseUrl, excludeMints = [] } = params;
+    const { mintUrl, amount, baseUrl } = params;
+    let excludeMints = [...(params.excludeMints ?? [])];
 
     this._log(params.logger,
       "DEBUG",
@@ -5534,9 +5673,14 @@ export class RoutstrClient {
     if (parentApiKey && parentApiKey.key.startsWith("cashu")) {
       const probedKey = parentApiKey.key;
       let invalid = false;
+      let probedMintFailure: { parsedError: ParsedCoreError; retryAfter?: string } | undefined;
       try {
         const balanceInfo = await this.balanceManager.getTokenBalance(probedKey, baseUrl, params.mode);
         invalid = balanceInfo.isInvalidApiKey === true;
+        const parsedError = invalid ? undefined : this._mintFailureFromBalance(balanceInfo);
+        if (parsedError) {
+          probedMintFailure = { parsedError, retryAfter: balanceInfo.retryAfter };
+        }
       } catch (e) {
         throwIfFundingAborted(params.signal);
         if (isProviderPrewriteError(e)) throw e;
@@ -5560,6 +5704,38 @@ export class RoutstrClient {
           this.storageAdapter.removeApiKey(baseUrl);
           parentApiKey = null;
         }
+      } else if (probedMintFailure) {
+        // The provider cannot credit this stored token because its mint is
+        // unreachable or rate-limiting: rotate to another supported mint
+        // instead of sending a request that is already known to fail.
+        const failedMintUrl = this._mintOfCashuToken(probedKey) ?? mintUrl;
+        const attempt = params.mintPreflightAttempt ?? 0;
+        if (attempt >= MAX_BOOTSTRAP_MINT_ROTATIONS) {
+          throw this._bootstrapMintFailureError(probedMintFailure.parsedError, failedMintUrl, amount);
+        }
+        const restored = await this._restoreRejectedBootstrapToken({
+          baseUrl,
+          token: probedKey,
+          failedMintUrl,
+          parsedError: probedMintFailure.parsedError,
+          retryAfter: probedMintFailure.retryAfter,
+          signal: params.signal,
+          logger: params.logger,
+        });
+        if (!restored) {
+          throw this._bootstrapMintFailureError(probedMintFailure.parsedError, failedMintUrl, amount);
+        }
+        parentApiKey = null;
+        const nextExclude = [...new Set([...excludeMints, failedMintUrl])];
+        this._log(params.logger,
+          "WARN",
+          `[RoutstrClient] _spendToken: ${probedMintFailure.parsedError.type ?? "mint_error"} from ${failedMintUrl}; retrying provider ${baseUrl} with another supported mint`
+        );
+        return await this._spendToken({
+          ...params,
+          excludeMints: nextExclude,
+          mintPreflightAttempt: attempt + 1,
+        });
       }
     }
 
@@ -5727,28 +5903,70 @@ export class RoutstrClient {
     }
 
     if (tokenBalance === 0 && parentApiKey) {
+      let balanceInfo: Awaited<ReturnType<BalanceManager["getTokenBalance"]>> | undefined;
       try {
-        const balanceInfo = await this.balanceManager.getTokenBalance(
+        balanceInfo = await this.balanceManager.getTokenBalance(
           parentApiKey.key,
           baseUrl, params.mode
-        );
-        tokenBalance = balanceInfo.amount;
-        tokenReserved = balanceInfo.reserved;
-        tokenBalanceUnit = balanceInfo.unit;
-        tokenBalanceUnknown = Boolean(balanceInfo.balanceUnknown);
-        // A fresh key is stored at 0. Save what it holds now, or a request
-        // that fails leaves its deposit hidden from balances and refunds.
-        // This reuses the read above, so there is no extra request.
-        persistApiKeyBalance(
-          this.storageAdapter,
-          baseUrl,
-          parentApiKey.key,
-          balanceInfo
         );
       } catch (e) {
         throwIfFundingAborted(params.signal);
         if (isProviderPrewriteError(e)) throw e;
         this._log(params.logger, "WARN", "Could not get initial API key balance:", e);
+      }
+      const probedToken = parentApiKey.key;
+      const mintFailure = parentApiKey.key.startsWith("cashu") && balanceInfo
+        ? this._mintFailureFromBalance(balanceInfo)
+        : undefined;
+      if (mintFailure && balanceInfo) {
+        // A freshly funded bootstrap token that the provider cannot credit:
+        // restore its proofs and try another supported mint before dispatch.
+        const failedMintUrl = selectedMintUrl ?? this._mintOfCashuToken(probedToken) ?? mintUrl;
+        const attempt = params.mintPreflightAttempt ?? 0;
+        if (attempt >= MAX_BOOTSTRAP_MINT_ROTATIONS) {
+          throw this._bootstrapMintFailureError(mintFailure, failedMintUrl, amount);
+        }
+        const restored = await this._restoreRejectedBootstrapToken({
+          baseUrl,
+          token: probedToken,
+          failedMintUrl,
+          parsedError: mintFailure,
+          retryAfter: balanceInfo.retryAfter,
+          signal: params.signal,
+          logger: params.logger,
+        });
+        if (!restored) {
+          throw this._bootstrapMintFailureError(mintFailure, failedMintUrl, amount);
+        }
+        const nextExclude = [...new Set([...excludeMints, failedMintUrl])];
+        this._log(params.logger,
+          "WARN",
+          `[RoutstrClient] _spendToken: ${mintFailure.type ?? "mint_error"} from ${failedMintUrl}; retrying provider ${baseUrl} with another supported mint`
+        );
+        return await this._spendToken({
+          ...params,
+          excludeMints: nextExclude,
+          mintPreflightAttempt: attempt + 1,
+        });
+      }
+      if (balanceInfo) {
+        tokenBalance = balanceInfo.amount;
+        tokenReserved = balanceInfo.reserved;
+        tokenBalanceUnit = balanceInfo.unit;
+        tokenBalanceUnknown = Boolean(balanceInfo.balanceUnknown);
+        try {
+          // A fresh key is stored at 0. Save what it holds now, or a request
+          // that fails leaves its deposit hidden from balances and refunds.
+          // This reuses the read above, so there is no extra request.
+          persistApiKeyBalance(
+            this.storageAdapter,
+            baseUrl,
+            parentApiKey.key,
+            balanceInfo
+          );
+        } catch (e) {
+          this._log(params.logger, "WARN", "Could not get initial API key balance:", e);
+        }
       }
     }
 

@@ -48,6 +48,58 @@ async function blockedWallet(ctx: Awaited<ReturnType<typeof setup>>) {
 const topup = (signal?: AbortSignal, amount = 7) => ({ mintUrl, baseUrl, amount, token: "key", signal });
 afterEach(() => vi.restoreAllMocks());
 
+describe("wallet balance checks during a send", () => {
+  it("waits for change before checking the client and spender balances", async () => {
+    const ctx = await setup();
+    const blocker = await blockedWallet(ctx);
+    // The first send has reserved the only proof. Both checks share its wallet.
+    let spendable = 0;
+    ctx.wallet.getBalances = async () => ({ [mintUrl]: spendable });
+    const checks = Promise.all([
+      ctx.client["_checkBalance"](baseUrl),
+      ctx.client.getCashuSpender().spend({ mintUrl, baseUrl, amount: 7 }),
+    ]);
+    spendable = 9;
+    blocker.release();
+
+    await expect(checks).resolves.toMatchObject([undefined, { status: "success" }]);
+    await blocker.pending;
+    expect(ctx.sendToken).toHaveBeenCalledTimes(2);
+  });
+
+  it("ignores a balance snapshot that overlapped a swap", async () => {
+    const ctx = await setup();
+    const read = gate();
+    vi.spyOn(ctx.wallet, "getBalances").mockImplementationOnce(async () => {
+      await read.promise;
+      return { [mintUrl]: 0 };
+    });
+    const check = ctx.client["_checkBalance"](baseUrl);
+    const blocker = await blockedWallet(ctx);
+    blocker.release();
+    await blocker.pending;
+    read.release();
+    await expect(check).resolves.toBeUndefined();
+  });
+
+  it("lets a cancelled caller leave without cancelling the other send", async () => {
+    const ctx = await setup();
+    const blocker = await blockedWallet(ctx);
+    const controller = new AbortController();
+    const spend = ctx.client.getCashuSpender().spend({
+      mintUrl, baseUrl, amount: 7, signal: controller.signal,
+    });
+    controller.abort();
+    try {
+      await expect(spend).rejects.toMatchObject({ name: "AbortError" });
+    } finally {
+      blocker.release();
+    }
+    expect((await blocker.pending).success).toBe(true);
+    expect(ctx.sendToken).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("funding cancellation boundaries", () => {
   it("does not fund or dispatch inference when preparation resumes after abort", async () => {
     const ctx = await setup();

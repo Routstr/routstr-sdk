@@ -4,6 +4,7 @@ import { finalizeEvent, getPublicKey, type Filter, type NostrEvent } from "apple
 import { Observable } from "rxjs";
 import { noopLogger } from "../../core/types";
 import { ModelManager } from "../../discovery/ModelManager";
+import { createEnclavaTransport } from "../../client/EnclavaTrustNode";
 import { createDiscoveryAdapterFromStore, createMemoryDriver, createSdkStore } from "../../storage";
 import { enclavaReleaseContent, nodeTag } from "../fixtures/enclavaAppraisal";
 
@@ -150,7 +151,7 @@ describe("a fresh manager still chases a known withdrawal", () => {
     relay.queries.length = 0;
 
     await expect(instance.primeEnclavaIdentity(origin, releaseSigner, true))
-      .rejects.toThrow(/withdrawn/i);
+      .rejects.toThrow(expect.objectContaining({ code: "ENCLAVA_IDENTITY_WITHDRAWN" }));
     expect(relay.queries.some(query =>
       query["#d"]?.includes("node-a") && query.authors?.includes(getPublicKey(nodeKey)))).toBe(true);
     expect(relay.queries.find(query => query["#d"])!["#u"]).toBeUndefined();
@@ -351,8 +352,45 @@ describe("an unanswered address query is not a verified absence", () => {
     await instance.primeEnclavaIdentity(origin, releaseSigner, true, "attested")
       .catch(() => undefined);
 
+    // A read that did not happen is not a withdrawal: the code says so, so a
+    // caller can retry instead of retiring the node.
+    expect(() => instance.readEnclavaIdentity(origin, releaseSigner, "attested"))
+      .toThrow(expect.objectContaining({
+        code: "ENCLAVA_IDENTITY_UNCONFIRMED",
+        message: expect.stringMatching(/could not be re-confirmed/i),
+      }));
+  });
+
+  it("surfaces an unanswered read as its own prewrite code", async () => {
+    const { manager: instance, discovery } = await manager([listing(now - 100), review(), release()]);
+    const transport = createEnclavaTransport({ modelManager: instance, discoveryAdapter: discovery });
+    relay.failIdentifiers.add("node-a");
+    await expect(transport.assertReady(origin, "required"))
+      .rejects.toMatchObject({ code: "ENCLAVA_IDENTITY_UNCONFIRMED" });
+  });
+
+  it("re-primes a primed origin instead of staying refused after a failed pass", async () => {
+    const { manager: instance, discovery } = await manager([listing(now - 100), review(), release()]);
+    const transport = createEnclavaTransport({ modelManager: instance, discoveryAdapter: discovery });
+    // The relay knows the listing it served in the first place.
+    relay.events.push(listing(now - 100));
+
+    // Cold priming succeeds and latches this origin. Priming once is what keeps
+    // the first request from loading evidence on every call.
+    await transport.assertReady(origin, "required");
+
+    // A forced background pass now cannot read the address, which leaves the
+    // stored listing unconfirmed even though the origin was already primed.
+    relay.failIdentifiers.add("node-a");
+    await transport.prime(true);
     expect(() => instance.readEnclavaIdentity(origin, releaseSigner, "attested"))
       .toThrow(/could not be re-confirmed/i);
+
+    // The relays answer again. Readiness has to recover on its own: a latch that
+    // outlives the evidence turns one unanswered pass into a refusal that lasts
+    // until some later background pass happens to succeed.
+    relay.failIdentifiers.clear();
+    await expect(transport.assertReady(origin, "required")).resolves.toBeUndefined();
   });
 
   it("routes again once the relay answers the exact query", async () => {
