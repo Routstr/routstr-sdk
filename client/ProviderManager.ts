@@ -1733,6 +1733,7 @@ export class ProviderManager {
     attemptedProviders: ReadonlySet<string> = new Set(),
     options: {
       acceptableMintUrls?: string[];
+      requireConfidential?: boolean;
       providerEligible?: (baseUrl: string) => boolean;
       /** Forwarded to the ranking: see {@link ProviderRankingOptions.reAdmitProvider}. */
       reAdmitProvider?: (baseUrl: string) => boolean;
@@ -1754,7 +1755,10 @@ export class ProviderManager {
         basket: WARM_COST_BASKET,
         providerEligible: options.providerEligible,
       }).find(
-        ({ baseUrl }) =>
+        ({ baseUrl, model }) =>
+          // A confidential request needs a node that offers confidential
+          // sessions for this model.
+          (!options.requireConfidential || Boolean(model.confidential_upstream)) &&
           baseUrl !== currentBaseUrl &&
           !attemptedProviders.has(baseUrl) &&
           this.providerAcceptsAnyMint(baseUrl, acceptableMints)
