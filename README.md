@@ -697,46 +697,6 @@ top-ups. `toInsufficientBalanceError(parsed)` converts complete local balances i
 the existing error's **satoshi** units; `error.parsedError` retains millisatoshi
 amounts, pricing, and request context. Retry and provider-failover limits are unchanged.
 
-### Explicit Lightning provider payments
-
-`LightningPayments` is exported from the root and wallet entrypoints. It does not
-pay invoices by itself; automatic funding is described below:
-
-```ts
-const lightning = new LightningPayments();
-const invoice = await lightning.createInvoice({
-  baseUrl: providerUrl, amountSats: 100, purpose: "topup", apiKey: "sk-...",
-});
-// Persist invoice.invoice_id and invoice.bolt11 securely BEFORE external payment.
-const status = await lightning.getInvoiceStatus(providerUrl, invoice.invoice_id);
-if (status.status === "paid") {
-  await lightning.acceptPaidInvoice(providerUrl, status, storageAdapter);
-}
-const refund = await lightning.refundToLightning(providerUrl, "sk-...", "alice@example.com");
-```
-
-Use `purpose: "create"` without an API key for first-time funding. `createInvoice`
-checks that both the provider response and the encoded BOLT11 specify the exact
-requested amount. Use `recoverInvoice(providerUrl, bolt11)` to recover a lost
-status response. Status and recovery credentials can reveal the new API key;
-treat them as secrets. A paid top-up status has `api_key: null` (the caller
-already holds the key), so
-`getInvoiceStatus` / `recoverInvoice` accept a missing key and top-up settlement
-refreshes the stored key with `refreshKeyBalance`; `acceptPaidInvoice` still
-requires a canonical key for a paid create invoice.
-`acceptPaidInvoice` refuses to overwrite a different local provider key and
-refreshes the actual millisat balance instead of adding invoice value locally.
-`refreshKeyBalance` refreshes an existing key after a confirmed payout.
-
-These operations require canonical `sk-` keys (not Cashu bootstrap tokens) for
-top-up/refund and do not retry mutating requests or follow redirects. Unsupported
-v2 endpoints fail explicitly. Persist pending operations in the application and
-coordinate with active requests/refunds/top-ups. An ambiguous payout must remain
-recoverable; do not delete the credential or assume a timeout means funds did not
-move. Refund results preserve provider claim IDs/statuses; `LightningPaymentError`
-preserves the HTTP status and structured detail for reconciliation. The returned
-refund amount is gross debited balance, not necessarily net Lightning proceeds.
-
 A `WalletAdapter` may also implement the optional `sendBolt11(invoice,
 options?)` to pay a BOLT11 as a Cashu melt (NUT-05) from its active mint. It is
 how a provider key can be funded over Lightning when no Cashu token reaches the
@@ -754,8 +714,8 @@ carries the `mintUrl`, `quoteId`, `amount` and `unit` the payment is reconciled
 by, plus the effective `feePaid` and any NUT-08 change. A preimage is included
 when the mint supplies one; many do not, and its absence is not evidence that
 the payment failed. `state: "pending"` means a `PENDING` quote or an unknown
-outcome (including unconfirmed release of reserved proofs): confirm with
-`getInvoiceStatus` or `recoverInvoice` and never re-pay.
+outcome (including unconfirmed release of reserved proofs): confirm with the
+provider and never re-pay.
 `state: "failed"` means the quote ended `UNPAID` and the wallet reclaimed the
 proofs, so another mint or funding path is safe.
 

@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Manual Lightning payment API removed
+
+`LightningPayments` is no longer exported, and its manual operations
+(`acceptPaidInvoice`, `refundToLightning`) are removed. Provider-key Lightning
+funding is automatic through `LightningFunding` (used by `BalanceManager` and
+`RoutstrClient`): settlement stores a new provider key or refreshes the existing
+key's balance internally. The shared `LightningFetcher`, `LightningInvoice`,
+`LightningInvoiceStatus` and `LightningPaymentError` exports remain; no public
+API accepts a manually paid invoice or refunds a key to a Lightning address.
+
 ### A relay that did not answer is not a verdict on an enclave
 
 A merged relay query only completes with its slowest relay, and the evidence
@@ -92,8 +102,8 @@ the adapter has no Lightning capability, behavior is unchanged.
 wallet adapter can pay a BOLT11, it creates a provider invoice for `create` or
 `topup`, pays it once from the active mint via `WalletAdapter.sendBolt11`,
 confirms settlement with the provider (`getInvoiceStatus`, falling back to
-`recoverInvoice`), then calls `acceptPaidInvoice` or `refreshKeyBalance`. It is
-exported from the wallet and root entrypoints.
+`recoverInvoice`), then stores the new provider key or refreshes the existing
+key's balance. It is exported from the wallet and root entrypoints.
 
 - **Payment recovery records persist in the SDK store.** `StorageAdapter` gains optional
   `getLightningInvoices`, `getLightningInvoicesForBaseUrl`,
@@ -143,9 +153,8 @@ exported from the wallet and root entrypoints.
 - **Paid top-ups do not return an `api_key`.** Both providers return
   `api_key: null` for a paid top-up because the caller already holds the key.
   `getInvoiceStatus` / `recoverInvoice` validate `api_key` only when present;
-  top-up settlement refreshes the stored key with `refreshKeyBalance`, while
-  `acceptPaidInvoice` still requires a canonical key and rejects a paid `create`
-  invoice without one.
+  top-up settlement refreshes the stored key, while `create` settlement requires
+  a canonical key and rejects a paid `create` invoice without one.
 
 ### A wallet adapter can pay a BOLT11
 

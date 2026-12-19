@@ -21,22 +21,6 @@ export interface LightningInvoiceStatus {
   expires_at: number;
 }
 
-export interface LightningRefund {
-  refund_id: string;
-  status: string;
-  recipient: string;
-  /** Gross balance debited by the provider, not necessarily net Lightning payout. */
-  sats?: string;
-  msats?: string;
-  /** Lightning routing fee the provider paid, in millisats. */
-  fee_msats?: string;
-  /**
-   * Balance left on the key after the payout (the provider's fee reserve).
-   * A repeat refund replays the same claim; sweep this with a Cashu refund.
-   */
-  remaining_msats?: string;
-}
-
 export class LightningPaymentError extends Error {
   constructor(message: string, public readonly status: number, public readonly detail?: unknown) {
     super(message);
@@ -44,7 +28,7 @@ export class LightningPaymentError extends Error {
   }
 }
 
-/** Explicit provider operations. Never pays invoices, auto-retries a POST, or logs credentials. */
+/** Internal provider Lightning operations. Never pays invoices, auto-retries a POST, or logs credentials. */
 export class LightningPayments {
   constructor(private readonly fetcher: LightningFetcher = (input, init) => fetch(input, init), private readonly timeoutMs = 30_000) {}
 
@@ -147,23 +131,6 @@ export class LightningPayments {
     return status;
   }
 
-  /** Accept a settled create invoice explicitly. Never replace a different stored provider key. */
-  async acceptPaidInvoice(
-    baseUrl: string,
-    status: LightningInvoiceStatus,
-    storage: StorageAdapter,
-    fetcher?: LightningFetcher,
-  ): Promise<void> {
-    this.validateStatus(status);
-    if (status.status !== "paid") throw new Error("Invoice is not settled");
-    if (!status.api_key) throw new Error("Paid create invoice did not include a provider API key");
-    const key = status.api_key;
-    const existing = storage.getApiKey(baseUrl);
-    if (existing && existing.key !== key) throw new Error("A different provider key is already stored; keep the paid invoice for recovery");
-    if (!storage.getApiKey(baseUrl)) storage.setApiKey(baseUrl, key);
-    await this.refreshKeyBalance(baseUrl, key, storage, fetcher);
-  }
-
   async refreshKeyBalance(
     baseUrl: string,
     key: string,
@@ -180,22 +147,5 @@ export class LightningPayments {
     }
     if (storage.getApiKey(baseUrl)?.key !== key) throw new Error("Provider key changed during invoice settlement");
     storage.updateApiKeyBalance(baseUrl, info.balance / 1000, (info.reserved ?? 0) / 1000);
-  }
-
-  /** Refund all available balance to an explicit Lightning address/LNURL. Keep the key for reconciliation. */
-  async refundToLightning(
-    baseUrl: string,
-    apiKey: string,
-    lightningAddress: string,
-    fetcher?: LightningFetcher,
-  ): Promise<LightningRefund> {
-    this.validateKey(apiKey);
-    if (!lightningAddress.trim()) throw new Error("lightningAddress is required");
-    const refund = await this.request<LightningRefund>(baseUrl, "v1/wallet/refund", {
-      lightning_address: lightningAddress,
-    }, apiKey, fetcher);
-    if (typeof refund.refund_id !== "string" || !refund.refund_id || typeof refund.status !== "string" ||
-        typeof refund.recipient !== "string") throw new Error("Invalid provider Lightning refund response");
-    return refund;
   }
 }

@@ -666,7 +666,13 @@ export class LightningFunding {
   ): Promise<LightningFundingResult> {
     if (purpose === "create") {
       try {
-        await this.payments.acceptPaidInvoice(baseUrl, status, this.storageAdapter, fetcher);
+        if (status.status !== "paid") throw new Error("Invoice is not settled");
+        if (!status.api_key) throw new Error("Paid create invoice did not include a provider API key");
+        const key = status.api_key;
+        const existing = this.storageAdapter.getApiKey(baseUrl);
+        if (existing && existing.key !== key) throw new Error("A different provider key is already stored; keep the paid invoice for recovery");
+        if (!existing) this.storageAdapter.setApiKey(baseUrl, key);
+        await this.payments.refreshKeyBalance(baseUrl, key, this.storageAdapter, fetcher);
       } catch (error) {
         // Includes refusing to overwrite a different stored provider key.
         // Keep the paid invoice record recoverable.
