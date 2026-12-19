@@ -236,6 +236,15 @@ function isLightningPendingFunding(error: unknown): error is InsufficientBalance
   return isInsufficientBalanceError(error) && error.lightningPending === true;
 }
 
+/**
+ * A throttled node whose Lightning fallback also failed with no open invoice.
+ * Nothing was paid, so another provider may serve the request instead of
+ * surfacing the node's funding error.
+ */
+function isLightningFailedFunding(error: unknown): error is InsufficientBalanceError & { lightningFailed: true } {
+  return isInsufficientBalanceError(error) && error.lightningFailed === true;
+}
+
 type LightningCreateOutcome =
   | { state: "funded" }
   | { state: "pending"; message: string }
@@ -1279,8 +1288,11 @@ export class RoutstrClient {
         const error = caught.failure;
         // A throttled node gets funded over Lightning, not abandoned for
         // another provider; a pending Lightning invoice also must not fund a
-        // second provider. Propagate the typed funding error instead.
-        if (isThrottledFunding(error) || isLightningPendingFunding(error)) throw error;
+        // second provider. A throttled node whose Lightning fallback already
+        // failed with no invoice open is out of funding options, so let the
+        // ordinary provider failover below run.
+        if ((isThrottledFunding(error) && !isLightningFailedFunding(error)) ||
+          isLightningPendingFunding(error)) throw error;
         if (isProviderTopUpUnresolvedError(error)) {
           unresolvedTopUp = keepUnresolvedTopUp(unresolvedTopUp, error);
         }
@@ -2731,11 +2743,24 @@ export class RoutstrClient {
       } catch (error) {
         if (isThrottledFunding(error) || isLightningPendingFunding(error)) {
           insufficientBalance = error;
-          throttledFunding = true;
+          if (isLightningFailedFunding(error)) {
+            // Lightning fallback tried and failed with no invoice open, so
+            // this node cannot fund the request; fail over instead of stopping.
+            tryNextProvider = true;
+          } else {
+            throttledFunding = true;
+          }
         }
+        const lightningFailed = isLightningFailedFunding(error);
         this._log(params.logger,
           "WARN",
-          `[RoutstrClient] _handleErrorResponse: no compatible alternative mint for ${baseUrl}; ${isThrottledFunding(error) || isLightningPendingFunding(error) ? "not failing over a funding-blocked node" : "trying provider failover"}`,
+          `[RoutstrClient] _handleErrorResponse: no compatible alternative mint for ${baseUrl}; ${
+            lightningFailed
+              ? "failing over after Lightning fallback failed"
+              : isThrottledFunding(error) || isLightningPendingFunding(error)
+                ? "not failing over a funding-blocked node"
+                : "trying provider failover"
+          }`,
           error
         );
       }
@@ -2947,10 +2972,19 @@ export class RoutstrClient {
               insufficientBalance.fundingUnavailable = topupResult.fundingUnavailable;
               insufficientBalance.parsedError = parsedError;
               if (topupResult.lightningPending) insufficientBalance.lightningPending = true;
-              // A throttled node is funded over Lightning; never fail over to
-              // another provider. `throttledFunding` also skips the same-
-              // provider 402 retry below when Lightning did not settle it.
-              throttledFunding = true;
+              if (topupResult.lightningFailed && !topupResult.lightningPending) {
+                // Lightning fallback also failed without leaving an invoice
+                // open: this node cannot fund the request on either rail, so
+                // fail over to a provider that can.
+                insufficientBalance.lightningFailed = true;
+                tryNextProvider = true;
+              } else {
+                // A throttled node is funded over Lightning; never fail over
+                // to another provider while Lightning may still settle it.
+                // `throttledFunding` also skips the same-provider 402 retry
+                // below when Lightning did not settle it.
+                throttledFunding = true;
+              }
             } else if (topupResult.lightningPending) {
               // A Lightning top-up invoice is open; keep the funding reason
               // and do not fail over or retry into a second payment.
@@ -3579,9 +3613,12 @@ export class RoutstrClient {
           throwIfFundingAborted(params.signal);
           // A throttled node is funded over Lightning, not abandoned for
           // another provider; a pending Lightning invoice also must not fund
-          // a second provider. Propagate the typed funding error.
-          if (isThrottledFunding(error) || isLightningPendingFunding(error)) throw error;
-          if (isProviderMintBalanceError(error) || isRefundPendingKeyError(error) || isProviderPrewriteError(error) || isProviderTopUpUnresolvedError(error)) {
+          // a second provider. A throttled node whose Lightning fallback
+          // already failed with no invoice open can fail over like any other
+          // unfundable provider.
+          if ((isThrottledFunding(error) && !isLightningFailedFunding(error)) ||
+            isLightningPendingFunding(error)) throw error;
+          if (isLightningFailedFunding(error) || isProviderMintBalanceError(error) || isRefundPendingKeyError(error) || isProviderPrewriteError(error) || isProviderTopUpUnresolvedError(error)) {
             if (isProviderPrewriteError(error) || isProviderTopUpUnresolvedError(error)) {
               if (isProviderPrewriteError(error)) prewriteError ??= error;
               // A funded but blocked node is not a transport failure; strike it
@@ -3606,6 +3643,7 @@ export class RoutstrClient {
               `[RoutstrClient] _handleErrorResponse: ${error.name} on ${nextProvider}; trying another provider`
             );
             if (isProviderMintBalanceError(error)) providerMintBalance ??= error;
+            if (isThrottledFunding(error)) insufficientBalance ??= error;
             attemptedForSpend.add(nextProvider);
             failures.attemptedProviders.add(nextProvider);
             failures.providerWideExclusions.add(nextProvider);
@@ -5076,6 +5114,20 @@ export class RoutstrClient {
                     ? outcome.message
                     : "A Lightning funding invoice is still open; not starting a second deposit",
                 );
+              } else if (!(outcome.state === "unavailable" && outcome.reason === "adapter-cannot-pay")) {
+                // Lightning capability existed, was attempted and failed with
+                // no invoice open: record that this node cannot be funded on
+                // either rail so routing can fail over instead of stopping on
+                // the Cashu error. Without a payer, behavior stays unchanged.
+                if (!cashuFailure) {
+                  cashuFailure = Object.assign(
+                    new Error(`Cashu funding unavailable: ${spendResult?.error ?? "unknown error"}`),
+                    { fundingUnavailable: spendResult?.errorDetails?.fundingUnavailable },
+                  );
+                }
+                if (typeof cashuFailure === "object" && cashuFailure !== null) {
+                  (cashuFailure as { lightningFailed?: true }).lightningFailed = true;
+                }
               }
             }
 

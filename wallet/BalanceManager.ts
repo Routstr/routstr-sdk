@@ -1817,9 +1817,10 @@ export class BalanceManager {
 
   /**
    * Lightning fallback for a Cashu top-up that could not be assembled.
-   * Returns a replacement TopUpResult only when Lightning funded the key or
-   * left a pending invoice; otherwise `undefined` so the caller returns the
-   * original Cashu failure unchanged.
+   * Returns a replacement TopUpResult when Lightning funded the key, left a
+   * pending invoice, or failed without an open invoice (marked
+   * `lightningFailed`). Returns `undefined` when Lightning was never attempted
+   * so the caller returns the original Cashu failure unchanged.
    */
   private async _tryLightningTopUp(
     baseUrl: string,
@@ -1836,9 +1837,10 @@ export class BalanceManager {
   }
 
   /**
-   * Melt one invoice from a pinned mint. `undefined` means no invoice was
-   * created or dispatched, so the caller may report its own failure; a
-   * `pending` result is terminal for this funding operation.
+   * Melt one invoice from a pinned mint. `undefined` means Lightning was not
+   * attempted for this deposit; a `pending` result is terminal for this funding
+   * operation; any other non-success result returns the original Cashu failure
+   * marked `lightningFailed` so the caller can fail over safely.
    */
   private async _lightningTopUp(
     baseUrl: string,
@@ -1876,6 +1878,14 @@ export class BalanceManager {
           "A Lightning invoice is open for this provider's top-up, but payment is not confirmed yet",
         );
       }
+      // A definitive failure with no open invoice leaves no payment in flight:
+      // keep the original Cashu shortfall but record that Lightning could not
+      // fund this node either, so callers may fail over. Without a payer,
+      // behavior stays unchanged.
+      if (result.state === "unavailable" && result.reason === "adapter-cannot-pay") {
+        return undefined;
+      }
+      return { ...failure, success: false, lightningFailed: true };
     } catch (error) {
       if (coordinator.hasOpenPendingInvoice(baseUrl, "topup")) {
         return this._lightningPendingFailure(
@@ -1887,8 +1897,8 @@ export class BalanceManager {
       this.logger.warn(
         `LightningFunding: top-up over Lightning failed for ${baseUrl}: ${error instanceof Error ? error.message : "unknown error"}`
       );
+      return { ...failure, success: false, lightningFailed: true };
     }
-    return undefined;
   }
 
   /**
