@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Manual Lightning payment API removed
+
+`LightningPayments` is no longer exported, and its manual operations
+(`acceptPaidInvoice`, `refundToLightning`) are removed. Provider-key Lightning
+funding is automatic through `LightningFunding` (used by `BalanceManager` and
+`RoutstrClient`): settlement stores a new provider key or refreshes the existing
+key's balance internally. The shared `LightningFetcher`, `LightningInvoice`,
+`LightningInvoiceStatus` and `LightningPaymentError` exports remain; no public
+API accepts a manually paid invoice or refunds a key to a Lightning address.
+
 ### A relay that did not answer is not a verdict on an enclave
 
 A merged relay query only completes with its slowest relay, and the evidence
@@ -92,8 +102,8 @@ the adapter has no Lightning capability, behavior is unchanged.
 wallet adapter can pay a BOLT11, it creates a provider invoice for `create` or
 `topup`, pays it once from the active mint via `WalletAdapter.sendBolt11`,
 confirms settlement with the provider (`getInvoiceStatus`, falling back to
-`recoverInvoice`), then calls `acceptPaidInvoice` or `refreshKeyBalance`. It is
-exported from the wallet and root entrypoints.
+`recoverInvoice`), then stores the new provider key or refreshes the existing
+key's balance. It is exported from the wallet and root entrypoints.
 
 - **Payment recovery records persist in the SDK store.** `StorageAdapter` gains optional
   `getLightningInvoices`, `getLightningInvoicesForBaseUrl`,
@@ -143,9 +153,8 @@ exported from the wallet and root entrypoints.
 - **Paid top-ups do not return an `api_key`.** Both providers return
   `api_key: null` for a paid top-up because the caller already holds the key.
   `getInvoiceStatus` / `recoverInvoice` validate `api_key` only when present;
-  top-up settlement refreshes the stored key with `refreshKeyBalance`, while
-  `acceptPaidInvoice` still requires a canonical key and rejects a paid `create`
-  invoice without one.
+  top-up settlement refreshes the stored key, while `create` settlement requires
+  a canonical key and rejects a paid `create` invoice without one.
 
 ### A wallet adapter can pay a BOLT11
 
@@ -424,6 +433,33 @@ node's own status rather than being retried.
   (`all_spent` | `none_spent` | `mixed` | `unknown`).
 - A `settled_cleanup_pending` row still needs only the local cleanup and makes
   no network calls.
+
+### A caller that gives up before the first token cools that model on the provider
+
+- When the caller's own signal aborts with no response headers, and the wait
+  already exceeded `CLIENT_ABORT_STALL_MS` (15 s), the client records a
+  model-scoped failure for that provider (reason
+  `Client aborted before first token`). The abort is a measurement of
+  first-token latency, not only a cancellation: without it the retry that
+  follows re-selects the same silent node and waits again, which is how one
+  slow provider looks like a broken node.
+- Deliberately narrow. Model-scoped only (10 s, doubling like any other
+  model-scoped strike), and path-scoped when the request pinned a model path,
+  matching the success and stream-stall scopes; never a provider-wide or
+  transport strike. Excluded: a wait shorter than the threshold (ordinary
+  cancellation), our own inference deadline (already handled as a transport
+  fault), pre-write refusals, non-streaming requests (their headers wait for
+  the whole answer), and any abort after headers have arrived.
+- The wait is measured from **transport-confirmed submission**
+  (`PROVIDER_SUBMITTED`, called by the attested transport when the request
+  bytes are committed and by the ambient fetch at dispatch). Time spent in
+  Enclava appraisal before anything was sent does not count, and an abort whose
+  submission is unknown is skipped. The failure time and abort state are
+  snapshotted before any lifecycle I/O, so a signal that flips during a slow
+  lifecycle write cannot turn an ordinary transport failure into a cooldown.
+- `RoutstrClientConfig.clientAbortStallMs` (and the internal per-request
+  override) adjusts the threshold for hosts that know their callers' patience.
+
 
 ## 0.6.1
 

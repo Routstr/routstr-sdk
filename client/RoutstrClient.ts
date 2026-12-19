@@ -10,6 +10,7 @@ import {
   ProviderPrewriteError,
   isProviderDeadlineError,
   isProviderPrewriteError,
+  PROVIDER_SUBMITTED,
   type ProviderFetch,
 } from "./ProviderFetch";
 import { copyAttestationMetadata, setAttestationMetadata, usageAttestationMetadata, type AttestationMetadata } from "./attestationMetadata";
@@ -117,7 +118,7 @@ import {
   type UsageTrackingData,
 } from "./usage";
 import { inspectSSEWebStream, isEventStreamContentType } from "./sse";
-import { createDeadlineHandle, withProgress, type InferenceDeadlines } from "./deadlines";
+import { CLIENT_ABORT_STALL_MS, createDeadlineHandle, withProgress, type InferenceDeadlines } from "./deadlines";
 import {
   isTinfoilModel,
   getTinfoilUpstreamModelId,
@@ -647,6 +648,13 @@ export interface RoutstrClientConfig {
    * Defaults to the SDK fee reserve calculated separately for each invoice.
    */
   lightningMaxFeeSats?: number;
+  /**
+   * Minimum wait before a caller abort with no response headers is treated as
+   * evidence about the provider instead of plain cancellation. Defaults to
+   * `CLIENT_ABORT_STALL_MS` (15 s). Raise it where users cancel often; lower it
+   * only when the host knows its callers give up quickly.
+   */
+  clientAbortStallMs?: number;
 }
 
 // The private field cannot be copied (even by spreading a genuine handle).
@@ -719,6 +727,7 @@ export class RoutstrClient {
   private readonly lightningMaxFeeSats?: number;
   /** Discovery-owned check for "is this URL's disable only a missing review". */
   private reviewPolicy?: (baseUrl: string) => boolean;
+  private clientAbortStallMs?: number;
 
   /** In-flight topup promises keyed by `${baseUrl}:${apiKey}`. Concurrent
    *  callers — proactive spin-offs and 402 handlers alike — share a single
@@ -771,6 +780,7 @@ export class RoutstrClient {
     if (!validFeeCap(options.lightningMaxFeeSats)) throw new RangeError("lightningMaxFeeSats must be a non-negative integer");
     this.lightningMaxFeeSats = options.lightningMaxFeeSats;
     this.reviewPolicy = options.enclavaReviewOverridable;
+    this.clientAbortStallMs = options.clientAbortStallMs;
     // Use provided ProviderManager or create a new one
     this.providerManager =
       options.providerManager ??
@@ -1834,6 +1844,12 @@ export class RoutstrClient {
     signal?: AbortSignal;
     /** Local per-attempt budgets; see RouteRequestParams.deadlines. */
     deadlines?: InferenceDeadlines;
+    /**
+     * Minimum wait before a caller abort counts as a stall signal for this
+     * provider. Defaults to CLIENT_ABORT_STALL_MS; only tests and deployments
+     * that already know their callers' patience need to override it.
+     */
+    clientAbortStallMs?: number;
     /** SDK-pinned model path for this request, if any. */
     autoModelPath?: ModelPathPin;
     /** Caller forced a provider: never fail over to another node. */
@@ -1868,6 +1884,10 @@ export class RoutstrClient {
       throw new DOMException("The operation was aborted.", "AbortError");
     }
 
+    // Whether this request streams. It decides both the deadline shape below
+    // and whether a caller abort says anything about first-token latency.
+    const streamingRequest = (body as { stream?: unknown } | undefined)?.stream === true;
+
     // Local budgets for this attempt. `signal` from here on is the composed
     // one, so the fetch AND the body read are both bounded: a provider that
     // accepts the connection and then goes quiet no longer holds the request
@@ -1880,7 +1900,7 @@ export class RoutstrClient {
       // `stream: false` the headers do not arrive until generation finishes, so
       // the short headers budget would kill a legitimately slow answer. Those
       // get the (disabled by default) body budget instead.
-      streaming: (body as { stream?: unknown } | undefined)?.stream === true,
+      streaming: streamingRequest,
     });
     const attemptSignal = deadline.signal;
 
@@ -1918,6 +1938,11 @@ export class RoutstrClient {
     // before any dispatch was selected: nothing was written, so ordinary
     // retry/failover is correct.
     let dispatchDecision: { fetch: ProviderFetch; attested: boolean } | undefined;
+    // Set when the transport confirms the request bytes are being written
+    // (see PROVIDER_SUBMITTED). Undefined means submission is unknown: an
+    // abort then says nothing about how long the provider sat silent, so the
+    // catch below skips abort-based demotion.
+    let providerSubmittedAt: number | undefined;
     const releaseHold = trackInFlight(providerKey(baseUrl, token), signal);
     try {
       const url = providerRequestUrl(baseUrl, path);
@@ -1972,6 +1997,21 @@ export class RoutstrClient {
       // paid bytes over plain HTTPS.
       dispatchDecision = this.selectProviderDispatch(baseUrl, params.mode, { inference: true });
       let response: Response;
+      const dispatchInit: RequestInit = {
+        method,
+        headers,
+        body: requestBodyText,
+        signal: attemptSignal,
+      };
+      // The transport calls this once the request bytes are committed. An
+      // attested transport spends seconds appraising the channel before that;
+      // counting that time would cool a model the node was never asked.
+      Object.defineProperty(dispatchInit, PROVIDER_SUBMITTED, {
+        value: () => {
+          providerSubmittedAt = Date.now();
+        },
+        enumerable: true,
+      });
       try {
         const dispatch = guardedProviderFetch(baseUrl, dispatchDecision.fetch);
         response = tinfoilEnabled
@@ -1990,12 +2030,7 @@ export class RoutstrClient {
                 signal: attemptSignal,
               }
             )
-          : await dispatch(url, {
-              method,
-              headers,
-              body: requestBodyText,
-              signal: attemptSignal,
-            });
+          : await dispatch(url, dispatchInit);
       } catch (error) {
         // A local deadline that expires before headers must not be mistaken
         // for a caller abort: the caller did not cancel, the provider stalled.
@@ -2181,6 +2216,16 @@ export class RoutstrClient {
       (response as any).deadlineExpired = () => deadline.timedOut();
       return response;
     } catch (error: any) {
+      // Snapshot the failure before any await below: a slow lifecycle write can
+      // let the caller's signal flip while we wait, and reading the signal or
+      // the clock afterwards would turn an ordinary transport failure into a
+      // cooldown.
+      const failedAt = Date.now();
+      const callerAbortedAtFailure = signal?.aborted === true;
+      const failureIsCallerAbort =
+        callerAbortedAtFailure && (error === signal?.reason || error?.name === "AbortError");
+      const localTimeoutAtFailure = deadline.timedOut();
+      const providerSubmittedAtFailure = providerSubmittedAt;
       releaseHold();
       if (attempt && !headersReceived) await params.lifecycle?.updateAttempt(attempt.attemptId, {
         endedAt: Date.now(), outcome: signal?.aborted || error?.name === "AbortError" ? "aborted" : "failed",
@@ -2198,8 +2243,59 @@ export class RoutstrClient {
         (error as { cause?: { code?: unknown } })?.cause?.code;
       // A local deadline is a provider stall, not a caller abort: it must reach
       // the failover path even though the composed signal is now aborted.
-      const localTimeout = deadline.timedOut();
+      const localTimeout = localTimeoutAtFailure;
       const networkFailure = isNetworkErrorMessage(transportMessage) || isNetworkErrorCode(transportCode);
+      // A caller that gives up with no response headers has measured this
+      // provider's first-token latency for us: the node sat silent longer than
+      // the caller would wait, and the retry that follows would otherwise pick
+      // the same node and wait again. Record a model-scoped cooldown so it does
+      // not. Excluded here: our own deadline (handled below as a transport
+      // fault), a pre-write refusal (it says nothing about speed), anything
+      // after headers (bytes already flowed), and waits short enough that
+      // ordinary cancellation is the likelier explanation.
+      const abortStallMs =
+        params.clientAbortStallMs ?? this.clientAbortStallMs ?? CLIENT_ABORT_STALL_MS;
+      // Scope: the same canonical model id and pinned-path identity that
+      // recordSuccess and the stream-stall path use, so a path-scoped abort
+      // cools only that path and a sibling success can still lift it.
+      const abortScopeModelId = params.selectedModel
+        ? this._canonicalRequestModelId(params.selectedModel, params.requestedModelId)
+        : params.requestedModelId;
+      const abortPinnedPath = this._findModelPathHeader(params.baseHeaders);
+      const abortScopeModelPath = abortPinnedPath
+        ? canonicalModelPath(abortPinnedPath) ?? undefined
+        : undefined;
+      // Streaming only: a non-streaming generation legitimately returns no
+      // headers until the whole answer is ready, so a caller giving up after
+      // 15 s says nothing about a stalled first token. The clock runs from
+      // transport-confirmed submission; when submission is unknown (an
+      // appraisal abort, a transport that never reported), no demotion.
+      const abortWaitMs =
+        providerSubmittedAtFailure !== undefined ? failedAt - providerSubmittedAtFailure : -1;
+      if (
+        streamingRequest &&
+        !headersReceived &&
+        failureIsCallerAbort &&
+        !localTimeoutAtFailure &&
+        !isProviderPrewriteError(error) &&
+        abortScopeModelId !== undefined &&
+        providerSubmittedAtFailure !== undefined &&
+        abortWaitMs >= abortStallMs
+      ) {
+        this.providerManager.markFailed(
+          baseUrl,
+          "Client aborted before first token",
+          abortScopeModelId,
+          abortScopeModelPath
+        );
+        this._log(params.logger, "WARN", "[RoutstrClient] Client aborted before the first token; cooling this model on the provider", {
+          baseUrl,
+          modelId: abortScopeModelId,
+          modelPath: abortScopeModelPath,
+          waitedMs: abortWaitMs,
+          thresholdMs: abortStallMs,
+        });
+      }
       if (!headersReceived && !signal?.aborted && isProviderPrewriteError(error)) {
         deadline.dispose();
         return await this._handleErrorResponse(params, token, -1, undefined, undefined,

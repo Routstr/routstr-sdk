@@ -1108,7 +1108,7 @@ describe("LightningFunding coordinator", () => {
     const storage = (await setupStorage()).storage;
     const { wallet, sendBolt11 } = setupWallet();
     // The conflicting key appears after the invoice/melt started, so create
-    // cannot pre-check it; acceptPaidInvoice must refuse to overwrite it.
+    // cannot pre-check it; settlement must refuse to overwrite it.
     sendBolt11.mockImplementationOnce(async () => {
       storage.setApiKey(baseUrl, "sk-other");
       return paidMelt();

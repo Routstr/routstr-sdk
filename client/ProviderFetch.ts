@@ -4,6 +4,19 @@ import { hasBrand, markError } from "../core/errorBrand";
 export type ProviderFetch = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 export type ProviderFetchResolver = (baseUrl: string) => ProviderFetch;
 
+/**
+ * Optional callback a transport invokes once the request bytes are being
+ * written (or, for the ambient fetch, the dispatch is handed to the runtime).
+ *
+ * A caller abort before this point says nothing about how long the provider
+ * took to answer: the attested transport spends that time appraising a TLS
+ * channel before sending anything. Symbol.for so independently bundled
+ * entrypoints agree on the key, and a symbol so fetch option validation
+ * (`Object.keys(init)`) never treats it as an unknown field.
+ */
+export const PROVIDER_SUBMITTED = Symbol.for("@routstr/sdk:providerSubmitted");
+export type ProviderSubmittedNotifier = () => void;
+
 /** Internal SDK deadline: unlike caller cancellation, eligible for pre-write failover. */
 export class ProviderDeadlineError extends Error {
   constructor(message: string) {
@@ -55,7 +68,11 @@ export function guardedProviderFetch(baseUrl: string, fetchImpl: ProviderFetch):
 }
 
 export const ambientProviderFetch: ProviderFetchResolver = baseUrl =>
-  guardedProviderFetch(baseUrl, (input, init) => globalThis.fetch(input, init));
+  guardedProviderFetch(baseUrl, (input, init) => {
+    const notify = (init as Record<PropertyKey, unknown> | undefined)?.[PROVIDER_SUBMITTED];
+    if (typeof notify === "function") (notify as ProviderSubmittedNotifier)();
+    return globalThis.fetch(input, init);
+  });
 
 /** Do not match arbitrary TimeoutError names: only an SDK deadline carries this brand. */
 export function isProviderDeadlineError(error: unknown): error is ProviderDeadlineError {

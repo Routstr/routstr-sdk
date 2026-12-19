@@ -48,6 +48,25 @@ import { ProviderDeadlineError } from "./ProviderFetch";
 export const DEFAULT_TTFB_TIMEOUT_MS = 180_000;
 
 /**
+ * How long a caller must wait with no response headers before its own abort is
+ * treated as evidence about this provider rather than as impatience.
+ *
+ * A caller that gives up before the first byte has measured this provider's
+ * first-token latency for us: the provider sat silent longer than the caller
+ * was willing to wait, and the retry that follows would otherwise pick the same
+ * node and wait again. It is only a measurement once the wait is long enough
+ * that ordinary cancellation (a user pressing stop, a session switching away)
+ * is the less likely explanation — 15 s is far outside the healthy band (p50
+ * 4.9 s, p99 33.5 s across measured traffic) while still inside every client
+ * timeout we have observed.
+ *
+ * This does not shorten anything: it records a model-scoped cooldown, which is
+ * 10 s on the first strike and doubles from there. The provider keeps serving
+ * every other model, and a first token lifts it immediately.
+ */
+export const CLIENT_ABORT_STALL_MS = 15_000;
+
+/**
  * A started stream may stay silent this long between chunks before it is
  * treated as stalled.
  *

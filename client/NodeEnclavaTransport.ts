@@ -28,7 +28,7 @@ import { isNetworkErrorCode, isTransientSocketErrorCode } from "../wallet/tokenU
 import { proofBackoffMs } from "./enclavaProofBackoff";
 import { EnclavaProviderPrewriteError } from "./EnclavaErrors";
 export { EnclavaProviderPrewriteError } from "./EnclavaErrors";
-import { ProviderDeadlineError, isProviderDeadlineError, isProviderPrewriteError, type ProviderFetch } from "./ProviderFetch";
+import { PROVIDER_SUBMITTED, ProviderDeadlineError, isProviderDeadlineError, isProviderPrewriteError, type ProviderFetch, type ProviderSubmittedNotifier } from "./ProviderFetch";
 
 export function createNodeEnclavaAppraiser(verifier: EnclavaWasmVerifier, wasmFile: string | URL | Uint8Array): EnclavaAppraiser {
   const init = verifier.default;
@@ -563,6 +563,10 @@ export function createOriginFetch(config: EnclavaProviderConfig, proofHolds: Pro
 
   return async function providerFetch(input, init) {
     const callerSignal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+    // Told when the request bytes are committed. Anything before that is
+    // appraisal, not provider latency: a caller abort during it must not read
+    // as the node keeping the caller waiting.
+    const submittedNotifier = (init as Record<PropertyKey, unknown> | undefined)?.[PROVIDER_SUBMITTED];
     const startedAt = performance.now();
     const deadline = new AbortController();
     // The SDK supplies its own signal: streaming and non-streaming inference
@@ -821,6 +825,9 @@ export function createOriginFetch(config: EnclavaProviderConfig, proofHolds: Pro
           budget.signal.throwIfAborted();
           checkBudget();
           submitted = true;
+          if (typeof submittedNotifier === "function") {
+            (submittedNotifier as ProviderSubmittedNotifier)();
+          }
         },
       }, signal);
       // `listing_id` names the signed claim this request was appraised under: the
