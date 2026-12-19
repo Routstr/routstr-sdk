@@ -231,6 +231,18 @@ function fundingUnavailableReason(error: unknown): FundingUnavailableReason | un
     : undefined;
 }
 
+/**
+ * A provider-reported mint failure that blocks Cashu from that mint without
+ * saying anything about the provider itself: the same temporary conditions are
+ * treated as a rate-limited mint and share its cooldown/rotation path.
+ */
+function isProviderMintUnavailable(parsed?: ParsedCoreError): boolean {
+  return parsed?.type === CoreErrorType.MINT_RATE_LIMITED ||
+    parsed?.code === CoreErrorCode.CASHU_MINT_RATE_LIMITED ||
+    parsed?.type === CoreErrorType.MINT_UNREACHABLE ||
+    parsed?.code === CoreErrorCode.CASHU_MINT_UNREACHABLE;
+}
+
 /** A dispatched Lightning invoice is still open: failover would fund twice. */
 function isLightningPendingFunding(error: unknown): error is InsufficientBalanceError & { lightningPending: true } {
   return isInsufficientBalanceError(error) && error.lightningPending === true;
@@ -2701,13 +2713,18 @@ export class RoutstrClient {
       retryCount < MAX_RETRIES_PER_PROVIDER
     ) {
       const failedMintUrl = params.selectedMintUrl || mintUrl;
-      if (parsedError.type === CoreErrorType.MINT_RATE_LIMITED) {
+      if (isProviderMintUnavailable(parsedError)) {
         this.balanceManager.recordMintRateLimit(
           baseUrl, failedMintUrl, retryAfterDeadline(upstream?.headers["retry-after"])
         );
       }
+      // A cooldown-blocked mint stays eligible as a Lightning melt payer; the
+      // recorded cooldown already excludes it from the Cashu deposit.
       const excludeMints = Array.from(
-        new Set([...(params.excludeMints || []), failedMintUrl])
+        new Set([
+          ...(params.excludeMints || []),
+          ...(isProviderMintUnavailable(parsedError) ? [] : [failedMintUrl]),
+        ])
       );
 
       this._log(params.logger,
@@ -4771,15 +4788,20 @@ export class RoutstrClient {
     const rateLimited =
       parsedError.type === CoreErrorType.MINT_RATE_LIMITED ||
       parsedError.code === CoreErrorCode.CASHU_MINT_RATE_LIMITED;
+    const unreachable =
+      parsedError.type === CoreErrorType.MINT_UNREACHABLE ||
+      parsedError.code === CoreErrorCode.CASHU_MINT_UNREACHABLE;
     const need = `${Math.ceil(amount)} sats`;
     // Do not call these sats "available": the mint holds them but the provider
     // just refused to credit them. Say what failed, what was not sent, and
     // what the caller can do.
     const message = rateLimited
       ? `${failedMintUrl} is rate-limiting requests right now: the ${need} this request needs cannot be credited, so nothing was sent. Retry in a moment, or add funds on another mint this provider accepts.`
-      : `${failedMintUrl} could not be reached or refused the token, so the ${need} this request needs cannot be credited and nothing was sent. Retry with another mint this provider accepts.`;
+      : unreachable
+        ? `${failedMintUrl} is unreachable from the provider right now: the ${need} this request needs cannot be credited, so nothing was sent. Retry in a moment, or add funds on another mint this provider accepts.`
+        : `${failedMintUrl} could not be reached or refused the token, so the ${need} this request needs cannot be credited and nothing was sent. Retry with another mint this provider accepts.`;
     const error = new InsufficientBalanceError(amount, 0, 0, failedMintUrl, message);
-    if (rateLimited) error.fundingUnavailable = "rate-limited-mint";
+    if (rateLimited || unreachable) error.fundingUnavailable = "rate-limited-mint";
     return error;
   }
 
@@ -4800,10 +4822,7 @@ export class RoutstrClient {
     logger?: SdkLogger;
   }): Promise<boolean> {
     const { baseUrl, token, failedMintUrl, parsedError, retryAfter, signal, logger } = args;
-    if (
-      parsedError.type === CoreErrorType.MINT_RATE_LIMITED ||
-      parsedError.code === CoreErrorCode.CASHU_MINT_RATE_LIMITED
-    ) {
+    if (isProviderMintUnavailable(parsedError)) {
       this.balanceManager.recordMintRateLimit(
         baseUrl,
         failedMintUrl,
@@ -4953,7 +4972,11 @@ export class RoutstrClient {
           throw this._bootstrapMintFailureError(probedMintFailure.parsedError, failedMintUrl, amount);
         }
         parentApiKey = null;
-        const nextExclude = [...new Set([...excludeMints, failedMintUrl])];
+        // A cooldown-blocked mint stays usable as a Lightning melt payer, so
+        // it is tracked by the cooldown rather than hard-excluded.
+        const nextExclude = isProviderMintUnavailable(probedMintFailure.parsedError)
+          ? excludeMints
+          : [...new Set([...excludeMints, failedMintUrl])];
         this._log(params.logger,
           "WARN",
           `[RoutstrClient] _spendToken: ${probedMintFailure.parsedError.type ?? "mint_error"} from ${failedMintUrl}; retrying provider ${baseUrl} with another supported mint`
@@ -5165,7 +5188,9 @@ export class RoutstrClient {
         if (!restored) {
           throw this._bootstrapMintFailureError(mintFailure, failedMintUrl, amount);
         }
-        const nextExclude = [...new Set([...excludeMints, failedMintUrl])];
+        const nextExclude = isProviderMintUnavailable(mintFailure)
+          ? excludeMints
+          : [...new Set([...excludeMints, failedMintUrl])];
         this._log(params.logger,
           "WARN",
           `[RoutstrClient] _spendToken: ${mintFailure.type ?? "mint_error"} from ${failedMintUrl}; retrying provider ${baseUrl} with another supported mint`

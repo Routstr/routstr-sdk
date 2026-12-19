@@ -224,21 +224,23 @@ describe("RoutstrClient._handleErrorResponse — apikeys bootstrap, 503 mint_unr
     expect(getBalanceSpy).not.toHaveBeenCalled();
     expect(refundSpy).not.toHaveBeenCalled();
     // mint_unreachable is retryable: the failure identified the mint, not the
-    // provider, so the failed mint is excluded and the SAME provider is
-    // retried with a fresh token from another mint — no provider failover.
+    // provider, so the SAME provider is retried with a fresh token — no
+    // provider failover. The unreachable mint shares the rate-limit cooldown
+    // (so it can still pay a Lightning invoice), not a blanket exclusion.
     expect(spendSpy).toHaveBeenCalledWith({
       mintUrl: MINT_URL,
       amount: 100,
       baseUrl: BASE_URL,
-      excludeMints: [MINT_URL],
+      excludeMints: [],
     });
+    expect(client.getBalanceManager().getRateLimitedMints(BASE_URL)).toContain(MINT_URL);
     expect(providerManager.markFailed).not.toHaveBeenCalled();
     expect(providerManager.findNextBestProvider).not.toHaveBeenCalled();
     expect(makeRequestSpy).toHaveBeenCalledOnce();
     const retryParams = makeRequestSpy.mock.calls[0][0];
     expect(retryParams.baseUrl).toBe(BASE_URL);
     expect(retryParams.token).toBe("cashu_fresh_failover_token");
-    expect(retryParams.excludeMints).toEqual([MINT_URL]);
+    expect(retryParams.excludeMints).toEqual([]);
     expect(retryParams.selectedMintUrl).toBe(
       "https://fallback-mint.example.com"
     );

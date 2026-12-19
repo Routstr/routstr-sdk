@@ -498,6 +498,62 @@ describe("LightningFunding wiring: create path", () => {
     expect(fetcher).not.toHaveBeenCalled();
   });
 
+  it("funds over Lightning after a bootstrap token's mint is reported unreachable", async () => {
+    const { client, storage, wallet, sendBolt11 } = createClient();
+    wallet.getBalances = async () => ({ [MINT_URL]: 500 });
+    wallet.getMintUnits = () => ({ [MINT_URL]: "sat" });
+    wallet.sendToken = vi.fn(async () => "cashu_fresh_token");
+    wallet.receiveToken = async () => ({ success: true, amount: 140, unit: "sat" });
+    let tokenBalance = "cashu_fresh_token";
+    const originalSet = storage.setApiKey.bind(storage);
+    storage.setApiKey = (baseUrl, key) => {
+      tokenBalance = key;
+      originalSet(baseUrl, key);
+    };
+    const unreachable = JSON.stringify({
+      error: {
+        message: "Cashu mint is unreachable",
+        type: "mint_unreachable",
+        code: "cashu_mint_unreachable",
+      },
+      request_id: "req-unreachable",
+    });
+    let walletInfoCalls = 0;
+    const fetcher = vi.fn(async (input: RequestInfo | URL, init: RequestInit = {}) => {
+      const url = String(input);
+      if (url.endsWith("/v1/wallet/info")) {
+        walletInfoCalls++;
+        if (tokenBalance === "cashu_fresh_token") {
+          return new Response(unreachable, {
+            status: 503,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify({ balance: 140_000, reserved: 0 }), { status: 200 });
+      }
+      if (url.endsWith("/v2/lightning/invoice")) {
+        return new Response(JSON.stringify(invoice("inv-unreach", 140)), { status: 200 });
+      }
+      if (url.endsWith("/status")) {
+        return new Response(JSON.stringify(paidStatus("sk-unreach", 140)), { status: 200 });
+      }
+      throw new Error(`Unexpected fetch ${url}`);
+    });
+    vi.stubGlobal("fetch", fetcher);
+
+    const result = await (client as any)._spendToken(spendParams(100));
+
+    expect(walletInfoCalls).toBeGreaterThanOrEqual(1);
+    expect(client.getBalanceManager().getRateLimitedMints(BASE_URL)).toContain(MINT_URL);
+    expect(result.token).toBe("sk-unreach");
+    expect(storage.getApiKey(BASE_URL)?.key).toBe("sk-unreach");
+    expect(sendBolt11).toHaveBeenCalledWith(bolt11Fixture("inv-unreach", 140), {
+      mintUrl: MINT_URL,
+      maxFee: 5,
+      expectedAmountSats: 140,
+    });
+  });
+
   it("sizes a new Lightning key to the 3x cap from available wallet balance", async () => {
     const { client, wallet, sendBolt11 } = createClient();
     wallet.getBalances = async () => ({ [MINT_URL]: 4_000 });

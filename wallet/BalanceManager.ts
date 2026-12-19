@@ -1706,7 +1706,11 @@ export class BalanceManager {
     }
   }
 
-  /** Bootstrap and top-up deposits share the provider's mint cooldown. */
+  /**
+   * Bootstrap and top-up deposits share the provider's mint cooldown. A mint
+   * the provider reports unreachable uses the same cooldown: both mean Cashu
+   * from that mint cannot be credited right now, while a melt remains possible.
+   */
   recordMintRateLimit(baseUrl: string, mint: string, until = Date.now() + RATE_LIMITED_MINT_SKIP_MS): void {
     const skip = rateLimitedMints.get(this.walletAdapter) ?? new Map<string, number>();
     const key = `${baseUrl}|${mint}`;
@@ -2264,7 +2268,10 @@ export class BalanceManager {
 
         if (
           tokenResult.selectedMintUrl &&
-          topUpResult.parsedError?.type === CoreErrorType.MINT_RATE_LIMITED
+          (topUpResult.parsedError?.type === CoreErrorType.MINT_RATE_LIMITED ||
+            topUpResult.parsedError?.type === CoreErrorType.MINT_UNREACHABLE ||
+            topUpResult.parsedError?.code === CoreErrorCode.CASHU_MINT_RATE_LIMITED ||
+            topUpResult.parsedError?.code === CoreErrorCode.CASHU_MINT_UNREACHABLE)
         ) {
           this.recordMintRateLimit(baseUrl, tokenResult.selectedMintUrl,
             topUpResult.retryAfterSeconds ? Date.now() + topUpResult.retryAfterSeconds * 1000 : undefined);

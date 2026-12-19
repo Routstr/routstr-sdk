@@ -216,19 +216,21 @@ describe("RoutstrClient._handleErrorResponse — 503 cashu_mint_rate_limited", (
     // ...and its now-dead bootstrap API key record is purged.
     expect(storage.removedApiKeys).toEqual([BASE_URL]);
     // A rate limit identifies the mint, not the provider: same provider, fresh
-    // token, throttled mint excluded.
+    // token, with the throttled mint tracked as a Cashu-only block so it can
+    // still pay a Lightning invoice.
     expect(spendSpy).toHaveBeenCalledWith({
       mintUrl: MINT_URL,
       amount: 100,
       baseUrl: BASE_URL,
-      excludeMints: [MINT_URL],
+      excludeMints: [],
     });
+    expect(client.getBalanceManager().getRateLimitedMints(BASE_URL)).toContain(MINT_URL);
     expect(providerManager.findNextBestProvider).not.toHaveBeenCalled();
     expect(providerManager.markFailed).not.toHaveBeenCalled();
     const retryParams = makeRequestSpy.mock.calls[0][0];
     expect(retryParams.baseUrl).toBe(BASE_URL);
     expect(retryParams.token).toBe("cashu_fresh_failover_token");
-    expect(retryParams.excludeMints).toEqual([MINT_URL]);
+    expect(retryParams.excludeMints).toEqual([]);
     expect(retryParams.selectedMintUrl).toBe(FALLBACK_MINT_URL);
   });
 
@@ -343,7 +345,7 @@ describe("RoutstrClient._handleErrorResponse — 503 cashu_mint_rate_limited", (
       mintUrl: MINT_URL,
       amount: 100,
       baseUrl: BASE_URL,
-      excludeMints: [MINT_URL],
+      excludeMints: [],
     });
     expect(sendToken).not.toHaveBeenCalled();
     expect(requestSpy).not.toHaveBeenCalled();
