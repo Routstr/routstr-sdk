@@ -250,8 +250,10 @@ what must not be linked: a scope never shares a connection with another.
   held, 2PC preprocessing, key share and the proof channel's correlations
   done, no provider connection), bound to the credential only. Framing
   `"1.1"`: one per key while the key has traffic. Framing `"2"`: one per key
-  while the key has traffic and every open connection of it is busy, so a
-  burst does not wait for a 2PC. A key is armed only after one of its requests
+  whose requests overlapped within `activityWindowMs`, while every open
+  connection of it is busy, so the next burst does not wait for a 2PC; a
+  client that sends one request at a time gets none, and one that ages out
+  unused is not replaced before requests overlap again. A key is armed only after one of its requests
   settled, only for nodes whose deposit is at most `prewarm.maxDepositMsat`
   (5000), at most `prewarm.maxTotal` (4) in all, one arm at a time; a spare
   is retired when its key had no request for `activityWindowMs` (10 min) or
@@ -289,7 +291,11 @@ processes (`cu-2pc`, `cu-prover --channel`) until the pool retires it, so a
 process that made confidential requests stays alive for up to the node's idle
 time (about 100 s by default; with a spare armed, up to `maxAgeMs`). A script
 or CLI calls `closeConfidentialConnections()` after its last request: every
-connection closes and every wait on it ends at once. A connection that never
+connection closes and every wait on it ends at once, so a request still
+running is cut, and charged. A daemon that stops while requests run calls
+`drainConfidentialConnections()` first (idle connections and spares close now,
+nothing is armed, the others close when their request ends) and
+`closeConfidentialConnections()` when they are done. A connection that never
 settled a request (an unused spare) loses its deposit.
 
 `x-routstr-confidential-http` names the framing, and

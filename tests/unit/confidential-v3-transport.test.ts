@@ -8,6 +8,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   closeConfidentialConnections,
+  drainConfidentialConnections,
   confidentialConnectionsSnapshot,
   chooseFraming,
   fetchConfidential,
@@ -721,7 +722,7 @@ describe("v3 transport: pre-warm (§9.2)", () => {
     expect(connect.mock.contexts.every((c: any) => c.framing === "1.1")).toBe(true);
   });
 
-  it("framing 2: a spare is armed only while every open connection of the key is busy", async () => {
+  it("framing 2: a spare is armed only after requests overlapped, while every open connection of the key is busy", async () => {
     mockNodeOffer(BOTH);
     let free!: () => void;
     let gate: Promise<void> | undefined;
@@ -732,18 +733,38 @@ describe("v3 transport: pre-warm (§9.2)", () => {
     // One idle open connection: nothing to arm.
     expect(arm.mock.calls.filter((c) => c[0] === true)).toHaveLength(0);
     expect(confidentialConnectionsSnapshot()).toMatchObject([{ http: "2", state: "idle" }]);
-    // A request in flight on it: now a burst would wait for a 2PC, so one spare is armed.
+    // A request in flight on it: a client with one request at a time needs no second connection.
     gate = new Promise<void>((r) => (free = r));
     const busy = call(url, {}, { prewarm });
     await settle();
-    expect(confidentialConnectionsSnapshot().map((s) => s.state).sort()).toEqual(["armed", "busy"]);
+    expect(confidentialConnectionsSnapshot().map((s) => s.state)).toEqual(["busy"]);
+    // A second one beside it opens a connection of its own; from now on a spare waits for the next.
+    const beside = call(url, {}, { prewarm });
+    await settle();
+    expect(confidentialConnectionsSnapshot().map((s) => s.state).sort()).toEqual(["armed", "busy", "busy"]);
     // The overlapping request claims it.
     gate = undefined;
     const second = await call(url, {}, { prewarm });
     expect(second.headers.get("x-routstr-confidential-connection")).toBe("armed; request=1");
     expect(second.headers.get("x-routstr-confidential-prewarmed")).toBe("1");
     free();
-    await busy;
+    await Promise.all([busy, beside]);
+  });
+
+  it("a drain lets the running request finish; the final close empties the pool", async () => {
+    mockNodeOffer(BOTH);
+    let free!: () => void;
+    const gate = new Promise<void>((r) => (free = r));
+    fakeConnections(() => ({ wait: gate }));
+    const running = call(freshNode(), {}, { prewarm });
+    await settle();
+    drainConfidentialConnections();
+    expect(confidentialConnectionsSnapshot().map((s) => s.state)).toEqual(["busy"]);
+    free();
+    expect((await running).status).toBe(200);
+    await settle();
+    expect(confidentialConnectionsSnapshot()).toEqual([]);
+    closeConfidentialConnections();
   });
 
   it("never arms for a one-off bearer, without a settled request, or above prewarm.maxDepositMsat", async () => {

@@ -20,9 +20,12 @@
  *   its deposit held and its 2PC preprocessing, key share and proof-channel
  *   correlations done; it is bound to the credential only, and the sidecar has
  *   no provider connection for it. Framing `"1.1"`: one spare per key while
- *   the key has traffic. Framing `"2"`: one spare per key while the key has
- *   traffic and every open connection of the key is busy, so a burst does not
- *   wait for a 2PC. A spare that is never used costs the connection deposit:
+ *   the key has traffic. Framing `"2"`: one spare per key whose requests
+ *   overlapped within `activityWindowMs` (one found every open connection of
+ *   the key in use), while every open connection of it is busy, so the next
+ *   burst does not wait for a 2PC; a client that sends one request at a time
+ *   gets none, and a spare that ages out unused is not replaced before the
+ *   key's requests overlap again. A spare that is never used costs the connection deposit:
  *   keys are armed only after one of their requests settled, only for nodes
  *   whose deposit is at most `prewarm.maxDepositMsat`, and a spare is retired
  *   when its key had no request for `activityWindowMs` or it reaches
@@ -257,6 +260,13 @@ interface KeyState {
   depositMsat: number;
   /** The largest deposit a spare of this key may hold (its latest caller's `prewarm.maxDepositMsat`). */
   maxDepositMsat?: number;
+  /**
+   * When a framing-"2" request of the key last found every open connection
+   * of the key in use (it took a spare, opened another connection or
+   * waited): the key's requests overlap. Only then is a framing-"2" spare
+   * worth its deposit; a spare that ages out unused clears it.
+   */
+  burstAt?: number;
 }
 
 export interface PoolLease<C extends ConnLike> {
@@ -281,6 +291,8 @@ export class ConnectionPool<C extends ConnLike = ConfidentialConnection> {
   private tick?: ReturnType<typeof setInterval>;
   /** Deposits of spares retired unused (msat), for the log and tests. */
   unusedDepositMsats = 0;
+  /** `drain()` was called: nothing is armed or kept any more. */
+  private draining = false;
 
   constructor(http2: Http2Options = {}, prewarm?: PrewarmOptions) {
     this.http2 = http2;
@@ -385,6 +397,7 @@ export class ConnectionPool<C extends ConnLike = ConfidentialConnection> {
     reuse: "shared" | "none" = this.http2.reuse ?? HTTP2_DEFAULTS.reuse,
   ): Promise<PoolLease<C>> {
     const deadline = Date.now() + this.opt("acquireTimeoutMs");
+    let first = true;
     for (;;) {
       if (signal?.aborted) throw signal.reason ?? new DOMException("aborted", "AbortError");
       // Dead connections first (one may have ended without our noticing yet,
@@ -410,7 +423,14 @@ export class ConnectionPool<C extends ConnLike = ConfidentialConnection> {
           idle.state = "busy";
           return this.lease(idle, "open", reuse);
         }
+        // No idle connection, and another request holds one of the key's:
+        // real concurrent demand (noted once per request, not per wait).
+        if (first && this.entries.some((e) => mineOf(e) && !this.isSpare(e))) {
+          const k = this.keys.get(key);
+          if (k) k.burstAt = Date.now();
+        }
       }
+      first = false;
       // An armed spare, or one whose arm is still running (the wait is shorter than a cold open).
       const spare =
         this.entries.find((e) => mineOf(e) && e.state === "armed") ??
@@ -586,6 +606,7 @@ export class ConnectionPool<C extends ConnLike = ConfidentialConnection> {
     const conn = entry.conn;
     const now = Date.now();
     if (!conn.idle) return this.retireQuietly(entry);
+    if (this.draining) return conn.armed ? this.retireSpare(entry, "the pool is draining") : this.retire(entry, "the pool is draining");
     if (conn.armed) {
       // Its request was refused before the handshake: still armed, still a
       // spare. Kept even with pre-warming off: closing it now charges its
@@ -709,7 +730,7 @@ export class ConnectionPool<C extends ConnLike = ConfidentialConnection> {
 
   /** Arm a spare where the rules ask for one (one arm at a time: preprocessing is bandwidth-heavy). */
   private replenish(): void {
-    if (!this.prewarmOn) return;
+    if (!this.prewarmOn || this.draining) return;
     const now = Date.now();
     // Not while a cold request is in its own preprocessing, nor beside another arm.
     if (this.entries.some((e) => e.state === "arming" || e.state === "connecting")) return;
@@ -779,6 +800,10 @@ export class ConnectionPool<C extends ConnLike = ConfidentialConnection> {
       if (this.http2.reuse === "none") return true;
       // Only while every open connection of the key is busy (a burst would wait for a 2PC).
       if (mine.length === 0 || mine.some((e) => e.state === "idle")) return false;
+      // ... and only for a key whose requests do overlap: a client that sends
+      // one request at a time has its open connection busy during each of
+      // them and never needs a second one.
+      if (k.burstAt === undefined || now - k.burstAt >= this.pre("activityWindowMs")) return false;
       if (mine.filter((e) => !this.isSpare(e)).length >= this.opt("maxConnectionsPerKey")) return false;
     }
     return true;
@@ -799,7 +824,11 @@ export class ConnectionPool<C extends ConnLike = ConfidentialConnection> {
       const old = now - e.conn.tCreated > this.pre("maxAgeMs");
       const quiet = !k || !this.active(k, now);
       // A framing-"2" spare is for a burst: once a connection of its key is idle it is not needed.
-      if (old || quiet) this.retireSpare(e, old ? "max age" : "its key has no traffic");
+      if (old || quiet) {
+        // The burst it was armed for did not come back: no other until the key's requests overlap again.
+        if (k && e.conn.framing === "2") k.burstAt = undefined;
+        this.retireSpare(e, old ? "max age" : "its key has no traffic");
+      }
     }
     for (const [key, k] of this.keys) {
       if (!this.active(k, now) && !this.entries.some((e) => e.key === key)) this.keys.delete(key);
@@ -819,6 +848,24 @@ export class ConnectionPool<C extends ConnLike = ConfidentialConnection> {
     );
     this.remove(entry);
     entry.conn.close(`armed and unused: ${why}`);
+  }
+
+  /**
+   * The process is shutting down but lets its requests finish: close every
+   * connection no request is on (idle ones, which costs nothing once they
+   * settled a request, and spares, whose deposits are charged now rather
+   * than when they would age out), arm nothing more, and close each
+   * remaining connection when its request ends. `close()` ends the rest.
+   */
+  drain(): void {
+    this.draining = true;
+    for (const e of [...this.entries]) {
+      if (e.state === "idle") this.retire(e, "the pool is draining");
+      else if (e.state === "armed") this.retireSpare(e, "the pool is draining");
+      else if (e.state === "arming") this.retire(e, "the pool is draining");
+    }
+    // Requests waiting for a connection look again (one may have left room).
+    for (const w of this.waiters.splice(0)) w();
   }
 
   /** Close every connection. */

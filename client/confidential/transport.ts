@@ -180,10 +180,14 @@ export interface ConfidentialRequestOptions {
 
 /** The process-wide connection pool (created on first use). */
 let pool: ConnectionPool | undefined;
+/** `drainConfidentialConnections()` was called: a pool made now (a retry) drains too. */
+let draining = false;
 
 function connectionPool(options: ConfidentialRequestOptions): ConnectionPool {
-  if (!pool) pool = new ConnectionPool(options.http2 ?? {}, options.prewarm);
-  else pool.configure(options.http2 ?? {}, options.prewarm);
+  if (!pool) {
+    pool = new ConnectionPool(options.http2 ?? {}, options.prewarm);
+    if (draining) pool.drain();
+  } else pool.configure(options.http2 ?? {}, options.prewarm);
   return pool;
 }
 
@@ -191,6 +195,20 @@ function connectionPool(options: ConfidentialRequestOptions): ConnectionPool {
 export function closeConfidentialConnections(): void {
   pool?.close();
   pool = undefined;
+  draining = false;
+}
+
+/**
+ * For a process that stops but lets its requests finish: close the
+ * connections no request is on (idle ones and armed spares), arm no more, and
+ * close each other connection when its request ends. Call
+ * `closeConfidentialConnections()` once the requests are done: called while
+ * one runs, it cuts that request, and the node charges it (after its body was
+ * released, the whole reservation).
+ */
+export function drainConfidentialConnections(): void {
+  draining = true;
+  pool?.drain();
 }
 
 /** The pooled connections, for status pages and tests. */

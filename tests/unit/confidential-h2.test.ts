@@ -1039,6 +1039,81 @@ describe("http 2: the connection pool", () => {
       pool.close();
     });
 
+    /** Two requests of the key at once: afterwards it has two idle connections and counts as bursty. */
+    async function overlap(pool: ConnectionPool<FakeConn>, conns: FakeConn[]) {
+      const a = await request(pool, "k", "2", conns, { hold: true });
+      const b = await request(pool, "k", "2", conns, { hold: true });
+      a.finish();
+      b.finish();
+      await tick();
+    }
+
+    it("framing 2: requests one at a time never arm a spare", async () => {
+      const pool = new ConnectionPool<FakeConn>(quiet, prewarm);
+      const conns: FakeConn[] = [];
+      for (let i = 0; i < 30; i++) {
+        const r = await request(pool, "k", "2", conns, { hold: true });
+        await tick(2);
+        expect(pool.snapshot().map((s) => s.state)).toEqual(["busy"]);
+        r.finish();
+        await tick(1);
+      }
+      expect(pool.snapshot().some((s) => s.state === "armed")).toBe(false);
+      expect(pool.unusedDepositMsats).toBe(0);
+      pool.close();
+    });
+
+    it("framing 2: a spare that ages out unused is not replaced before requests overlap again", async () => {
+      const pool = new ConnectionPool<FakeConn>(quiet, { ...prewarm, tickMs: 10 } as never);
+      const conns: FakeConn[] = [];
+      await overlap(pool, conns);
+      const n = conns.length;
+      const held = [
+        await request(pool, "k", "2", conns, { hold: true }),
+        await request(pool, "k", "2", conns, { hold: true }),
+      ];
+      await tick();
+      expect(pool.snapshot().filter((s) => s.state === "armed")).toHaveLength(1);
+      conns[n]!.tCreated -= 481_000;
+      await tick(30);
+      expect(pool.unusedDepositMsats).toBe(1000);
+      for (const h of held) h.finish();
+      await tick();
+      const again = [
+        await request(pool, "k", "2", conns, { hold: true }),
+        await request(pool, "k", "2", conns, { hold: true }),
+      ];
+      await tick(20);
+      expect(conns).toHaveLength(n + 1);
+      for (const h of again) h.finish();
+      pool.close();
+    });
+
+    it("drain: closes idle connections and spares, keeps busy ones until their request ends, arms nothing", async () => {
+      const pool = new ConnectionPool<FakeConn>(quiet, prewarm);
+      const conns: FakeConn[] = [];
+      await overlap(pool, conns);
+      const a = await request(pool, "k", "2", conns, { hold: true });
+      const b = await request(pool, "k", "2", conns, { hold: true });
+      await tick();
+      expect(pool.snapshot().map((s) => s.state).sort()).toEqual(["armed", "busy", "busy"]);
+      b.finish();
+      await tick();
+      pool.drain();
+      expect(pool.snapshot().map((s) => s.state)).toEqual(["busy"]);
+      expect(pool.unusedDepositMsats).toBe(1000);
+      expect(a.lease.conn.dead).toBeUndefined();
+      // A retry of a running request still gets a connection; it is not kept either.
+      const retry = await request(pool, "k", "2", conns, { hold: true });
+      expect(retry.lease.warm).toBe("cold");
+      retry.finish();
+      a.finish();
+      await tick();
+      expect(pool.snapshot()).toEqual([]);
+      expect(pool.unusedDepositMsats).toBe(1000);
+      pool.close();
+    });
+
     it("framing 2: no spare while a connection of the key is idle; one while all are busy", async () => {
       const pool = new ConnectionPool<FakeConn>(quiet, prewarm);
       const conns: FakeConn[] = [];
@@ -1048,12 +1123,17 @@ describe("http 2: the connection pool", () => {
       const busy = await request(pool, "k", "2", conns, { hold: true });
       expect(busy.lease.warm).toBe("open");
       await tick();
-      expect(pool.snapshot().map((s) => s.state).sort()).toEqual(["armed", "busy"]);
-      // The burst's second request does not wait for a 2PC.
+      // One request at a time: no spare.
+      expect(pool.snapshot().map((s) => s.state)).toEqual(["busy"]);
+      const busy2 = await request(pool, "k", "2", conns, { hold: true });
+      await tick();
+      expect(pool.snapshot().map((s) => s.state).sort()).toEqual(["armed", "busy", "busy"]);
+      // The burst's next request does not wait for a 2PC.
       const burst = await request(pool, "k", "2", conns, { hold: true });
       expect(burst.lease.warm).toBe("armed");
       expect(burst.lease.conn.tOpen).toBeGreaterThan(0);
       busy.finish();
+      busy2.finish();
       burst.finish();
       pool.close();
     });
@@ -1295,15 +1375,17 @@ describe("http 2: the connection pool", () => {
     it("marking framing 2 bad for a node closes its framing-2 spares and holds for 10 minutes", async () => {
       const pool = new ConnectionPool<FakeConn>(quiet, prewarm);
       const conns: FakeConn[] = [];
-      await request(pool, "k", "2", conns);
+      await overlap(pool, conns);
       const busy = await request(pool, "k", "2", conns, { hold: true });
+      const busy2 = await request(pool, "k", "2", conns, { hold: true });
       await tick();
-      expect(pool.snapshot().map((s) => s.state).sort()).toEqual(["armed", "busy"]);
+      expect(pool.snapshot().map((s) => s.state).sort()).toEqual(["armed", "busy", "busy"]);
       expect(pool.isBad("https://n/")).toBe(false);
       pool.markBad("https://n", "h2 not selected");
       expect(pool.isBad("https://n/")).toBe(true);
       expect(pool.isBad("https://other")).toBe(false);
-      expect(pool.snapshot().map((s) => s.state)).toEqual(["busy"]);
+      expect(pool.snapshot().map((s) => s.state)).toEqual(["busy", "busy"]);
+      busy2.finish();
       vi.useFakeTimers({ now: Date.now() + 10 * 60_000 + 1, toFake: ["Date"] });
       try {
         expect(pool.isBad("https://n")).toBe(false);

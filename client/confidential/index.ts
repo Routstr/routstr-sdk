@@ -177,6 +177,7 @@ export {
   qualifyConfidentialNode,
   closeConfidentialConnections,
   confidentialConnectionsSnapshot,
+  drainConfidentialConnections,
   chooseFraming,
   http2OpenFailure,
   maxConnectionDepositMsat,
