@@ -714,6 +714,46 @@ describe("LightningFunding wiring: create path", () => {
     expect(sendBolt11).not.toHaveBeenCalled();
   });
 
+  it("does not attempt Lightning when a Cashu spend resolves without a token", async () => {
+    const { client, sendBolt11 } = createClient();
+    const fetcher = vi.fn(async () => {
+      throw new Error("no provider call expected");
+    });
+    vi.stubGlobal("fetch", fetcher);
+    // CashuSpender throws on every failed spend; a resolved result with
+    // errorDetails is not a typed funding failure and must not smuggle the
+    // Lightning fallback or a lightningFailed flag onto a plain Error.
+    vi.spyOn(client.getCashuSpender(), "spend").mockResolvedValue({
+      token: null,
+      status: "failed",
+      balance: 0,
+      error: "Accepted mint is rate-limiting requests",
+      errorDetails: {
+        required: 140,
+        available: 0,
+        maxMintBalance: 0,
+        maxMintUrl: "",
+        fundingUnavailable: "rate-limited-mint",
+      },
+    } as any);
+
+    const failure = await (client as any)._spendToken(spendParams(100)).then(
+      () => {
+        throw new Error("expected _spendToken to reject");
+      },
+      (error: unknown) => error,
+    );
+
+    expect(failure).toBeInstanceOf(Error);
+    expect((failure as Error).name).not.toBe("InsufficientBalanceError");
+    expect((failure as { lightningFailed?: unknown }).lightningFailed).toBeUndefined();
+    expect((failure as Error).message).toContain(
+      "Failed to create Cashu token for API key creation",
+    );
+    expect(sendBolt11).not.toHaveBeenCalled();
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
   it("sizes a new Lightning key to the 3x cap from available wallet balance", async () => {
     const { client, wallet, sendBolt11 } = createClient();
     wallet.getBalances = async () => ({ [MINT_URL]: 4_000 });

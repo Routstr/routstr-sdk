@@ -5065,7 +5065,7 @@ export class RoutstrClient {
             const excludedForCashu = [...new Set([...excludeMints, ...rateLimitedMints])];
             let spendResult: Awaited<ReturnType<CashuSpender["spend"]>> | undefined;
             let createdKey: string | undefined;
-            let cashuFailure: unknown;
+            let cashuFailure: InsufficientBalanceError | undefined;
             try {
               spendResult = await this.cashuSpender.spend({
                 enclavaMode: params.mode,
@@ -5086,17 +5086,18 @@ export class RoutstrClient {
                 );
               }
             } catch (error) {
-              cashuFailure = error;
-              // Split plans ran above. Only a funding gap can trigger the
+              // Split plans ran above. Only a typed funding gap can trigger the
               // single-invoice Lightning fallback, never an ambiguous failure.
               if (isProviderPrewriteError(error) || !isInsufficientBalanceError(error)) throw error;
+              cashuFailure = error;
             }
 
-            const cashuUnavailable = cashuFailure
-              ? fundingUnavailableReason(cashuFailure)
-              : spendResult?.errorDetails?.fundingUnavailable;
+            // CashuSpender.spend throws on every failed spend, so a funding gap
+            // always arrives as a typed InsufficientBalanceError (`cashuFailure`).
+            // A resolved spend has no funding gap to raise a Lightning invoice for.
+            const cashuUnavailable = fundingUnavailableReason(cashuFailure);
 
-            if (!createdKey && cashuUnavailable) {
+            if (!createdKey && cashuUnavailable && cashuFailure) {
               const outcome = await this._tryLightningCreate(
                 baseUrl, lightningSizing, params.mode, params.signal, params.logger
               );
@@ -5106,13 +5107,8 @@ export class RoutstrClient {
                 outcome.state === "pending" ||
                 this.getLightningFunding().hasOpenPendingInvoice(baseUrl, "create")
               ) {
-                const fundingError = cashuFailure ??
-                  Object.assign(
-                    new Error(`Cashu funding unavailable: ${spendResult?.error ?? "unknown error"}`),
-                    { fundingUnavailable: spendResult?.errorDetails?.fundingUnavailable },
-                  );
                 throw this._pendingFundingError(
-                  fundingError,
+                  cashuFailure,
                   initialAmount,
                   outcome.state === "pending"
                     ? outcome.message
@@ -5126,15 +5122,7 @@ export class RoutstrClient {
                 // payer, no funded mint, key preconditions) and `notAttempted`
                 // failures (caller abort, invalid parameters) leave behavior
                 // unchanged.
-                if (!cashuFailure) {
-                  cashuFailure = Object.assign(
-                    new Error(`Cashu funding unavailable: ${spendResult?.error ?? "unknown error"}`),
-                    { fundingUnavailable: spendResult?.errorDetails?.fundingUnavailable },
-                  );
-                }
-                if (typeof cashuFailure === "object" && cashuFailure !== null) {
-                  (cashuFailure as { lightningFailed?: true }).lightningFailed = true;
-                }
+                cashuFailure.lightningFailed = true;
               }
             }
 
