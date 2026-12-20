@@ -249,7 +249,7 @@ type LightningCreateOutcome =
   | { state: "funded" }
   | { state: "pending"; message: string }
   | { state: "unavailable"; reason: string }
-  | { state: "failed"; reason?: string };
+  | { state: "failed"; reason?: string; notAttempted?: true };
 
 // Only the preflight funding block may hand these failures to its failover
 // loop. A typed error from exhausted inference failover must not restart it.
@@ -4552,7 +4552,11 @@ export class RoutstrClient {
         `[RoutstrClient] _spendToken: Lightning funding for ${baseUrl} did not settle (state=${result.state})`,
       );
       if (result.state === "unavailable") return { state: "unavailable", reason: result.reason };
-      return { state: "failed", reason: result.reason };
+      return {
+        state: "failed",
+        reason: result.reason,
+        ...(result.notAttempted ? { notAttempted: true as const } : {}),
+      };
     } catch (error) {
       if (isProviderPrewriteError(error) && !coordinator.hasOpenPendingInvoice(baseUrl, "create")) {
         throw error;
@@ -5114,11 +5118,14 @@ export class RoutstrClient {
                     ? outcome.message
                     : "A Lightning funding invoice is still open; not starting a second deposit",
                 );
-              } else if (!(outcome.state === "unavailable" && outcome.reason === "adapter-cannot-pay")) {
-                // Lightning capability existed, was attempted and failed with
-                // no invoice open: record that this node cannot be funded on
-                // either rail so routing can fail over instead of stopping on
-                // the Cashu error. Without a payer, behavior stays unchanged.
+              } else if (outcome.state === "failed" && !outcome.notAttempted) {
+                // Lightning capability existed and a funding attempt genuinely
+                // failed with no invoice open: record that this node cannot be
+                // funded on either rail so routing can fail over instead of
+                // stopping on the Cashu error. `unavailable` outcomes (no
+                // payer, no funded mint, key preconditions) and `notAttempted`
+                // failures (caller abort, invalid parameters) leave behavior
+                // unchanged.
                 if (!cashuFailure) {
                   cashuFailure = Object.assign(
                     new Error(`Cashu funding unavailable: ${spendResult?.error ?? "unknown error"}`),

@@ -96,6 +96,13 @@ export type LightningFundingResult =
       reason?: string;
       /** True when the invoice record was kept for a later retry/recovery. */
       recoverable?: boolean;
+      /**
+       * True when no invoice was created and no melt was dispatched: caller
+       * abort, invalid request parameters, or a recovery-only probe with no
+       * open invoice. Callers must not classify these as a failed funding
+       * attempt or fail over on their account.
+       */
+      notAttempted?: true;
     }
   | {
       state: "unavailable";
@@ -205,6 +212,7 @@ export class LightningFunding {
         baseUrl,
         purpose,
         reason: "maxFee must be a non-negative integer in sats",
+        notAttempted: true,
       };
     }
     if (sizing === undefined && (!Number.isFinite(amountSats) || (amountSats as number) <= 0)) {
@@ -213,6 +221,7 @@ export class LightningFunding {
         baseUrl,
         purpose,
         reason: "amountSats or sizing is required",
+        notAttempted: true,
       };
     }
 
@@ -229,7 +238,7 @@ export class LightningFunding {
     }
 
     if (options.recoveryOnly) {
-      return { state: "failed", baseUrl, purpose, reason: "No open Lightning invoice" };
+      return { state: "failed", baseUrl, purpose, reason: "No open Lightning invoice", notAttempted: true };
     }
     // Recovery requires provider HTTP only, even after switching wallets.
     if (!this.walletAdapter.sendBolt11) {
@@ -891,6 +900,7 @@ export class LightningFunding {
       baseUrl,
       purpose,
       reason: "Aborted before Lightning funding dispatch",
+      notAttempted: true,
     };
   }
 }

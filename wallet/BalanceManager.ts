@@ -1818,9 +1818,10 @@ export class BalanceManager {
   /**
    * Lightning fallback for a Cashu top-up that could not be assembled.
    * Returns a replacement TopUpResult when Lightning funded the key, left a
-   * pending invoice, or failed without an open invoice (marked
-   * `lightningFailed`). Returns `undefined` when Lightning was never attempted
-   * so the caller returns the original Cashu failure unchanged.
+   * pending invoice, or genuinely attempted and failed without an open invoice
+   * (marked `lightningFailed`). Returns `undefined` when Lightning was never
+   * attempted (no payer, aborted, invalid request, no funded mint, key
+   * preconditions) so the caller returns the original Cashu failure unchanged.
    */
   private async _tryLightningTopUp(
     baseUrl: string,
@@ -1839,8 +1840,8 @@ export class BalanceManager {
   /**
    * Melt one invoice from a pinned mint. `undefined` means Lightning was not
    * attempted for this deposit; a `pending` result is terminal for this funding
-   * operation; any other non-success result returns the original Cashu failure
-   * marked `lightningFailed` so the caller can fail over safely.
+   * operation; a failed attempt with no open invoice returns the original Cashu
+   * failure marked `lightningFailed` so the caller can fail over safely.
    */
   private async _lightningTopUp(
     baseUrl: string,
@@ -1878,13 +1879,16 @@ export class BalanceManager {
           "A Lightning invoice is open for this provider's top-up, but payment is not confirmed yet",
         );
       }
-      // A definitive failure with no open invoice leaves no payment in flight:
-      // keep the original Cashu shortfall but record that Lightning could not
-      // fund this node either, so callers may fail over. Without a payer,
-      // behavior stays unchanged.
-      if (result.state === "unavailable" && result.reason === "adapter-cannot-pay") {
+      // `unavailable` (no payer, no active/funded mint, key preconditions) and
+      // `notAttempted` failures (caller abort, invalid parameters,
+      // recovery-only probe) never created an invoice or dispatched a melt, so
+      // Lightning was not attempted: keep the original Cashu failure unchanged.
+      if (result.state === "unavailable" || (result.state === "failed" && result.notAttempted)) {
         return undefined;
       }
+      // A definitive failed attempt with no open invoice leaves no payment in
+      // flight: keep the original Cashu shortfall but record that Lightning
+      // could not fund this node either, so callers may fail over.
       return { ...failure, success: false, lightningFailed: true };
     } catch (error) {
       if (coordinator.hasOpenPendingInvoice(baseUrl, "topup")) {

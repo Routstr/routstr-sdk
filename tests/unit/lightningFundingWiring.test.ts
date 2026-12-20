@@ -271,6 +271,55 @@ describe("LightningFunding wiring: top-up path", () => {
     expect(fetcher).not.toHaveBeenCalled();
   });
 
+  it("keeps the original Cashu failure when the wallet cannot cover a Lightning invoice", async () => {
+    const { manager, wallet, sendBolt11 } = throttledManager();
+    wallet.getBalances = async () => ({ [MINT_URL]: 100 });
+    const fetcher = vi.fn(async (input: RequestInfo | URL) => {
+      throw new Error(`Unexpected fetch ${String(input)}`);
+    });
+    vi.stubGlobal("fetch", fetcher);
+
+    const result = await manager.topUp({
+      mintUrl: MINT_URL,
+      baseUrl: BASE_URL,
+      amount: 100,
+      token: API_KEY,
+      lightningMaxFeeSats: 5,
+    });
+
+    expect(result).toMatchObject({
+      success: false,
+      fundingUnavailable: "rate-limited-mint",
+    });
+    expect(result.lightningFailed).toBeUndefined();
+    expect(result.lightningPending).toBeUndefined();
+    expect(sendBolt11).not.toHaveBeenCalled();
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it("does not mark a Lightning top-up aborted before dispatch as failed", async () => {
+    const { manager, sendBolt11 } = throttledManager();
+    const controller = new AbortController();
+    controller.abort();
+    const failure = {
+      success: false,
+      message: "Mint is throttled",
+      fundingUnavailable: "rate-limited-mint" as const,
+    };
+
+    const result = await (manager as any)._lightningTopUp(
+      BASE_URL,
+      API_KEY,
+      100,
+      undefined,
+      failure,
+      controller.signal,
+    );
+
+    expect(result).toBeUndefined();
+    expect(sendBolt11).not.toHaveBeenCalled();
+  });
+
   it("marks a throttled top-up lightningFailed when the provider cannot create an invoice", async () => {
     const { manager, sendBolt11 } = throttledManager();
     const fetcher = vi.fn(async (input: RequestInfo | URL) => {
@@ -607,8 +656,26 @@ describe("LightningFunding wiring: create path", () => {
     vi.spyOn(client.getCashuSpender(), "spend").mockRejectedValue(original);
 
     await expect((client as any)._spendToken(spendParams(100))).rejects.toBe(original);
+    expect((original as any).lightningFailed).toBeUndefined();
     expect(sendBolt11).not.toHaveBeenCalled();
     expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it("does not treat a Lightning create aborted before dispatch as a failure", async () => {
+    const { client, sendBolt11 } = createClient();
+    const controller = new AbortController();
+    controller.abort();
+
+    const outcome = await (client as any)._tryLightningCreate(
+      BASE_URL,
+      140,
+      "off",
+      controller.signal,
+      undefined,
+    );
+
+    expect(outcome).toMatchObject({ state: "failed", notAttempted: true });
+    expect(sendBolt11).not.toHaveBeenCalled();
   });
 
   it("marks a throttled create lightningFailed when the provider cannot create an invoice", async () => {
