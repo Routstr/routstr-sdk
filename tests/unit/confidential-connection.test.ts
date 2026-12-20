@@ -1112,8 +1112,8 @@ describe("a proof channel that failed", () => {
   });
 });
 
-describe("accepting an image response", () => {
-  it("waits for the proof of a control record that is still being written", async () => {
+describe("settling while a control record is still being written", () => {
+  function writing() {
     const conn = newConnection("2") as any;
     const order: string[] = [];
     conn.sendText = (m: { type: string }) => order.push(m.type);
@@ -1132,8 +1132,25 @@ describe("accepting an image response", () => {
       await conn.tx;
       throw new Error("stop here");
     };
+    return { conn, order };
+  }
+
+  it("an accepted image waits for the record's proof", async () => {
+    const { conn, order } = writing();
     await expect(conn.settleAccept({ n: 1, image: {} })).rejects.toThrow("stop here");
     expect(order).toEqual(["proven", "accept"]);
+  });
+
+  it("an error head waits for the record's proof before it looks at the head", async () => {
+    const { conn, order } = writing();
+    conn.reader = {
+      recordAt: () => {
+        order.push("disclose");
+        throw new Error("stop here");
+      },
+    };
+    await expect(conn.settleErrorHead({ n: 1, head: {}, proofs: [{ proof: "pi_win" }] }, 400)).rejects.toThrow("stop here");
+    expect(order).toEqual(["proven", "disclose"]);
   });
 });
 

@@ -3498,11 +3498,15 @@ export class RoutstrClient {
       } else {
         // The node's current admission price supersedes a cached model estimate.
         // Only structured msat amounts authorize this override (not legacy prose).
-        // Not the deposit's: that figure is the deposit alone, and the request's
-        // own price already counts it with the reservation.
-        const requiredSats = !depositUnfunded && parsedError.details && parsedError.unit === "msat" &&
+        const nodeSats = parsedError.details && parsedError.unit === "msat" &&
           parsedError.requiredMsats !== undefined
-          ? parsedError.requiredMsats / 1000 : params.requiredSats;
+          ? parsedError.requiredMsats / 1000 : undefined;
+        // A confidential setup is refused in steps, each naming its own part only
+        // (the smallest balance for a setup, then the deposit): those never lower
+        // the request's own price, which counts the deposit and the reservation.
+        const requiredSats = params.confidential
+          ? Math.max(nodeSats ?? 0, params.requiredSats)
+          : nodeSats ?? params.requiredSats;
         params = { ...params, requiredSats };
         let balanceValidated = false;
         let balanceSufficient = false;

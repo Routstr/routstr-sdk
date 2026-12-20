@@ -9,6 +9,7 @@ import { RoutstrClient, setConfidentialTransport } from "../../client/RoutstrCli
 import { PoolBusyError } from "../../client/confidential/pool";
 import {
   ConfidentialTimeoutError,
+  ProverMissingError,
   SessionRejectedError,
   confidentialFailoverError,
 } from "../../client/confidential/errors";
@@ -413,6 +414,46 @@ describe("confidential failover", () => {
     });
   });
 
+  it("a setup refused for its smallest balance, then for its deposit: one top-up covers the request", async () => {
+    const { client } = setup({ withoutC: true });
+    let balance = 0;
+    const refuse = (type: string, required: number) =>
+      new Response(
+        JSON.stringify({
+          detail: {
+            error: {
+              type,
+              code: "insufficient_balance",
+              message: "x",
+              details: { required_msats: required * 1000, available_msats: balance * 1000, shortfall_msats: (required - balance) * 1000, reserved_msats: 0, unit: "msat" },
+            },
+          },
+        }),
+        { status: 402, headers: { "content-type": "application/json" } },
+      );
+    const DEPOSIT = 20;
+    let asked = 0;
+    setConfidentialTransport(
+      async () => {
+        asked++;
+        if (balance < 1) return refuse("insufficient_quota", 1);
+        if (balance < DEPOSIT) return refuse("connection_deposit_unfunded", DEPOSIT);
+        return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+      },
+      async () => undefined,
+    );
+    vi.spyOn(client.getBalanceManager(), "getTokenBalance").mockImplementation(
+      async () => ({ amount: balance * 1000, reserved: 0, unit: "msat", apiKey: "sk-1" }) as any,
+    );
+    const topUp = vi.spyOn(client as any, "_ensureProviderBalance").mockImplementation(async (...args: unknown[]) => {
+      balance += Math.max(7, (args[0] as { requiredSats: number }).requiredSats - balance);
+      return { success: true };
+    });
+    expect((await route(client)).status).toBe(200);
+    expect(topUp).toHaveBeenCalledTimes(1);
+    expect(asked).toBe(2);
+  });
+
   describe("moving on from a node that does not qualify", () => {
     it("keeps the request's review re-admission, before and after the first spend", async () => {
       const reAdmit = () => true;
@@ -434,6 +475,17 @@ describe("confidential failover", () => {
       const { client } = setup({
         qualify: (baseUrl) => {
           if (baseUrl === C) throw new Error("offer unavailable");
+        },
+      });
+      const unresolved = new ProviderTopUpUnresolvedError(A);
+      vi.spyOn(client as any, "_spendToken").mockRejectedValue(unresolved);
+      await expect(route(client)).rejects.toBe(unresolved);
+    });
+
+    it("reports an unresolved top-up before a missing helper binary too", async () => {
+      const { client } = setup({
+        qualify: (baseUrl) => {
+          if (baseUrl === C) throw new ProverMissingError("no cu-prover");
         },
       });
       const unresolved = new ProviderTopUpUnresolvedError(A);
