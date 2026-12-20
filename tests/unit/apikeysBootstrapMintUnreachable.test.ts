@@ -23,6 +23,7 @@
  */
 
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { getEncodedToken } from "@cashu/cashu-ts";
 import { RoutstrClient } from "../../client/RoutstrClient";
 import type { DiscoveryAdapter } from "../../discovery/interfaces";
 import type { StorageAdapter, WalletAdapter } from "../../wallet/interfaces";
@@ -225,13 +226,15 @@ describe("RoutstrClient._handleErrorResponse — apikeys bootstrap, 503 mint_unr
     expect(refundSpy).not.toHaveBeenCalled();
     // mint_unreachable is retryable: the failure identified the mint, not the
     // provider, so the SAME provider is retried with a fresh token — no
-    // provider failover. The unreachable mint shares the rate-limit cooldown
-    // (so it can still pay a Lightning invoice), not a blanket exclusion.
+    // provider failover. The unreachable mint is excluded from Cashu only for
+    // this request (and shares the rate-limit cooldown), so it can still pay
+    // a Lightning invoice.
     expect(spendSpy).toHaveBeenCalledWith({
       mintUrl: MINT_URL,
       amount: 100,
       baseUrl: BASE_URL,
       excludeMints: [],
+      cashuExcludeMints: [MINT_URL],
     });
     expect(client.getBalanceManager().getRateLimitedMints(BASE_URL)).toContain(MINT_URL);
     expect(providerManager.markFailed).not.toHaveBeenCalled();
@@ -241,9 +244,65 @@ describe("RoutstrClient._handleErrorResponse — apikeys bootstrap, 503 mint_unr
     expect(retryParams.baseUrl).toBe(BASE_URL);
     expect(retryParams.token).toBe("cashu_fresh_failover_token");
     expect(retryParams.excludeMints).toEqual([]);
+    expect(retryParams.cashuExcludeMints).toEqual([MINT_URL]);
     expect(retryParams.selectedMintUrl).toBe(
       "https://fallback-mint.example.com"
     );
+  });
+
+  it("attributes a reused bootstrap token's mint failure to the token's issuing mint", async () => {
+    const mintA = MINT_URL;
+    const mintB = "https://mint-b.example.com";
+    const tokenB = getEncodedToken({
+      mint: mintB,
+      proofs: [{ amount: 100, id: "009a1f293253e41e", secret: "test-secret", C: `02${"1".repeat(64)}` }],
+      unit: "sat",
+    } as any);
+    const storage = createStorage(tokenB);
+    const providerManager = failoverProviderManager();
+    const client = new RoutstrClient(
+      createWallet(),
+      storage,
+      createDiscovery(),
+      "ERROR",
+      "apikeys",
+      { providerManager }
+    );
+    const receiveSpy = vi.spyOn(client.getCashuSpender(), "receiveToken");
+    const rateLimitSpy = vi.spyOn(client.getBalanceManager(), "recordMintRateLimit");
+    const spendSpy = vi.spyOn(client as any, "_spendToken").mockResolvedValue({
+      token: "cashu_fresh_failover_token",
+      tokenBalance: 1000,
+      tokenBalanceUnit: "sat",
+      tokenBalanceUnknown: false,
+      selectedMintUrl: "https://fallback-mint.example.com",
+    });
+    const makeRequestSpy = vi
+      .spyOn(client as any, "_makeRequest")
+      .mockResolvedValue(new Response("ok", { status: 200 }));
+
+    const response = await (client as any)._handleErrorResponse(
+      errorParams(tokenB),
+      tokenB,
+      503,
+      "req-503",
+      MINT_UNREACHABLE_BODY,
+      0
+    );
+
+    expect(response.status).toBe(200);
+    expect(receiveSpy).toHaveBeenCalledWith(tokenB);
+    // Mint A was only the preference; mint B issued the token that failed.
+    expect(rateLimitSpy).toHaveBeenCalledWith(BASE_URL, mintB, undefined);
+    expect(rateLimitSpy).not.toHaveBeenCalledWith(BASE_URL, mintA, expect.anything());
+    expect(client.getBalanceManager().getRateLimitedMints(BASE_URL)).toContain(mintB);
+    expect(client.getBalanceManager().getRateLimitedMints(BASE_URL)).not.toContain(mintA);
+    expect(spendSpy).toHaveBeenCalledWith(expect.objectContaining({
+      mintUrl: mintA,
+      excludeMints: [],
+      cashuExcludeMints: [mintB],
+    }));
+    expect(makeRequestSpy.mock.calls[0][0].cashuExcludeMints).toEqual([mintB]);
   });
 
   it("preserves a canonical API key swapped in while the 503 response was in flight", async () => {
@@ -546,6 +605,9 @@ describe("RoutstrClient._spendToken — pre-dispatch mint failure on the balance
         token === BOOTSTRAP_TOKEN
           ? {
               ...mintRateLimited,
+              // Even an immediately-expired cooldown keeps the failed mint
+              // out of this request's Cashu rotation.
+              retryAfter: "0",
               parsedError: { ...mintRateLimited.parsedError, type: "mint_unreachable", code: "cashu_mint_unreachable" },
             }
           : healthyBalance
@@ -559,8 +621,10 @@ describe("RoutstrClient._spendToken — pre-dispatch mint failure on the balance
 
     expect(receiveSpy).toHaveBeenCalledWith(BOOTSTRAP_TOKEN);
     expect(storage.removedApiKeys).toEqual([BASE_URL]);
+    expect(client.getBalanceManager().getRateLimitedMints(BASE_URL)).not.toContain(MINT_URL);
     expect(spendSpy).toHaveBeenCalledOnce();
     expect(spendSpy.mock.calls[0][0].excludeMints).toContain(MINT_URL);
+    expect(spendSpy.mock.calls[0][0].rateLimitedMints).toContain(MINT_URL);
     expect(result.token).toBe("cashu_replacement_token");
   });
 

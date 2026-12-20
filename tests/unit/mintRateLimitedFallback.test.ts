@@ -223,6 +223,7 @@ describe("RoutstrClient._handleErrorResponse — 503 cashu_mint_rate_limited", (
       amount: 100,
       baseUrl: BASE_URL,
       excludeMints: [],
+      cashuExcludeMints: [MINT_URL],
     });
     expect(client.getBalanceManager().getRateLimitedMints(BASE_URL)).toContain(MINT_URL);
     expect(providerManager.findNextBestProvider).not.toHaveBeenCalled();
@@ -231,7 +232,46 @@ describe("RoutstrClient._handleErrorResponse — 503 cashu_mint_rate_limited", (
     expect(retryParams.baseUrl).toBe(BASE_URL);
     expect(retryParams.token).toBe("cashu_fresh_failover_token");
     expect(retryParams.excludeMints).toEqual([]);
+    expect(retryParams.cashuExcludeMints).toEqual([MINT_URL]);
     expect(retryParams.selectedMintUrl).toBe(FALLBACK_MINT_URL);
+  });
+
+  it("keeps the failed mint Cashu-excluded after Retry-After: 0 expires the cooldown", async () => {
+    const storage = createStorage(BOOTSTRAP_TOKEN);
+    const providerManager = failoverProviderManager();
+    const client = new RoutstrClient(
+      createWallet(),
+      storage,
+      createDiscovery(),
+      "ERROR",
+      "apikeys",
+      { providerManager }
+    );
+    vi.spyOn(client.getCashuSpender(), "receiveToken");
+    const spendSpy = vi
+      .spyOn(client as any, "_spendToken")
+      .mockResolvedValue(freshSpend());
+    const makeRequestSpy = vi
+      .spyOn(client as any, "_makeRequest")
+      .mockResolvedValue(new Response("ok", { status: 200 }));
+
+    const response = await (client as any)._handleErrorResponse(
+      errorParams(BOOTSTRAP_TOKEN),
+      BOOTSTRAP_TOKEN,
+      503,
+      "req-503",
+      RATE_LIMITED_BODY,
+      0,
+      { status: 503, statusText: "Service Unavailable", headers: { "retry-after": "0" } }
+    );
+
+    expect(response.status).toBe(200);
+    expect(client.getBalanceManager().getRateLimitedMints(BASE_URL)).not.toContain(MINT_URL);
+    expect(spendSpy).toHaveBeenCalledWith(expect.objectContaining({
+      excludeMints: [],
+      cashuExcludeMints: [MINT_URL],
+    }));
+    expect(makeRequestSpy.mock.calls[0][0].cashuExcludeMints).toEqual([MINT_URL]);
   });
 
   it("cools only the requested model and fails over when no alternative mint can fund it", async () => {
@@ -346,6 +386,7 @@ describe("RoutstrClient._handleErrorResponse — 503 cashu_mint_rate_limited", (
       amount: 100,
       baseUrl: BASE_URL,
       excludeMints: [],
+      cashuExcludeMints: [MINT_URL],
     });
     expect(sendToken).not.toHaveBeenCalled();
     expect(requestSpy).not.toHaveBeenCalled();
