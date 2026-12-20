@@ -57,6 +57,8 @@ export interface LightningFundingOptions {
    * a plan can fall back to its next leg without paying twice.
    */
   mintUrl?: string;
+  /** Hard exclusions also apply to exact-amount payments without sizing. */
+  excludeMints?: readonly string[];
   /** Optional per-call provider transport (Enclava attested fetch or guarded provider fetch). */
   fetcher?: LightningFetcher;
   /**
@@ -248,7 +250,7 @@ export class LightningFunding {
       }
     }
 
-    const planned = await this.planPayer(baseUrl, purpose, amountSats, maxFee, sizing, signal, options.mintUrl);
+    const planned = await this.planPayer(options);
     if ("state" in planned) return planned;
 
     let lastFailure: Extract<LightningFundingResult, { state: "failed" }> | undefined;
@@ -412,17 +414,12 @@ export class LightningFunding {
   }
 
   private async planPayer(
-    baseUrl: string,
-    purpose: LightningFundingPurpose,
-    amountSats: number | undefined,
-    maxFee: number | undefined,
-    sizing: LightningSizingRequest | undefined,
-    signal?: AbortSignal,
-    pinnedMintUrl?: string,
+    options: LightningFundingOptions,
   ): Promise<
     | { attempts: Array<{ mintUrl: string; amountSats: number; maxFee?: number }> }
     | LightningFundingResult
   > {
+    const { baseUrl, purpose, amountSats, maxFee, sizing, signal, mintUrl: pinnedMintUrl } = options;
     let balances: Record<string, number>;
     try {
       // Read balances through the same per-wallet queue as sends: an
@@ -453,7 +450,7 @@ export class LightningFunding {
 
     const attempts: Array<{ mintUrl: string; amountSats: number; maxFee?: number }> = [];
     for (const mintUrl of pinnedMintUrl ? [pinnedMintUrl] : mintUrls) {
-      if (sizing?.excludeMints?.includes(mintUrl)) continue;
+      if (options.excludeMints?.includes(mintUrl) || sizing?.excludeMints?.includes(mintUrl)) continue;
       const balanceSats = Math.floor(
         getBalanceInSats(balances[mintUrl] ?? 0, units[mintUrl]),
       );

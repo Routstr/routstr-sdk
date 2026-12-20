@@ -425,6 +425,20 @@ export function shouldPurgeStoredCredential(
 }
 
 /**
+ * A provider-reported mint failure that blocks Cashu from that mint without
+ * saying anything about the provider itself. These conditions share the
+ * Cashu-only cooldown/rotation path: a melt may still be paid from the mint.
+ */
+export function isProviderMintUnavailable(parsed?: ParsedCoreError): boolean {
+  return (
+    parsed?.type === CoreErrorType.MINT_RATE_LIMITED ||
+    parsed?.code === CoreErrorCode.CASHU_MINT_RATE_LIMITED ||
+    parsed?.type === CoreErrorType.MINT_UNREACHABLE ||
+    parsed?.code === CoreErrorCode.CASHU_MINT_UNREACHABLE
+  );
+}
+
+/**
  * Determine whether this error should be retried using another Cashu mint.
  *
  * This does not control provider failover. Mint-unreachable, foreign-mint

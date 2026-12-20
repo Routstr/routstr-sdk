@@ -5,6 +5,7 @@ import { LightningFunding } from "../../wallet/LightningFunding";
 import { runWalletSend } from "../../wallet/walletSendQueue";
 import { InsufficientBalanceError, ProviderMintBalanceError } from "../../core/errors";
 import { ProviderPrewriteError } from "../../client/ProviderFetch";
+import { PROPORTIONAL_TOPUP_POLICY } from "../../wallet/topupSizing";
 import type { DiscoveryAdapter } from "../../discovery/interfaces";
 import type { Bolt11PaymentResult, LightningInvoiceEntry, StorageAdapter, WalletAdapter } from "../../wallet/interfaces";
 import { bolt11Fixture } from "../fixtures/bolt11";
@@ -270,6 +271,75 @@ describe("LightningFunding wiring: top-up path", () => {
     expect(fetcher).not.toHaveBeenCalled();
   });
 
+  it("funds an automatic top-up over Lightning after a provider mint_unreachable retry", async () => {
+    const { storage } = createStorage();
+    storage.setApiKey(BASE_URL, API_KEY);
+    const sendToken = vi.fn(async () => "token:cashu");
+    const { wallet, sendBolt11 } = createWallet();
+    wallet.sendToken = sendToken;
+    wallet.receiveToken = async () => ({ success: true, amount: 140, unit: "sat" });
+    const unreachableTopup = JSON.stringify({
+      error: {
+        message: "Cashu mint is unreachable",
+        type: "mint_unreachable",
+        code: "cashu_mint_unreachable",
+      },
+      request_id: "req-topup-unreachable",
+    });
+    let paid = false;
+    const providerFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/v1/wallet/info")) {
+        return new Response(JSON.stringify({ balance: paid ? 140_000 : 0, reserved: 0 }), { status: 200 });
+      }
+      if (url.endsWith("/v1/wallet/topup")) {
+        return new Response(unreachableTopup, {
+          status: 503,
+          headers: { "Content-Type": "application/json", "Retry-After": "0" },
+        });
+      }
+      if (url.endsWith("/v2/lightning/invoice")) {
+        return new Response(JSON.stringify(invoice("inv-auto", 140)), { status: 200 });
+      }
+      if (url.endsWith("/status")) {
+        paid = true;
+        return new Response(JSON.stringify(paidStatus(null, 140)), { status: 200 });
+      }
+      throw new Error(`Unexpected fetch ${url}`);
+    });
+    const manager = new BalanceManager(
+      wallet,
+      storage,
+      createDiscovery(),
+      undefined,
+      undefined,
+      () => providerFetch as any,
+    );
+
+    const result = await manager.ensureBalance({
+      mintUrl: MINT_URL,
+      baseUrl: BASE_URL,
+      token: API_KEY,
+      requiredSats: 100,
+      targetSats: 140,
+      minimumDeposit: 7,
+      minimumFraction: 0.21,
+      sizingPolicy: PROPORTIONAL_TOPUP_POLICY,
+      lightningMaxFeeSats: 5,
+    });
+
+    expect(result).toMatchObject({ success: true, toppedUpAmount: 140 });
+    expect(sendToken).toHaveBeenCalledOnce();
+    expect(sendBolt11).toHaveBeenCalledWith(bolt11Fixture("inv-auto", 140), {
+      mintUrl: MINT_URL,
+      maxFee: 5,
+      expectedAmountSats: 140,
+    });
+    const urls = providerFetch.mock.calls.map(([input]) => String(input));
+    expect(urls.filter((url) => url.endsWith("/v1/wallet/topup"))).toHaveLength(1);
+    expect(urls.filter((url) => url.endsWith("/v2/lightning/invoice"))).toHaveLength(1);
+  });
+
   it("surfaces a pending Lightning invoice as a failure with lightningPending and the funding reason", async () => {
     const { manager, sendBolt11 } = throttledManager();
     const { fetcher } = routeFetch({
@@ -496,6 +566,116 @@ describe("LightningFunding wiring: create path", () => {
     await expect((client as any)._spendToken(spendParams(100))).rejects.toBe(original);
     expect(sendBolt11).not.toHaveBeenCalled();
     expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it("funds over Lightning after a bootstrap token's mint is reported unreachable", async () => {
+    const { client, storage, wallet, sendBolt11 } = createClient();
+    wallet.getBalances = async () => ({ [MINT_URL]: 500 });
+    wallet.getMintUnits = () => ({ [MINT_URL]: "sat" });
+    wallet.sendToken = vi.fn(async () => "cashu_fresh_token");
+    wallet.receiveToken = async () => ({ success: true, amount: 140, unit: "sat" });
+    let tokenBalance = "cashu_fresh_token";
+    const originalSet = storage.setApiKey.bind(storage);
+    storage.setApiKey = (baseUrl, key) => {
+      tokenBalance = key;
+      originalSet(baseUrl, key);
+    };
+    const unreachable = JSON.stringify({
+      error: {
+        message: "Cashu mint is unreachable",
+        type: "mint_unreachable",
+        code: "cashu_mint_unreachable",
+      },
+      request_id: "req-unreachable",
+    });
+    let walletInfoCalls = 0;
+    const fetcher = vi.fn(async (input: RequestInfo | URL, init: RequestInit = {}) => {
+      const url = String(input);
+      if (url.endsWith("/v1/wallet/info")) {
+        walletInfoCalls++;
+        if (tokenBalance === "cashu_fresh_token") {
+          return new Response(unreachable, {
+            status: 503,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify({ balance: 140_000, reserved: 0 }), { status: 200 });
+      }
+      if (url.endsWith("/v2/lightning/invoice")) {
+        return new Response(JSON.stringify(invoice("inv-unreach", 140)), { status: 200 });
+      }
+      if (url.endsWith("/status")) {
+        return new Response(JSON.stringify(paidStatus("sk-unreach", 140)), { status: 200 });
+      }
+      throw new Error(`Unexpected fetch ${url}`);
+    });
+    vi.stubGlobal("fetch", fetcher);
+
+    const result = await (client as any)._spendToken(spendParams(100));
+
+    expect(walletInfoCalls).toBeGreaterThanOrEqual(1);
+    expect(client.getBalanceManager().getRateLimitedMints(BASE_URL)).toContain(MINT_URL);
+    expect(result.token).toBe("sk-unreach");
+    expect(storage.getApiKey(BASE_URL)?.key).toBe("sk-unreach");
+    expect(sendBolt11).toHaveBeenCalledWith(bolt11Fixture("inv-unreach", 140), {
+      mintUrl: MINT_URL,
+      maxFee: 5,
+      expectedAmountSats: 140,
+    });
+  });
+
+  it("rotates a bootstrap mint even when Retry-After: 0 expires the cooldown, then funds over Lightning", async () => {
+    const { client, storage, wallet, sendBolt11 } = createClient();
+    wallet.getBalances = async () => ({ [MINT_URL]: 500 });
+    wallet.getMintUnits = () => ({ [MINT_URL]: "sat" });
+    const sendToken = vi.fn(async () => "cashu_fresh_token");
+    wallet.sendToken = sendToken;
+    wallet.receiveToken = async () => ({ success: true, amount: 140, unit: "sat" });
+    let tokenBalance = "cashu_fresh_token";
+    const originalSet = storage.setApiKey.bind(storage);
+    storage.setApiKey = (baseUrl, key) => {
+      tokenBalance = key;
+      originalSet(baseUrl, key);
+    };
+    const unreachable = JSON.stringify({
+      error: {
+        message: "Cashu mint is unreachable",
+        type: "mint_unreachable",
+        code: "cashu_mint_unreachable",
+      },
+      request_id: "req-unreachable-expired",
+    });
+    const fetcher = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/v1/wallet/info")) {
+        if (tokenBalance === "cashu_fresh_token") {
+          return new Response(unreachable, {
+            status: 503,
+            headers: { "Content-Type": "application/json", "Retry-After": "0" },
+          });
+        }
+        return new Response(JSON.stringify({ balance: 140_000, reserved: 0 }), { status: 200 });
+      }
+      if (url.endsWith("/v2/lightning/invoice")) {
+        return new Response(JSON.stringify(invoice("inv-unreach-expired", 140)), { status: 200 });
+      }
+      if (url.endsWith("/status")) {
+        return new Response(JSON.stringify(paidStatus("sk-unreach-expired", 140)), { status: 200 });
+      }
+      throw new Error(`Unexpected fetch ${url}`);
+    });
+    vi.stubGlobal("fetch", fetcher);
+
+    const result = await (client as any)._spendToken(spendParams(100));
+
+    expect(client.getBalanceManager().getRateLimitedMints(BASE_URL)).not.toContain(MINT_URL);
+    expect(sendToken).toHaveBeenCalledOnce();
+    expect(result.token).toBe("sk-unreach-expired");
+    expect(sendBolt11).toHaveBeenCalledWith(bolt11Fixture("inv-unreach-expired", 140), {
+      mintUrl: MINT_URL,
+      maxFee: 5,
+      expectedAmountSats: 140,
+    });
   });
 
   it("sizes a new Lightning key to the 3x cap from available wallet balance", async () => {
@@ -1314,5 +1494,280 @@ describe("LightningFunding review fixes: preflight failover", () => {
       fundingUnavailable: "no-compatible-mint",
     });
     expect(providerManager.findNextBestProvider).not.toHaveBeenCalled();
+  });
+});
+
+describe("request-scoped mint exclusions across funding transitions", () => {
+  const MINT_B = "https://mint-b.example/";
+
+  function setup(options: { mints?: string[] } = {}) {
+    const mints = options.mints ?? [MINT_URL, MINT_B];
+    const { storage } = createStorage();
+    const { wallet, sendBolt11 } = createWallet();
+    const funds: Record<string, number> = {};
+    for (const mint of mints) funds[mint] = 500;
+    const sends: string[] = [];
+    const pending = new Map<string, { mint: string; amount: number }>();
+    wallet.getBalances = async () => ({ ...funds });
+    wallet.getMintUnits = () => Object.fromEntries(mints.map((mint) => [mint, "sat" as const]));
+    wallet.sendToken = async (mint, amount) => {
+      sends.push(mint);
+      funds[mint] -= amount;
+      const token = `cashu_${mint === MINT_URL ? "a" : "b"}_${sends.length}`;
+      pending.set(token, { mint, amount });
+      return token;
+    };
+    wallet.receiveToken = async (token) => {
+      const entry = pending.get(token);
+      if (entry) {
+        pending.delete(token);
+        funds[entry.mint] += entry.amount;
+      }
+      return { success: true, amount: entry?.amount ?? 0, unit: "sat" };
+    };
+    const discovery = {
+      ...createDiscovery(),
+      getCachedMints: () => ({ [BASE_URL]: mints }),
+    };
+    const model = {
+      id: "gpt-test",
+      name: "GPT Test",
+      sats_pricing: { prompt: 1, completion: 1, max_cost: 100 },
+    };
+    const providerManager = {
+      markFailed: vi.fn(),
+      getFailedProviders: () => new Set<string>(),
+      findNextBestProvider: vi.fn(() => null),
+      getModelForProvider: vi.fn(async () => model),
+      getRequiredSatsForModel: vi.fn(() => 100),
+      recordSuccess: vi.fn(),
+    } as any;
+    const client = new RoutstrClient(wallet, storage, discovery, "ERROR", "apikeys", { providerManager });
+    return { client, storage, wallet, sendBolt11, sends };
+  }
+
+  const routeParams = {
+    baseUrl: BASE_URL,
+    mintUrl: MINT_URL,
+    modelId: "gpt-test",
+    path: "/v1/chat/completions",
+    method: "POST",
+    body: { model: "gpt-test", messages: [] },
+    pinnedProvider: true,
+  };
+
+  const mintUnreachable = () =>
+    Response.json({
+      error: { type: "mint_unreachable", code: "cashu_mint_unreachable", message: "unreachable" },
+    }, { status: 503, headers: { "Retry-After": "0" } });
+
+  it("keeps a temporarily failed mint out of Cashu after another mint fails inference", async () => {
+    const { client, sends, sendBolt11 } = setup();
+    let infoCalls = 0;
+    let inferenceCalls = 0;
+    let invoices = 0;
+    let invoiceAmount = 0;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/v1/wallet/info")) {
+        infoCalls++;
+        return infoCalls === 1
+          ? mintUnreachable()
+          : Response.json({ balance: 197_000, reserved: 0 });
+      }
+      if (url.endsWith("/v1/chat/completions")) {
+        inferenceCalls++;
+        return inferenceCalls === 1 ? mintUnreachable() : Response.json({ id: "ok" });
+      }
+      if (url.endsWith("/v2/lightning/invoice")) {
+        invoices++;
+        invoiceAmount = Number((JSON.parse(String(init?.body)) as { amount_sats: number }).amount_sats);
+        return Response.json(invoice(`inv-${invoices}`, invoiceAmount));
+      }
+      if (url.endsWith("/status")) return Response.json(paidStatus("sk-funded", invoiceAmount));
+      throw new Error(`Unexpected fetch ${url}`);
+    });
+
+    const response = await client.routeRequest(routeParams);
+    await response.finalize?.();
+
+    expect(response.status).toBe(200);
+    // Mint A was rejected by its probe and mint B by inference. Mint A must
+    // not receive another Cashu deposit during this request's retry.
+    expect(sends).toEqual([MINT_URL, MINT_B]);
+    expect(invoices).toBeGreaterThanOrEqual(1);
+    expect(sendBolt11).toHaveBeenCalled();
+  });
+
+  it("does not deposit Cashu from a temporarily failed mint after Lightning funding and a 402", async () => {
+    const { client, sends, sendBolt11 } = setup({ mints: [MINT_URL] });
+    let infoCalls = 0;
+    let inferenceCalls = 0;
+    let topups = 0;
+    let invoices = 0;
+    let invoiceAmount = 0;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/v1/wallet/info")) {
+        infoCalls++;
+        return infoCalls === 1
+          ? new Response("bad gateway", { status: 502 })
+          : Response.json({ api_key: "sk-funded", balance: 140_000, reserved: 0 });
+      }
+      if (url.endsWith("/v1/chat/completions")) {
+        inferenceCalls++;
+        if (inferenceCalls === 1) return mintUnreachable();
+        if (inferenceCalls === 2) {
+          return Response.json({
+            error: {
+              type: "insufficient_quota",
+              code: "insufficient_balance",
+              details: {
+                unit: "msat",
+                required_msats: 150_000,
+                available_msats: 140_000,
+                shortfall_msats: 10_000,
+              },
+            },
+          }, { status: 402 });
+        }
+        return Response.json({ id: "ok" });
+      }
+      if (url.endsWith("/v2/lightning/invoice")) {
+        invoices++;
+        invoiceAmount = Number((JSON.parse(String(init?.body)) as { amount_sats: number }).amount_sats);
+        return Response.json(invoice(`inv-${invoices}`, invoiceAmount));
+      }
+      if (url.endsWith("/status")) {
+        return Response.json(paidStatus(invoices === 1 ? "sk-funded" : null, invoiceAmount));
+      }
+      if (url.endsWith("/v1/wallet/topup")) {
+        topups++;
+        return Response.json({});
+      }
+      throw new Error(`Unexpected fetch ${url}`);
+    });
+
+    const response = await client.routeRequest(routeParams);
+    await response.finalize?.();
+
+    expect(response.status).toBe(200);
+    expect(sends).toEqual([MINT_URL]);
+    expect(topups).toBe(0);
+    expect(sendBolt11).toHaveBeenCalled();
+  });
+
+  it("does not pay a manual Lightning top-up from a hard-excluded mint", async () => {
+    const { storage } = createStorage();
+    storage.setApiKey(BASE_URL, API_KEY);
+    const { wallet, sendBolt11 } = createWallet();
+    wallet.getBalances = async () => ({ [MINT_URL]: 500, [MINT_B]: 500 });
+    wallet.getMintUnits = () => ({ [MINT_URL]: "sat", [MINT_B]: "sat" });
+    let sent = 0;
+    wallet.sendToken = async () => `cashu_${++sent}`;
+    const discovery = {
+      ...createDiscovery(),
+      getCachedMints: () => ({ [BASE_URL]: [MINT_URL, MINT_B] }),
+    };
+    let topups = 0;
+    const providerFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/v1/wallet/info")) return Response.json({ balance: 100_000, reserved: 0 });
+      if (url.endsWith("/v1/wallet/topup")) {
+        topups++;
+        return topups === 1
+          ? Response.json({
+              error: { type: "untrusted_mint", code: "cashu_untrusted_source_mint", message: "untrusted" },
+            }, { status: 400 })
+          : mintUnreachable();
+      }
+      if (url.endsWith("/v2/lightning/invoice")) return Response.json(invoice("inv-manual", 100));
+      if (url.endsWith("/status")) return Response.json(paidStatus(null, 100));
+      throw new Error(`Unexpected fetch ${url}`);
+    });
+    const manager = new BalanceManager(
+      wallet,
+      storage,
+      discovery,
+      undefined,
+      undefined,
+      () => providerFetch as any,
+    );
+
+    const result = await manager.topUp({
+      mintUrl: MINT_URL,
+      baseUrl: BASE_URL,
+      amount: 100,
+      token: API_KEY,
+    });
+
+    expect(result).toMatchObject({ success: true, toppedUpAmount: 100 });
+    expect(sendBolt11).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ mintUrl: MINT_B }));
+  });
+
+  it("promotes a stored bootstrap token before an automatic Lightning top-up", async () => {
+    const { storage, wallet } = setup({ mints: [MINT_URL] });
+    storage.setApiKey(BASE_URL, "cashu_bootstrap");
+    storage.updateApiKeyBalance(BASE_URL, 10, 0);
+    let paid = false;
+    let invoiceAmount = 0;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/v1/wallet/info")) {
+        return Response.json({
+          api_key: API_KEY,
+          balance: paid ? 140_000 : 10_000,
+          reserved: 0,
+        });
+      }
+      if (url.endsWith("/v1/wallet/topup")) return mintUnreachable();
+      if (url.endsWith("/v2/lightning/invoice")) {
+        invoiceAmount = Number((JSON.parse(String(init?.body)) as { amount_sats: number }).amount_sats);
+        return Response.json(invoice("inv-bootstrap", invoiceAmount));
+      }
+      if (url.endsWith("/status")) {
+        paid = true;
+        return Response.json(paidStatus(null, invoiceAmount));
+      }
+      throw new Error(`Unexpected fetch ${url}`);
+    });
+    const manager = new BalanceManager(wallet, storage, createDiscovery());
+
+    const result = await manager.ensureBalance({
+      mintUrl: MINT_URL,
+      baseUrl: BASE_URL,
+      token: "cashu_bootstrap",
+      requiredSats: 100,
+      targetSats: 140,
+      minimumDeposit: 7,
+      minimumFraction: 0.21,
+      sizingPolicy: PROPORTIONAL_TOPUP_POLICY,
+      lightningMaxFeeSats: 5,
+    });
+
+    expect(result).toMatchObject({ success: true });
+    expect(storage.getApiKey(BASE_URL)?.key).toBe(API_KEY);
+    expect(wallet.sendBolt11).toHaveBeenCalledOnce();
+  });
+
+  it("does not create a cooldown for an explicit Retry-After: 0 top-up rejection", async () => {
+    const { storage } = createStorage();
+    storage.setApiKey(BASE_URL, API_KEY);
+    const { wallet } = createWallet({ withBolt11: false });
+    const manager = new BalanceManager(wallet, storage, createDiscovery());
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/v1/wallet/topup")) return mintUnreachable();
+      throw new Error(`Unexpected fetch ${url}`);
+    });
+
+    await manager.topUp({
+      mintUrl: MINT_URL,
+      baseUrl: BASE_URL,
+      amount: 100,
+      token: API_KEY,
+    });
+
+    expect(manager.getRateLimitedMints(BASE_URL)).not.toContain(MINT_URL);
   });
 });
