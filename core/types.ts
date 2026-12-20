@@ -305,6 +305,13 @@ export interface TopUpResult {
    */
   lightningPending?: true;
   /**
+   * True when a Lightning fallback was attempted for this Lightning-solvable
+   * Cashu shortfall and ended without an open invoice, leaving no payment in
+   * flight. The provider could not be funded on either rail, so callers may
+   * fail over instead of stopping on a `rate-limited-mint` error.
+   */
+  lightningFailed?: true;
+  /**
    * Sats actually credited by a funding operation, including the legs of a
    * multi-mint deposit that settled before a later leg failed.
    */

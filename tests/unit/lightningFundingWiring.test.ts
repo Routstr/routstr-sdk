@@ -267,6 +267,7 @@ describe("LightningFunding wiring: top-up path", () => {
       success: false,
       fundingUnavailable: "rate-limited-mint",
     });
+    expect(result.lightningFailed).toBeUndefined();
     expect(sendBolt11).not.toHaveBeenCalled();
     expect(fetcher).not.toHaveBeenCalled();
   });
@@ -338,6 +339,92 @@ describe("LightningFunding wiring: top-up path", () => {
     const urls = providerFetch.mock.calls.map(([input]) => String(input));
     expect(urls.filter((url) => url.endsWith("/v1/wallet/topup"))).toHaveLength(1);
     expect(urls.filter((url) => url.endsWith("/v2/lightning/invoice"))).toHaveLength(1);
+  });
+
+  it("keeps the original Cashu failure when the wallet cannot cover a Lightning invoice", async () => {
+    const { manager, wallet, sendBolt11 } = throttledManager();
+    wallet.getBalances = async () => ({ [MINT_URL]: 100 });
+    const fetcher = vi.fn(async (input: RequestInfo | URL) => {
+      throw new Error(`Unexpected fetch ${String(input)}`);
+    });
+    vi.stubGlobal("fetch", fetcher);
+
+    const result = await manager.topUp({
+      mintUrl: MINT_URL,
+      baseUrl: BASE_URL,
+      amount: 100,
+      token: API_KEY,
+      lightningMaxFeeSats: 5,
+    });
+
+    expect(result).toMatchObject({
+      success: false,
+      fundingUnavailable: "rate-limited-mint",
+    });
+    expect(result.lightningFailed).toBeUndefined();
+    expect(result.lightningPending).toBeUndefined();
+    expect(sendBolt11).not.toHaveBeenCalled();
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it("does not mark a Lightning top-up aborted before dispatch as failed", async () => {
+    const { manager, sendBolt11 } = throttledManager();
+    const controller = new AbortController();
+    controller.abort();
+    const failure = {
+      success: false,
+      message: "Mint is throttled",
+      fundingUnavailable: "rate-limited-mint" as const,
+    };
+
+    const result = await (manager as any)._lightningTopUp(
+      BASE_URL,
+      API_KEY,
+      100,
+      undefined,
+      failure,
+      controller.signal,
+    );
+
+    expect(result).toBeUndefined();
+    expect(sendBolt11).not.toHaveBeenCalled();
+  });
+
+  it("marks a throttled top-up lightningFailed when the provider cannot create an invoice", async () => {
+    const { manager, sendBolt11 } = throttledManager();
+    const fetcher = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).endsWith("/v2/lightning/invoice")) {
+        return new Response(
+          JSON.stringify({
+            detail: {
+              error: {
+                message: "Cashu mint is unreachable; no Lightning quote could be requested",
+                type: "mint_unreachable",
+                code: "lightning_mint_unreachable",
+              },
+            },
+          }),
+          { status: 503, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      throw new Error(`Unexpected fetch ${String(input)}`);
+    });
+    vi.stubGlobal("fetch", fetcher);
+
+    const result = await manager.topUp({
+      mintUrl: MINT_URL,
+      baseUrl: BASE_URL,
+      amount: 100,
+      token: API_KEY,
+    });
+
+    expect(result).toMatchObject({
+      success: false,
+      fundingUnavailable: "rate-limited-mint",
+      lightningFailed: true,
+    });
+    expect(result.lightningPending).toBeUndefined();
+    expect(sendBolt11).not.toHaveBeenCalled();
   });
 
   it("surfaces a pending Lightning invoice as a failure with lightningPending and the funding reason", async () => {
@@ -467,6 +554,81 @@ describe("LightningFunding wiring: 402 handler", () => {
     expect(providerManager.findNextBestProvider).not.toHaveBeenCalled();
   });
 
+  it("fails over a throttled 402 when the provider cannot create the Lightning invoice", async () => {
+    const { client, providerManager } = clientWithNext();
+    client.getBalanceManager().recordMintRateLimit(BASE_URL, MINT_URL);
+    const fetcher = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).endsWith("/v2/lightning/invoice")) {
+        return new Response(
+          JSON.stringify({
+            detail: {
+              error: {
+                message: "Cashu mint is unreachable; no Lightning quote could be requested",
+                type: "mint_unreachable",
+                code: "lightning_mint_unreachable",
+              },
+            },
+          }),
+          { status: 503, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      throw new Error(`Unexpected fetch ${String(input)}`);
+    });
+    vi.stubGlobal("fetch", fetcher);
+    vi.spyOn(client as any, "_spendToken").mockResolvedValue({
+      token: "next-key",
+      tokenBalance: 100,
+      tokenReserved: 0,
+      tokenBalanceUnit: "sat",
+      tokenBalanceUnknown: false,
+    });
+    vi.spyOn(client as any, "_makeRequest").mockResolvedValue(new Response("ok", { status: 200 }));
+
+    const response = await (client as any)._handleErrorResponse(
+      params,
+      API_KEY,
+      402,
+      "req-402",
+      body,
+      0,
+    );
+    expect(response.status).toBe(200);
+    expect(providerManager.findNextBestProvider).toHaveBeenCalled();
+  });
+
+  it("fails over to another provider after the Lightning top-up fails without an invoice", async () => {
+    const { client, providerManager } = clientWithNext();
+    vi.spyOn(client.getBalanceManager() as any, "_topUpImpl").mockResolvedValue({
+      success: false,
+      message: "Mint is throttled",
+      fundingUnavailable: "rate-limited-mint",
+      lightningFailed: true,
+      required: 100,
+      available: 500,
+      maxMintBalance: 500,
+      maxMintUrl: MINT_URL,
+    });
+    vi.spyOn(client as any, "_spendToken").mockResolvedValue({
+      token: "next-key",
+      tokenBalance: 100,
+      tokenReserved: 0,
+      tokenBalanceUnit: "sat",
+      tokenBalanceUnknown: false,
+    });
+    vi.spyOn(client as any, "_makeRequest").mockResolvedValue(new Response("ok", { status: 200 }));
+
+    const response = await (client as any)._handleErrorResponse(
+      params,
+      API_KEY,
+      402,
+      "req-402",
+      body,
+      0,
+    );
+    expect(response.status).toBe(200);
+    expect(providerManager.findNextBestProvider).toHaveBeenCalled();
+  });
+
   it("still fails over a provider-mint shortfall to another provider", async () => {
     const { client, providerManager } = clientWithNext();
     vi.spyOn(client.getBalanceManager() as any, "_topUpImpl").mockResolvedValue({
@@ -564,6 +726,7 @@ describe("LightningFunding wiring: create path", () => {
     vi.spyOn(client.getCashuSpender(), "spend").mockRejectedValue(original);
 
     await expect((client as any)._spendToken(spendParams(100))).rejects.toBe(original);
+    expect((original as any).lightningFailed).toBeUndefined();
     expect(sendBolt11).not.toHaveBeenCalled();
     expect(fetcher).not.toHaveBeenCalled();
   });
@@ -676,6 +839,99 @@ describe("LightningFunding wiring: create path", () => {
       maxFee: 5,
       expectedAmountSats: 140,
     });
+  });
+
+  it("does not treat a Lightning create aborted before dispatch as a failure", async () => {
+    const { client, sendBolt11 } = createClient();
+    const controller = new AbortController();
+    controller.abort();
+
+    const outcome = await (client as any)._tryLightningCreate(
+      BASE_URL,
+      140,
+      "off",
+      controller.signal,
+      undefined,
+    );
+
+    expect(outcome).toMatchObject({ state: "failed", notAttempted: true });
+    expect(sendBolt11).not.toHaveBeenCalled();
+  });
+
+  it("marks a throttled create lightningFailed when the provider cannot create an invoice", async () => {
+    const { client, wallet, sendBolt11 } = createClient();
+    wallet.getBalances = async () => ({ [MINT_URL]: 500 });
+    wallet.getMintUnits = () => ({ [MINT_URL]: "sat" });
+    const fetcher = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).endsWith("/v2/lightning/invoice")) {
+        return new Response(
+          JSON.stringify({
+            detail: {
+              error: {
+                message: "Cashu mint is unreachable; no Lightning quote could be requested",
+                type: "mint_unreachable",
+                code: "lightning_mint_unreachable",
+              },
+            },
+          }),
+          { status: 503, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      throw new Error(`Unexpected fetch ${String(input)}`);
+    });
+    vi.stubGlobal("fetch", fetcher);
+    const original = Object.assign(
+      new InsufficientBalanceError(140, 500, 500, MINT_URL),
+      { fundingUnavailable: "rate-limited-mint" as const },
+    );
+    vi.spyOn(client.getCashuSpender(), "spend").mockRejectedValue(original);
+
+    await expect((client as any)._spendToken(spendParams(100))).rejects.toMatchObject({
+      name: "InsufficientBalanceError",
+      fundingUnavailable: "rate-limited-mint",
+      lightningFailed: true,
+    });
+    expect(sendBolt11).not.toHaveBeenCalled();
+  });
+
+  it("does not attempt Lightning when a Cashu spend resolves without a token", async () => {
+    const { client, sendBolt11 } = createClient();
+    const fetcher = vi.fn(async () => {
+      throw new Error("no provider call expected");
+    });
+    vi.stubGlobal("fetch", fetcher);
+    // CashuSpender throws on every failed spend; a resolved result with
+    // errorDetails is not a typed funding failure and must not smuggle the
+    // Lightning fallback or a lightningFailed flag onto a plain Error.
+    vi.spyOn(client.getCashuSpender(), "spend").mockResolvedValue({
+      token: null,
+      status: "failed",
+      balance: 0,
+      error: "Accepted mint is rate-limiting requests",
+      errorDetails: {
+        required: 140,
+        available: 0,
+        maxMintBalance: 0,
+        maxMintUrl: "",
+        fundingUnavailable: "rate-limited-mint",
+      },
+    } as any);
+
+    const failure = await (client as any)._spendToken(spendParams(100)).then(
+      () => {
+        throw new Error("expected _spendToken to reject");
+      },
+      (error: unknown) => error,
+    );
+
+    expect(failure).toBeInstanceOf(Error);
+    expect((failure as Error).name).not.toBe("InsufficientBalanceError");
+    expect((failure as { lightningFailed?: unknown }).lightningFailed).toBeUndefined();
+    expect((failure as Error).message).toContain(
+      "Failed to create Cashu token for API key creation",
+    );
+    expect(sendBolt11).not.toHaveBeenCalled();
+    expect(fetcher).not.toHaveBeenCalled();
   });
 
   it("sizes a new Lightning key to the 3x cap from available wallet balance", async () => {
@@ -1494,6 +1750,82 @@ describe("LightningFunding review fixes: preflight failover", () => {
       fundingUnavailable: "no-compatible-mint",
     });
     expect(providerManager.findNextBestProvider).not.toHaveBeenCalled();
+  });
+
+  it("fails over when a throttled create's Lightning fallback failed without an invoice", async () => {
+    const modelObj = {
+      id: "gpt-6.1-sol",
+      name: "GPT Test",
+      sats_pricing: { prompt: 1, completion: 1, max_cost: 100 },
+    };
+    const { storage } = createStorage();
+    storage.setApiKey(BASE_URL, API_KEY);
+    const discovery = {
+      ...createDiscovery(),
+      getCachedModels: () => ({ [BASE_URL]: [modelObj] }),
+      getBaseUrlsList: () => [BASE_URL],
+    } as DiscoveryAdapter;
+    const providerManager = {
+      markFailed: vi.fn(),
+      getFailedProviders: () => new Set<string>(),
+      findNextBestProvider: vi.fn(() => NEXT_URL),
+      getModelForProvider: vi.fn(async () => modelObj),
+      getRequiredSatsForModel: vi.fn(() => 100),
+      recordSuccess: vi.fn(),
+    } as any;
+    const client = new RoutstrClient(
+      createWallet().wallet,
+      storage,
+      discovery,
+      "ERROR",
+      "apikeys",
+      { providerManager },
+    );
+    vi.spyOn(client.getBalanceManager(), "getTokenBalance").mockResolvedValue({
+      amount: 20_000,
+      reserved: 0,
+      unit: "msat",
+      apiKey: API_KEY,
+      readSeq: 1,
+    });
+    vi.spyOn(client as any, "_checkBalance").mockResolvedValue(undefined);
+    vi.spyOn(client as any, "_topUpIfNeeded").mockResolvedValue(undefined);
+    const throttled = Object.assign(
+      new InsufficientBalanceError(100, 20, 500, MINT_URL, "A throttled mint could not be funded"),
+      { fundingUnavailable: "rate-limited-mint" as const, lightningFailed: true as const },
+    );
+    vi.spyOn(client as any, "_spendToken")
+      .mockRejectedValueOnce(throttled)
+      .mockResolvedValueOnce({
+        token: "next-key",
+        tokenBalance: 100,
+        tokenReserved: 0,
+        tokenBalanceUnit: "sat",
+        tokenBalanceUnknown: false,
+        selectedMintUrl: MINT_URL,
+      });
+    const makeRequest = vi.spyOn(client as any, "_makeRequest").mockResolvedValue(
+      new Response("ok", { status: 200 }),
+    );
+
+    const response = await client.routeRequest({
+      path: "/v1/chat/completions",
+      method: "POST",
+      body: { model: modelObj.id, messages: [] },
+      modelId: modelObj.id,
+      selectedModel: modelObj,
+      baseUrl: BASE_URL,
+      mintUrl: MINT_URL,
+      token: API_KEY,
+      requiredSats: 100,
+      headers: {},
+      baseHeaders: {},
+      tinfoilEnabled: false,
+    } as any);
+
+    expect(response.status).toBe(200);
+    expect(providerManager.findNextBestProvider).toHaveBeenCalled();
+    expect(makeRequest).toHaveBeenCalled();
   });
 });
 

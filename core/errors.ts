@@ -143,6 +143,12 @@ export class InsufficientBalanceError extends Error {
    * a second time.
    */
   lightningPending?: true;
+  /**
+   * Set when Lightning fallback was attempted and definitively failed without
+   * leaving an invoice pending, so provider failover is safe even for a
+   * `fundingUnavailable` shortfall.
+   */
+  lightningFailed?: true;
   constructor(
     public required: number,
     public available: number,

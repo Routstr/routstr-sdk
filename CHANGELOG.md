@@ -85,9 +85,11 @@ the adapter has no Lightning capability, behavior is unchanged.
 - **Create**: a funded Lightning create stores the new key and continues the
   normal flow; `unavailable`/`failed` propagates the original typed funding
   error. One coordinator is cached per `RoutstrClient`.
-- **Throttled nodes no longer fail over.** A `rate-limited-mint` funding
-  failure keeps the typed error on that node instead of trying another
-  provider; `no-compatible-mint` / `providerMintsShort` still fail over when
+- **Throttled nodes fail over only after Lightning fails.** A
+  `rate-limited-mint` funding failure stays on that node while Lightning may
+  fund it; when the Lightning fallback is attempted and ends without an open
+  invoice (`lightningFailed`), failover proceeds like any other funding
+  shortfall. `no-compatible-mint` / `providerMintsShort` still fail over when
   Lightning is unavailable or failed, after trying Lightning first on a
   `sendBolt11`-capable adapter. An open/pending Lightning invoice blocks
   failover and second deposits until reconciled.
