@@ -95,6 +95,7 @@ export interface TopupSizingInput {
 export interface LightningSizingRequest {
   /** Combined eligible funding budget; the payer still clamps each invoice to its own mint. */
   walletSpendableSats?: number;
+  /** Mints excluded on every rail (hard rejection); Cashu-only exclusions may still pay a melt. */
   excludeMints?: string[];
   requiredSats: number;
   providerKeyAvailableSats: number;

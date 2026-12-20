@@ -16,6 +16,8 @@ import { copyAttestationMetadata, setAttestationMetadata, usageAttestationMetada
 import { readAfterWalletSends } from "../wallet/walletSendQueue";
 import { FundingCallers, throwIfFundingAborted } from "../wallet/fundingCancellation";
 import { awaitWithAbort } from "./abortable";
+import { retryAfterDeadline } from "../utils/retryAfter";
+import { excludeRejectedMint, mintExclusions, type MintExclusions } from "../wallet/mintExclusions";
 import { providerKey } from "../utils/providerKey";
 import { beginRequestLifecycle, shouldTrackRequestLifecycle, type RequestLifecycleContext, type RequestLifecycleDriver } from "../storage/requestLifecycle";
 /**
@@ -92,6 +94,7 @@ import {
   isUpstreamRequestError,
   isUnknownPathError,
   isNodeAccountError,
+  isProviderMintUnavailable,
   shouldFailoverToAnotherMint,
   shouldPurgeStoredCredential,
   type ParsedCoreError,
@@ -349,34 +352,6 @@ function forwardableErrorHeaders(headers: Headers): Record<string, string> {
     captured[lower] = value;
   });
   return captured;
-}
-
-/** Normalize delay-seconds or an HTTP date without accepting arbitrary Date.parse input. */
-function retryAfterDeadline(value: string | undefined): number | undefined {
-  if (!value) return undefined;
-  const text = value.trim();
-  if (/^\d+$/.test(text)) {
-    const deadline = Date.now() + Number(text) * 1000;
-    return Number.isSafeInteger(deadline) ? deadline : undefined;
-  }
-  // Accept the three HTTP-date formats, but reject Date.parse's permissive
-  // normalization of impossible dates (e.g. February 30 becoming March 2).
-  const match = text.match(/^[A-Za-z]{3}, (\d{2}) ([A-Za-z]{3}) (\d{4}) (\d{2}):(\d{2}):(\d{2}) GMT$/) ??
-    text.match(/^[A-Za-z]+, (\d{2})-([A-Za-z]{3})-(\d{2}) (\d{2}):(\d{2}):(\d{2}) GMT$/);
-  const asctime = text.match(/^[A-Za-z]{3} ([A-Za-z]{3}) +([\d]{1,2}) (\d{2}):(\d{2}):(\d{2}) (\d{4})$/);
-  const parts = match ? match.slice(1) : asctime
-    ? [asctime[2], asctime[1], asctime[6], asctime[3], asctime[4], asctime[5]] : undefined;
-  if (!parts) return undefined;
-  const [day, month, year, hours, minutes, seconds] = parts;
-  const monthIndex = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"].indexOf(month);
-  // HTTP asctime dates imply GMT, unlike JavaScript's timezone-less parser.
-  const deadline = Date.parse(asctime ? `${text} GMT` : text);
-  if (!Number.isFinite(deadline)) return undefined;
-  const date = new Date(deadline);
-  return date.getUTCDate() === Number(day) && date.getUTCMonth() === monthIndex &&
-    (year.length === 2 ? date.getUTCFullYear() % 100 : date.getUTCFullYear()) === Number(year) &&
-    date.getUTCHours() === Number(hours) && date.getUTCMinutes() === Number(minutes) &&
-    date.getUTCSeconds() === Number(seconds) ? deadline : undefined;
 }
 
 function hasImageInput(body: unknown): boolean {
@@ -2157,7 +2132,7 @@ export class RoutstrClient {
 
     throwIfFundingAborted(params.signal);
 
-    const { token, selectedMintUrl } = await (async () => {
+    const { token, selectedMintUrl, excludeMints, cashuExcludeMints } = await (async () => {
       try {
         await this._assertFundingReady(baseUrl, params.mode, params.signal);
         // Surface an unresolved TEE top-up before an empty local wallet masks
@@ -2206,6 +2181,7 @@ export class RoutstrClient {
       baseHeaders,
       selectedModel,
       selectedMintUrl,
+      excludeMints, cashuExcludeMints,
       maxTokens: requestMaxTokens,
       tinfoilEnabled,
       userCacheSecret,
@@ -2404,8 +2380,10 @@ export class RoutstrClient {
     mintUrl: string;
     /** Actual mint used for this token; mintUrl is only the preference. */
     selectedMintUrl?: string;
-    /** Mints already rejected while handling this request. */
+    /** Mints excluded on every rail while handling this request (hard rejection). */
     excludeMints?: string[];
+    /** Mints excluded from Cashu only for this request; they may still pay a Lightning melt. */
+    cashuExcludeMints?: string[];
     token: string;
     requiredSats: number;
     maxTokens?: number;
@@ -3186,7 +3164,10 @@ export class RoutstrClient {
       baseUrl: string;
       mintUrl: string;
       selectedMintUrl?: string;
+      /** Mints excluded on every rail for this request (hard rejection). */
       excludeMints?: string[];
+      /** Mints excluded from Cashu only for this request; they may still pay a Lightning melt. */
+      cashuExcludeMints?: string[];
       token: string;
       requiredSats: number;
       maxTokens?: number;
@@ -3409,15 +3390,21 @@ export class RoutstrClient {
       shouldFailoverToAnotherMint(parsedError) &&
       retryCount < MAX_RETRIES_PER_PROVIDER
     ) {
-      const failedMintUrl = params.selectedMintUrl || mintUrl;
-      if (parsedError.type === CoreErrorType.MINT_RATE_LIMITED) {
+      // Attribute the failure to the token's actual issuing mint when this is
+      // a reused bootstrap credential (selectedMintUrl is unset); mintUrl is
+      // only the preferred mint and may be a different one.
+      const failedMintUrl =
+        params.selectedMintUrl ??
+        this._mintOfCashuToken(params.token) ??
+        mintUrl;
+      const providerMintUnavailable = isProviderMintUnavailable(parsedError);
+      if (providerMintUnavailable) {
         this.balanceManager.recordMintRateLimit(
           baseUrl, failedMintUrl, retryAfterDeadline(upstream?.headers["retry-after"])
         );
       }
-      const excludeMints = Array.from(
-        new Set([...(params.excludeMints || []), failedMintUrl])
-      );
+      const exclusions = mintExclusions(params);
+      excludeRejectedMint(exclusions, failedMintUrl, parsedError);
 
       this._log(params.logger,
         "WARN",
@@ -3434,7 +3421,7 @@ export class RoutstrClient {
           mintUrl,
           amount: params.requiredSats,
           baseUrl,
-          excludeMints,
+          ...exclusions,
           signal: params.signal,
         });
       } catch (error) {
@@ -3455,7 +3442,7 @@ export class RoutstrClient {
           attemptKind: "mint_retry",
           token: spendResult.token,
           selectedMintUrl: spendResult.selectedMintUrl,
-          excludeMints,
+          ...exclusions,
           headers: this._withAuthAndTinfoilHeaders(
             params.baseHeaders,
             spendResult.token,
@@ -3598,6 +3585,7 @@ export class RoutstrClient {
               (signal) =>
                 this._ensureProviderBalance({
                   mode: params.mode, signal, mintUrl, baseUrl, token: params.token,
+                  mintExclusions: mintExclusions(params),
                   requiredSats: params.requiredSats,
                   targetSats: params.requiredSats,
                   minimumFraction: 0.21 * TOPUP_MARGIN,
@@ -4352,6 +4340,7 @@ export class RoutstrClient {
             signal: params.signal,
             amount: newRequiredSats,
             baseUrl: nextProvider,
+            ...(nextProvider === baseUrl ? mintExclusions(params) : {}),
           });
           break;
         } catch (error) {
@@ -4525,7 +4514,7 @@ export class RoutstrClient {
           selectedModel: newModel,
           token: spendResult.token!,
           selectedMintUrl: spendResult.selectedMintUrl,
-          excludeMints: undefined,
+          ...mintExclusions(spendResult),
           triedModelPaths: nextTriedModelPaths ?? params.triedModelPaths,
           requiredSats: newRequiredSats,
           autoModelPath:
@@ -5058,7 +5047,7 @@ export class RoutstrClient {
    * request from trying the provider (the snapshot may be stale), except a
    * typed prewrite appraisal failure or unresolved transfer.
    */
-  private async _topUpIfNeeded(snapshot: {
+  private async _topUpIfNeeded(snapshot: Partial<MintExclusions> & {
     mode: EnclavaMode;
     logger?: SdkLogger;
     token: string;
@@ -5130,7 +5119,7 @@ export class RoutstrClient {
    * arithmetic or optimistic snapshot write can authorize another deposit.
    * Typed prewrite/cancellation and unresolved financial state must surface.
    */
-  private async _runProactiveTopup(snapshot: {
+  private async _runProactiveTopup(snapshot: Partial<MintExclusions> & {
     mode: EnclavaMode;
     logger?: SdkLogger;
     token: string;
@@ -5149,6 +5138,7 @@ export class RoutstrClient {
         mintUrl: snapshot.mintUrl,
         baseUrl: snapshot.baseUrl,
         token: snapshot.token,
+        mintExclusions: mintExclusions(snapshot),
         requiredSats: snapshot.requiredSats,
         targetSats: snapshot.requiredSats * TOPUP_MARGIN,
         minimumFraction: PROACTIVE_TOPUP_MIN_FRACTION,
@@ -5421,6 +5411,7 @@ export class RoutstrClient {
     continuePlan: (options: PlannedTopUpOptions) => Promise<TopUpResult>;
     mode: EnclavaMode;
     excludeMints?: string[];
+    cashuExcludeMints?: string[];
     signal?: AbortSignal;
     logger?: SdkLogger;
   }): Promise<{ key: string; selectedMintUrl?: string } | undefined> {
@@ -5451,15 +5442,18 @@ export class RoutstrClient {
       key = this.storageAdapter.getApiKey(params.baseUrl)?.key;
     } else {
       selectedMintUrl = first.mintUrl;
-      const rateLimitedMints = this.balanceManager.getRateLimitedMints(params.baseUrl);
+      const cashuBlockedMints = [...new Set([
+        ...this.balanceManager.getRateLimitedMints(params.baseUrl),
+        ...(params.cashuExcludeMints ?? []),
+      ])];
       const spend = await this.cashuSpender.spend({
         enclavaMode: params.mode,
         mintUrl: first.mintUrl,
         amount: first.amountSats,
         baseUrl: params.baseUrl,
         pinnedMintUrl: first.mintUrl,
-        excludeMints: [...new Set([...(params.excludeMints ?? []), ...rateLimitedMints])],
-        rateLimitedMints,
+        excludeMints: [...new Set([...(params.excludeMints ?? []), ...cashuBlockedMints])],
+        rateLimitedMints: cashuBlockedMints,
         signal: params.signal,
       });
       if (spend.token) key = await this._adoptBootstrapCashuKey(params.baseUrl, spend.token, params.logger);
@@ -5487,6 +5481,7 @@ export class RoutstrClient {
       requiredSats: shortfall,
       startAvailableSats: available,
       excludeMints: params.excludeMints,
+      cashuExcludeMints: params.cashuExcludeMints,
       signal: params.signal,
       mode: params.mode,
     }).catch((error): TopUpResult => {
@@ -5552,15 +5547,20 @@ export class RoutstrClient {
     const rateLimited =
       parsedError.type === CoreErrorType.MINT_RATE_LIMITED ||
       parsedError.code === CoreErrorCode.CASHU_MINT_RATE_LIMITED;
+    const unreachable =
+      parsedError.type === CoreErrorType.MINT_UNREACHABLE ||
+      parsedError.code === CoreErrorCode.CASHU_MINT_UNREACHABLE;
     const need = `${Math.ceil(amount)} sats`;
     // Do not call these sats "available": the mint holds them but the provider
     // just refused to credit them. Say what failed, what was not sent, and
     // what the caller can do.
     const message = rateLimited
       ? `${failedMintUrl} is rate-limiting requests right now: the ${need} this request needs cannot be credited, so nothing was sent. Retry in a moment, or add funds on another mint this provider accepts.`
-      : `${failedMintUrl} could not be reached or refused the token, so the ${need} this request needs cannot be credited and nothing was sent. Retry with another mint this provider accepts.`;
+      : unreachable
+        ? `${failedMintUrl} is unreachable from the provider right now: the ${need} this request needs cannot be credited, so nothing was sent. Retry in a moment, or add funds on another mint this provider accepts.`
+        : `${failedMintUrl} could not be reached or refused the token, so the ${need} this request needs cannot be credited and nothing was sent. Retry with another mint this provider accepts.`;
     const error = new InsufficientBalanceError(amount, 0, 0, failedMintUrl, message);
-    if (rateLimited) error.fundingUnavailable = "rate-limited-mint";
+    if (rateLimited || unreachable) error.fundingUnavailable = "rate-limited-mint";
     return error;
   }
 
@@ -5581,10 +5581,7 @@ export class RoutstrClient {
     logger?: SdkLogger;
   }): Promise<boolean> {
     const { baseUrl, token, failedMintUrl, parsedError, retryAfter, signal, logger } = args;
-    if (
-      parsedError.type === CoreErrorType.MINT_RATE_LIMITED ||
-      parsedError.code === CoreErrorCode.CASHU_MINT_RATE_LIMITED
-    ) {
+    if (isProviderMintUnavailable(parsedError)) {
       this.balanceManager.recordMintRateLimit(
         baseUrl,
         failedMintUrl,
@@ -5644,11 +5641,14 @@ export class RoutstrClient {
     mintUrl: string;
     amount: number;
     baseUrl: string;
+    /** Mints excluded on every rail for this request (hard rejection). */
     excludeMints?: string[];
+    /** Mints excluded from Cashu only for this request; they may still pay a Lightning melt. */
+    cashuExcludeMints?: string[];
     signal?: AbortSignal;
     /** Internal: rotations already spent on this request's balance probes. */
     mintPreflightAttempt?: number;
-  }): Promise<{
+  }): Promise<MintExclusions & {
     token: string;
     tokenBalance: number;
     tokenReserved: number;
@@ -5658,7 +5658,8 @@ export class RoutstrClient {
   }> {
     throwIfFundingAborted(params.signal);
     const { mintUrl, amount, baseUrl } = params;
-    let excludeMints = [...(params.excludeMints ?? [])];
+    const exclusions = mintExclusions(params);
+    const { excludeMints, cashuExcludeMints } = exclusions;
 
     this._log(params.logger,
       "DEBUG",
@@ -5734,14 +5735,14 @@ export class RoutstrClient {
           throw this._bootstrapMintFailureError(probedMintFailure.parsedError, failedMintUrl, amount);
         }
         parentApiKey = null;
-        const nextExclude = [...new Set([...excludeMints, failedMintUrl])];
+        excludeRejectedMint(exclusions, failedMintUrl, probedMintFailure.parsedError);
         this._log(params.logger,
           "WARN",
           `[RoutstrClient] _spendToken: ${probedMintFailure.parsedError.type ?? "mint_error"} from ${failedMintUrl}; retrying provider ${baseUrl} with another supported mint`
         );
         return await this._spendToken({
           ...params,
-          excludeMints: nextExclude,
+          ...exclusions,
           mintPreflightAttempt: attempt + 1,
         });
       }
@@ -5775,24 +5776,31 @@ export class RoutstrClient {
         if (!parentApiKey) {
           const refundTimedOut = new Set<string>();
           const prepare = () => this.balanceManager.planProviderFunding({
-            baseUrl, mintUrl, requiredSats: amount, excludeMints, signal: params.signal,
-            sizing: lightningSizing, lightningFeeReserveSats: this.lightningMaxFeeSats,
+            baseUrl, mintUrl, requiredSats: amount, excludeMints, cashuExcludeMints,
+            signal: params.signal, sizing: lightningSizing,
+            lightningFeeReserveSats: this.lightningMaxFeeSats,
           });
           let snapshot = await prepare();
           if (!snapshot.plan.feasible && amount > 0) {
             await this.balanceManager.raiseCashuLiquidity(
               baseUrl, mintUrl, Math.max(Math.ceil(amount), policy.minimumDeposit),
-              params.signal, params.mode, excludeMints, refundTimedOut, this.lightningMaxFeeSats,
+              params.signal, params.mode, excludeMints, refundTimedOut,
+              this.lightningMaxFeeSats, cashuExcludeMints,
             );
             snapshot = await prepare();
           }
           throwIfFundingAborted(params.signal);
           const { plan, spendable, computed } = snapshot;
           lightningSizing.walletSpendableSats = spendable;
+          // Only hard rejections exclude a mint as a Lightning payer. A
+          // Cashu-only exclusion stays available for the melt.
           lightningSizing.excludeMints = excludeMints;
           const initialAmount = plan.feasible ? plan.totalSats : computed!.cashuAttemptSats;
           if (plan.feasible && plan.legs.length > 1) {
-            const planned = await this._createKeyFromPlan({ ...params, legs: plan.legs, continuePlan });
+            const planned = await this._createKeyFromPlan({
+              ...params, legs: plan.legs, continuePlan,
+              excludeMints, cashuExcludeMints,
+            });
             if (!planned) throw new InsufficientBalanceError(amount, spendable, 0, "");
             selectedMintUrl = planned.selectedMintUrl;
           } else {
@@ -5800,8 +5808,11 @@ export class RoutstrClient {
               "DEBUG",
               `[RoutstrClient] _spendToken: No existing API key for ${baseUrl}, creating new one via Cashu (amount=${initialAmount}, required=${amount}, walletSpendable=${spendable})`
             );
-            const rateLimitedMints = this.balanceManager.getRateLimitedMints(baseUrl);
-            const excludedForCashu = [...new Set([...excludeMints, ...rateLimitedMints])];
+            const cashuBlockedMints = [...new Set([
+              ...this.balanceManager.getRateLimitedMints(baseUrl),
+              ...cashuExcludeMints,
+            ])];
+            const excludedForCashu = [...new Set([...excludeMints, ...cashuBlockedMints])];
             let spendResult: Awaited<ReturnType<CashuSpender["spend"]>> | undefined;
             let createdKey: string | undefined;
             let cashuFailure: unknown;
@@ -5812,7 +5823,7 @@ export class RoutstrClient {
                 amount: initialAmount,
                 baseUrl,
                 excludeMints: excludedForCashu,
-                rateLimitedMints,
+                rateLimitedMints: cashuBlockedMints,
                 signal: params.signal,
                 refundTimedOut,
               });
@@ -5946,14 +5957,14 @@ export class RoutstrClient {
         if (!restored) {
           throw this._bootstrapMintFailureError(mintFailure, failedMintUrl, amount);
         }
-        const nextExclude = [...new Set([...excludeMints, failedMintUrl])];
+        excludeRejectedMint(exclusions, failedMintUrl, mintFailure);
         this._log(params.logger,
           "WARN",
           `[RoutstrClient] _spendToken: ${mintFailure.type ?? "mint_error"} from ${failedMintUrl}; retrying provider ${baseUrl} with another supported mint`
         );
         return await this._spendToken({
           ...params,
-          excludeMints: nextExclude,
+          ...exclusions,
           mintPreflightAttempt: attempt + 1,
         });
       }
@@ -5990,6 +6001,7 @@ export class RoutstrClient {
       tokenBalanceUnit,
       tokenBalanceUnknown,
       selectedMintUrl,
+      ...exclusions,
     };
   }
 
