@@ -22,7 +22,7 @@ const discovery = {
   getCachedMints: () => ({ [PROVIDER]: [MINT_A, MINT_B] }),
 } as unknown as DiscoveryAdapter;
 
-function wallet(sendToken = vi.fn(async (mint: string) => `token:${mint}`)) {
+function wallet(sendToken: WalletAdapter["sendToken"] = vi.fn(async (mint: string) => `token:${mint}`)) {
   return {
     getBalances: async () => ({
       [MINT_A]: 100,
@@ -84,6 +84,112 @@ describe("BalanceManager request-scoped mint selection", () => {
 
     expect(result.success).toBe(false);
     expect(sendToken).not.toHaveBeenCalled();
+  });
+
+  it.each(["429 Too Many Requests", "Not enough funds available to send"])(
+    "pays from the next provider-supported mint when the first fails with %j",
+    async (message) => {
+      const sendToken = vi.fn(async (mint: string) => {
+        if (mint === MINT_A) throw new Error(message);
+        return `token:${mint}`;
+      });
+      const manager = new BalanceManager(wallet(sendToken), storage, discovery);
+
+      const result = await manager.createProviderToken({ mintUrl: MINT_A, baseUrl: PROVIDER, amount: 10 });
+
+      expect(result).toMatchObject({ success: true, selectedMintUrl: MINT_B });
+      expect(sendToken.mock.calls.map((call) => call[0])).toEqual([MINT_A, MINT_B]);
+    }
+  );
+
+  it("does not try another mint if the wallet cancels the send", async () => {
+    const cancelled = new DOMException("Payment source changed", "AbortError");
+    const sendToken = vi.fn().mockRejectedValue(cancelled);
+    const manager = new BalanceManager(wallet(sendToken), storage, discovery);
+
+    await expect(manager.createProviderToken({
+      mintUrl: MINT_A, baseUrl: PROVIDER, amount: 10,
+    })).rejects.toBe(cancelled);
+    expect(sendToken).toHaveBeenCalledOnce();
+  });
+
+  it("does not make a second token when saving the first fails with a network error", async () => {
+    const sendToken = vi.fn<WalletAdapter["sendToken"]>(async (mint, _amount, _key, persist) => {
+      const token = `token:${mint}`;
+      await persist?.(token);
+      return token;
+    });
+    const manager = new BalanceManager(wallet(sendToken), {
+      ...storage,
+      flush: async () => { throw new Error("Failed to fetch"); },
+    }, discovery);
+
+    const result = await manager.createProviderToken({ mintUrl: MINT_A, baseUrl: PROVIDER, amount: 10 });
+
+    expect(result).toMatchObject({ success: false, error: "Failed to fetch" });
+    expect(sendToken).toHaveBeenCalledOnce();
+  });
+
+  it("keeps a pinned planned leg on its mint when the send fails before handoff", async () => {
+    const sendToken = vi.fn(async (mint: string) => {
+      if (mint === MINT_A) throw new Error("429 Too Many Requests");
+      return `token:${mint}`;
+    });
+    const manager = new BalanceManager(wallet(sendToken), storage, discovery);
+
+    const result = await manager.createProviderToken({
+      mintUrl: MINT_B,
+      baseUrl: PROVIDER,
+      amount: 10,
+      pinnedMintUrl: MINT_A,
+    });
+
+    expect(result).toMatchObject({ success: false, error: "429 Too Many Requests" });
+    expect(sendToken.mock.calls.map((call) => call[0])).toEqual([MINT_A]);
+  });
+
+  it("reports a throttled accepted mint without trying another mint", async () => {
+    const sendToken = vi.fn(async (mint: string) => `token:${mint}`);
+    const manager = new BalanceManager(wallet(sendToken), storage, discovery);
+
+    const result = await manager.createProviderToken({
+      mintUrl: MINT_A,
+      baseUrl: PROVIDER,
+      amount: 50,
+      excludeMints: [MINT_A, MINT_B],
+      rateLimitedMints: [MINT_A, MINT_B],
+    });
+
+    expect(result).toMatchObject({ success: false, fundingUnavailable: "rate-limited-mint" });
+    expect(sendToken).not.toHaveBeenCalled();
+  });
+
+  it("does not create a second token when the top-up ledger flush fails after handoff", async () => {
+    const sendToken = vi.fn<WalletAdapter["sendToken"]>(async (mint, _amount, _key, persist) => {
+      const token = `token:${mint}`;
+      await persist?.(token);
+      return token;
+    });
+    let flushes = 0;
+    const manager = new BalanceManager(wallet(sendToken), {
+      ...storage,
+      flush: async () => {
+        flushes += 1;
+        if (flushes === 2) throw new Error("Failed to fetch");
+      },
+    }, discovery);
+    vi.spyOn(manager as any, "_recoverFailedTopUp").mockResolvedValue(true);
+
+    const result = await manager.topUp({
+      mintUrl: MINT_A,
+      baseUrl: PROVIDER,
+      amount: 10,
+      token: "api-key",
+    });
+
+    expect(result.success).toBe(false);
+    expect(result.message).toBe(`Failed to connect to the mint: ${MINT_A}`);
+    expect(sendToken.mock.calls.map((call) => call[0])).toEqual([MINT_A]);
   });
 
   it("does not retry topup network failures as mint fallback", async () => {

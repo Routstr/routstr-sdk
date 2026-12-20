@@ -2716,6 +2716,7 @@ export class BalanceManager {
     let lastError: string | undefined;
     for (const candidateMint of candidates) {
       throwIfFundingAborted(options.signal);
+      let tokenHandedOff = false;
       try {
         this.logger.log(`createProviderToken: attempting mint=${candidateMint} amount=${requiredAmount}`);
         const token = await this.walletAdapter.sendToken(
@@ -2723,6 +2724,7 @@ export class BalanceManager {
           requiredAmount,
           p2pkPubkey,
           async (sentToken) => {
+            tokenHandedOff = true;
             this.storageAdapter.addXcashuToken(baseUrl, sentToken);
             try {
               if (forTopUp) this._setTopUpState(baseUrl, sentToken, "unsent");
@@ -2747,22 +2749,12 @@ export class BalanceManager {
       } catch (error) {
         // Only the adapter's explicit pre-send cancellation is retryable for
         // surviving batch callers. An in-flight send failure stays a failure.
-        if (options.signal?.aborted && (error as Error)?.name === "AbortError") throw error;
-        const errorMsg = error instanceof Error ? error.message : String(error);
-        this.logger.error(`createProviderToken: mint=${candidateMint} failed: ${errorMsg}`);
-        if (error instanceof Error) {
-          lastError = errorMsg;
-
-          if (isNetworkErrorMessage(error.message)) {
-            this.logger.warn(`createProviderToken: network error from ${candidateMint}, trying next mint...`);
-            continue;
-          }
-        }
-
-        return {
-          success: false,
-          error: lastError || "Failed to create top up token",
-        };
+        if (!tokenHandedOff && (error as Error)?.name === "AbortError") throw error;
+        lastError = error instanceof Error ? error.message : String(error);
+        this.logger.warn(`createProviderToken: mint=${candidateMint} failed: ${lastError}`);
+        // After handoff even a network error may be a failed storage write.
+        // Stop here so another mint cannot create a second token.
+        if (tokenHandedOff || options.signal?.aborted) return { success: false, error: lastError };
       }
     }
 
