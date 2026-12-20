@@ -2,7 +2,7 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex, utf8ToBytes } from "@noble/hashes/utils.js";
 import { getTokenMetadata } from "@cashu/cashu-ts";
 import { retryAfterDeadline } from "../utils/retryAfter";
-import { excludeRejectedMint, mintExclusions, type MintExclusions } from "./mintExclusions";
+import { excludeRejectedMint, excludeTimedOutMint, mintExclusions, type MintExclusions } from "./mintExclusions";
 import { FundingCallers, throwIfFundingAborted } from "./fundingCancellation";
 /**
  * BalanceManager - Handles refunding and topping up tokens from providers
@@ -28,6 +28,7 @@ import {
   guardedProviderFetch,
   ProviderDeadlineError,
   ProviderPrewriteError,
+  isProviderDeadlineError,
   isProviderPrewriteError,
   type ProviderFetch,
 } from "../client/ProviderFetch";
@@ -359,6 +360,22 @@ export interface BalanceState {
 }
 
 const RATE_LIMITED_MINT_SKIP_MS = 60_000;
+/**
+ * How long a mint is deprioritised after a top-up POST to a provider that
+ * accepts it produced no answer at all.
+ *
+ * A structured `mint_rate_limited` arrives with the provider's own verdict and
+ * a `retry-after`. A hang carries no verdict: the provider had to redeem this
+ * token at that mint before crediting anything, so an unanswered deposit is
+ * evidence about the mint at least as often as about the provider, but it is
+ * evidence, not proof. The window therefore matches the rate-limit one instead
+ * of being longer: enough to stop re-picking the mint on the next attempt,
+ * short enough that a wrong guess cannot strand a provider that accepts only
+ * that mint for more than a minute.
+ */
+const UNRESPONSIVE_MINT_SKIP_MS = 60_000;
+/** Bound the live cooldown map; expired entries are pruned on every touch. */
+const MAX_RATE_LIMITED_MINT_ENTRIES = 64;
 const rateLimitedMints = new WeakMap<WalletAdapter, Map<string, number>>();
 
 type ResolvedTopUpOptions = TopUpOptions & {
@@ -1729,17 +1746,41 @@ export class BalanceManager {
    * from that mint cannot be credited right now, while a melt remains possible.
    */
   recordMintRateLimit(baseUrl: string, mint: string, until = Date.now() + RATE_LIMITED_MINT_SKIP_MS): void {
+    const now = Date.now();
     const skip = rateLimitedMints.get(this.walletAdapter) ?? new Map<string, number>();
-    const key = `${baseUrl}|${mint}`;
-    skip.set(key, Math.max(skip.get(key) ?? 0, until));
+    // Prune expired entries on every write and read: a long-lived wallet would
+    // otherwise keep every provider/mint pair that ever hit a cooldown and
+    // rescan the history on each deposit.
+    for (const [existing, expires] of skip) {
+      if (expires <= now) skip.delete(existing);
+    }
+    const key = `${walletEndpointBaseUrl(baseUrl)}|${mint}`;
+    const previous = skip.get(key);
+    // Delete then set so iteration order tracks recency for the cap below.
+    skip.delete(key);
+    skip.set(key, Math.max(previous ?? 0, until));
+    while (skip.size > MAX_RATE_LIMITED_MINT_ENTRIES) {
+      const oldest = skip.keys().next().value;
+      if (oldest === undefined) break;
+      skip.delete(oldest);
+    }
     rateLimitedMints.set(this.walletAdapter, skip);
   }
 
   getRateLimitedMints(baseUrl: string): string[] {
     const now = Date.now();
-    return [...(rateLimitedMints.get(this.walletAdapter) ?? [])]
-      .filter(([key, until]) => until > now && key.startsWith(`${baseUrl}|`))
-      .map(([key]) => key.slice(baseUrl.length + 1));
+    const provider = walletEndpointBaseUrl(baseUrl);
+    const skip = rateLimitedMints.get(this.walletAdapter);
+    if (!skip) return [];
+    const active: string[] = [];
+    for (const [key, until] of skip) {
+      if (until <= now) {
+        skip.delete(key);
+        continue;
+      }
+      if (key.startsWith(`${provider}|`)) active.push(key.slice(provider.length + 1));
+    }
+    return active;
   }
 
   private getLightningFunding(): LightningFunding {
@@ -2303,6 +2344,25 @@ export class BalanceManager {
       this.logger.log("topUpResult:", topUpResult);
 
       if (!topUpResult.success) {
+        const parsedTopUpError = topUpResult.parsedError;
+        const failedMintUrl = tokenResult.selectedMintUrl;
+        // A mint the provider reports rate-limited/unreachable, or one that
+        // produced no answer at all, must not be the first choice next time.
+        // Recorded before recovery so a failed reclaim cannot leave the mint
+        // first in line for the next attempt: the retry below is the only
+        // thing gated on the recovery, not this bookkeeping. The entry is
+        // keyed per provider because funding is; a global key would also be
+        // defensible, since the mint is the shared resource and every provider
+        // redeems from the same one. The cooldown only affects Cashu selection
+        // (see planProviderFunding): the mint may still pay a Lightning melt.
+        if (failedMintUrl && (isProviderMintUnavailable(parsedTopUpError) || topUpResult.timedOut)) {
+          this.recordMintRateLimit(
+            baseUrl,
+            failedMintUrl,
+            topUpResult.timedOut ? Date.now() + UNRESPONSIVE_MINT_SKIP_MS : topUpResult.retryAfterAt,
+          );
+        }
+
         // If the cashu token sent for topup was already spent, there's no
         // point trying to receive it back — it's permanently gone.
         const canRecover =
@@ -2322,19 +2382,33 @@ export class BalanceManager {
           throw new ProviderTopUpUnresolvedError(baseUrl, requestId, topUpResult.parsedError);
         }
 
-        const parsedTopUpError = topUpResult.parsedError;
-        const failedMintUrl = tokenResult.selectedMintUrl;
-        if (failedMintUrl && isProviderMintUnavailable(parsedTopUpError)) {
-          this.recordMintRateLimit(baseUrl, failedMintUrl, topUpResult.retryAfterAt);
-        }
-
-        // Record even a pinned leg's failure for later funding on this request,
-        // but never move a pinned deposit or retry before recovery is confirmed.
+        // A foreign-mint swap failure / untrusted source mint, or a top-up
+        // that never answered, can be retried against the same provider with
+        // another mint it advertises only after the failed token has been
+        // successfully recovered. The recovery gate is deliberate: a failed
+        // recovery means the token's fate is unknown (the proofs may still be
+        // in flight), so spending a second token could double-charge, even
+        // with a different provider. Record even a pinned leg's failure for
+        // later funding on this request, but never move a pinned deposit or
+        // retry before recovery is confirmed. Keep the exclusion local to
+        // this topup operation; fee/amount and unknown mint errors do not
+        // qualify.
+        //
+        // A wallet-deadline timeout belongs here even though it carries no
+        // envelope: the provider had to redeem this token at that mint before
+        // it could credit anything, so an unanswered deposit is evidence about
+        // the mint at least as often as about the provider. Retrying with the
+        // token replaced is also the only way to distinguish the two, and it is
+        // still gated on the recovery above: never mint a second token while
+        // this one may be in flight. The timeout is a Cashu-only exclusion:
+        // the same mint may still pay a Lightning melt.
         if (
-          recoveredToken && failedMintUrl && parsedTopUpError &&
-          shouldFailoverToAnotherMint(parsedTopUpError) &&
-          excludeRejectedMint(exclusions, failedMintUrl, parsedTopUpError) &&
-          !pinnedMintUrl
+          recoveredToken && failedMintUrl && !pinnedMintUrl &&
+          (topUpResult.timedOut
+            ? excludeTimedOutMint(exclusions, failedMintUrl)
+            : parsedTopUpError !== undefined &&
+              shouldFailoverToAnotherMint(parsedTopUpError) &&
+              excludeRejectedMint(exclusions, failedMintUrl, parsedTopUpError))
         ) {
           this.logger.warn(
             `topUp: mint ${failedMintUrl} failed for ${baseUrl}; retrying with another supported mint`
@@ -2362,7 +2436,32 @@ export class BalanceManager {
             nextOptions = { ...nextOptions, sizing: { ...sizing, walletSpendableSats: spendable },
               amount: plan.feasible ? plan.totalSats : computed!.cashuAttemptSats };
           }
-          return this._topUpImpl(nextOptions);
+          const retried = await this._topUpImpl(nextOptions);
+          if (retried.success || !topUpResult.timedOut) return retried;
+          // The retry could not assemble a deposit. When the only mint that
+          // could cover it is the one that just timed out, that is not a
+          // wallet shortfall: keep the timeout as temporary mint
+          // unavailability instead of letting the client turn an
+          // insufficient-balance error into a 402 on a funded wallet.
+          // Spread the retried result so fields it earned (for example
+          // `lightningPending` / `lightningFailed`, `partial`, `creditedSats`
+          // or `refundPending`) are kept when the message is replaced.
+          if (
+            retried.insufficientBalance === true ||
+            retried.fundingUnavailable === "rate-limited-mint"
+          ) {
+            return {
+              ...retried,
+              success: false,
+              message: topUpResult.error || "Top up timed out",
+              requestId: requestId ?? retried.requestId,
+              recoveredToken,
+              parsedError: topUpResult.parsedError,
+              insufficientBalance: undefined,
+              fundingUnavailable: "rate-limited-mint",
+            };
+          }
+          return retried;
         }
 
         return {
@@ -2924,6 +3023,12 @@ export class BalanceManager {
     error?: string;
     parsedError?: ParsedCoreError;
     retryAfterAt?: number;
+    /**
+     * The wallet deadline expired before the provider answered. There is no
+     * structured envelope to attribute: the deposit may have been received or
+     * not, which is why this is reported separately from `parsedError`.
+     */
+    timedOut?: boolean;
   }> {
     if (!baseUrl) {
       return {
@@ -2997,13 +3102,20 @@ export class BalanceManager {
     } catch (error) {
       if (isProviderPrewriteError(error)) throw error;
       this.logger.error("_postTopUp fetch error", error);
-
-      if (error instanceof Error) return { success: false, requestId, error: error.message };
-
-      return {
-        success: false,
-        error: "Unknown error occurred during top up request",
-      };
+      // A transport that ignores the abort can reject with a timeout of its
+      // own, including a cross-realm DOMException that fails `instanceof
+      // Error`; a transport that does not preserve `signal.reason` can surface
+      // the internal deadline abort as AbortError. Keep the timeout flag and
+      // the request id either way: losing them would silently turn a timeout
+      // into a generic error and skip the mint retry.
+      const failure = error as { name?: unknown; message?: unknown } | undefined;
+      const timedOut =
+        isProviderDeadlineError(error) ||
+        failure?.name === "TimeoutError" ||
+        failure?.name === "AbortError";
+      const message =
+        typeof failure?.message === "string" ? failure.message : "Unknown error occurred during top up request";
+      return { success: false, requestId, timedOut, error: message };
     }
   }
 
