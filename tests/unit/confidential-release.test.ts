@@ -95,7 +95,6 @@ function fakeRun(steps: (s: any) => Promise<unknown>) {
     if (this.phaseNow === "new") {
       this.sid = (++sids).toString(16).padStart(8, "0").padEnd(64, "0");
       this.phaseNow = this.framing === "2" ? "ready" : "armed";
-      this.opened = true;
       this.tOpen = this.tLastSettled = Date.now();
     }
   };

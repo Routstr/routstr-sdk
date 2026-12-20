@@ -59,22 +59,6 @@ export const MAX_PENDING_TLS_BYTES = 32 << 20;
 export const SID_RE = /^[0-9a-f]{64}$/;
 
 /**
- * Rejects after `ms` without progress (`last()` = time of the last progress),
- * for waits that last as long as the provider streams.
- */
-export function idleTimeout(ms: number, what: string, last: () => number, stop: Promise<unknown>): Promise<never> {
-  return new Promise((_, rej) => {
-    const timer = setInterval(() => {
-      if (Date.now() - last() > ms) {
-        clearInterval(timer);
-        rej(new ConfidentialTimeoutError(`timeout waiting for ${what} (no response data for ${Math.round(ms / 1000)} s)`));
-      }
-    }, 1000);
-    stop.finally(() => clearInterval(timer)).catch(() => {});
-  });
-}
-
-/**
  * Rejects after `ms`. The timer is never cleared (the waits race it), so it
  * is unref'd: a wait that already ended must not keep the process alive for
  * the rest of its timeout. While a session runs, its sockets do.
@@ -101,12 +85,6 @@ export function imageOutcome(status: number): "accept" | "disclose" | "refuse" {
   if (status >= 200 && status < 300) return "accept";
   if (status >= 400) return "disclose";
   return "refuse";
-}
-
-/** The process opted into the insecure test hooks explicitly. */
-export function insecureTestingEnabled(): boolean {
-  const env = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env;
-  return env?.ROUTSTR_CONFIDENTIAL_INSECURE_TESTING === "1";
 }
 
 /**
@@ -143,11 +121,6 @@ export class KeyUpdateCounter {
     }
     return n;
   }
-}
-
-/** KeyUpdate messages in one handshake record that starts and ends at message boundaries. */
-export function countKeyUpdates(content: Uint8Array): number {
-  return new KeyUpdateCounter().push(content);
 }
 
 /**

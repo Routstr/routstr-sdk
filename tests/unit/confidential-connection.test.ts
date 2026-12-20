@@ -1085,6 +1085,58 @@ describe("framing 1.1: the connection's one request", () => {
 /** A deposit outcome as the node signs it: `cost_msats` is the deposit when charged, 0 when released. */
 const withCost = (d: Record<string, unknown>) => ("cost_msats" in d ? d : { ...d, cost_msats: d.outcome === "charged" ? d.msat : 0 });
 
+describe("a proof channel that failed", () => {
+  for (const framing of ["2", "1.1"] as const) {
+    it(`framing ${framing}: before any proof ran on it, the per-proof path serves the request`, async () => {
+      const conn = newConnection(framing) as any;
+      const ran: string[] = [];
+      conn.prover = { run: async (_url: string, p: { proof: string }) => void ran.push(p.proof) };
+      await conn.arm();
+      Object.assign(conn.zkChan, { used: false, failed: true, ready: async () => false });
+      expect(conn.armed).toBe(true);
+      if (framing === "2") await conn.connect();
+      const r = await conn.request(chatRequest()).done;
+      expect(r.status).toBe(200);
+      expect(ran).toContain("pi_win");
+      expect(ran).toContain("pi_c3s");
+      expect(proofs).toEqual([]);
+      conn.close();
+    });
+  }
+
+  it("after a proof ran on it, the connection takes no request", async () => {
+    const conn = (await connection("2")) as any;
+    Object.assign(conn.zkChan, { used: true, failed: true });
+    expect(conn.usable).toBe(false);
+    conn.close();
+  });
+});
+
+describe("accepting an image response", () => {
+  it("waits for the proof of a control record that is still being written", async () => {
+    const conn = newConnection("2") as any;
+    const order: string[] = [];
+    conn.sendText = (m: { type: string }) => order.push(m.type);
+    conn.imagesMsat = () => 1;
+    conn.noteDisclosure = () => {};
+    // A PING ACK on the outgoing chain: `unproven` only once it is encrypted.
+    conn.tx = new Promise<void>((r) => setTimeout(r, 5)).then(() => {
+      conn.unproven.add(9);
+      setTimeout(() => {
+        order.push("proven");
+        conn.unproven.delete(9);
+        conn.kick();
+      }, 5);
+    });
+    conn.wait = async () => {
+      await conn.tx;
+      throw new Error("stop here");
+    };
+    await expect(conn.settleAccept({ n: 1, image: {} })).rejects.toThrow("stop here");
+    expect(order).toEqual(["proven", "accept"]);
+  });
+});
+
 describe("the deposit outcome in the connection's last frame", () => {
   const lastFrame = (type: "closed" | "error", deposit: Record<string, unknown>, extra: Record<string, unknown> = {}) => {
     const json = JSON.stringify({ sid: SID, ...withCost(deposit) });

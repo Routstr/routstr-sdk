@@ -7,6 +7,7 @@
 import { describe, expect, it } from "vitest";
 import { resolveRequestContext } from "../../client/resolveRequestContext";
 import { ConfidentialError, confidentialFailoverError } from "../../client/confidential/errors";
+import { EnclavaNotEligibleError } from "../../client/EnclavaErrors";
 import type { Model } from "../../core/types";
 
 const NODE = "https://node.example/";
@@ -57,6 +58,17 @@ describe("no node serves the model confidentially", () => {
     expect(r.message).toBe("No provider offers model m1 confidentially");
     // The caller's fault: never failed over to another node.
     expect(confidentialFailoverError(r.error)).toBe(false);
+  });
+
+  it("with Enclava required, a confidential node the mode rules out is the mode's refusal", async () => {
+    const client = (pinned: boolean) => ({ beginEnclavaOperation: () => ({ mode: "required" }), isEnclavaPinned: () => pinned });
+    const confidential = { ...plain, confidential_upstream: { v: 3, offer_url: "/v1/confidential/offer" } } as Model;
+    const out = await codeOf(resolveRequestContext(input([confidential], { client: client(false) })));
+    expect(out.error).toBeInstanceOf(EnclavaNotEligibleError);
+    expect((out.error as EnclavaNotEligibleError).reason).toBe("no-eligible-provider");
+    // No node at all offers it confidentially: still the confidential error.
+    const none = await codeOf(resolveRequestContext(input([plain], { client: client(true) })));
+    expect(none.code).toBe("no_confidential_provider");
   });
 
   it("pinned provider that offers the model only on the plain path", async () => {

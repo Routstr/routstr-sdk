@@ -443,6 +443,10 @@ export async function resolveRequestContext(
       .filter((p) => !requireConfidential || Boolean(p.model.confidential_upstream));
     if (eligibleRanking.length === 0) {
       if (requireConfidential) {
+        // A node offers it confidentially, but the Enclava mode rules it out: say so.
+        if (providerEligible && providerManager
+          .getProviderPriceRankingForModel(modelId, { torMode, includeDisabled: false, basket: WARM_COST_BASKET })
+          .some((p) => Boolean(p.model.confidential_upstream))) throw noProvider();
         throw new ConfidentialError(
           "no_confidential_provider",
           `No provider offers model ${modelId} confidentially`

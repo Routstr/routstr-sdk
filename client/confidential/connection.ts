@@ -758,7 +758,6 @@ export class ConfidentialConnection {
   /** A TLS record of the client (its ClientHello first) was relayed. */
   private helloSent = false;
   private connectStarted = false;
-  private opened = false;
   private ready: any = null;
   private phaseNow: ConnectionPhase = "new";
   private armP?: Promise<void>;
@@ -939,7 +938,9 @@ export class ConfidentialConnection {
       this.requests < this.maxRequests &&
       this.dataBytes < MAX_CONNECTION_DATA &&
       !(this.twoPc?.failed ?? false) &&
-      !(this.zkChan?.failed ?? false)
+      // A channel that failed before any proof ran on it is replaced by the
+      // per-proof path (`proof()`); one that failed later ended the session.
+      !(this.zkChan?.failed && this.zkChan.used)
     );
   }
 
@@ -1598,7 +1599,6 @@ export class ConfidentialConnection {
     this.armBytes = this.byteCounts();
     this.phaseNow = "armed";
     if (this.framing === "1.1") {
-      this.opened = true;
       this.tOpen = this.tLastSettled = this.tArmed;
     }
     this.event({ ev: "armed", http: this.framing, arm_ms: this.tArmed - t0 });
@@ -1725,7 +1725,6 @@ export class ConfidentialConnection {
     await this.until(() => this.gotSettings, "the provider's SETTINGS", this.timeouts.settings);
     // §12.6: required before the first request; sent again when a later SETTINGS carries the parameter.
     this.sendSettingsSeen();
-    this.opened = true;
     this.phaseNow = "ready";
     this.tOpen = Date.now();
     this.tLastSettled = tHead - sinceAnswer;
@@ -2948,6 +2947,8 @@ export class ConfidentialConnection {
     // node whose sidecar handles a deferred accept only once every client
     // record is proven would otherwise refuse it after the image arrived.
     await this.drained();
+    // One still being written (a PING ACK the drain queued) is `unproven` only once encrypted.
+    await this.tx;
     await this.until(() => this.unproven.size === 0, "our records to be proven", this.timeouts.proof);
     for (let attempt = 0; ; attempt++) {
       await this.drained();
@@ -2974,7 +2975,8 @@ export class ConfidentialConnection {
   /** The error head (§5.4): the response HEADERS frame, which must start a record. */
   private async settleErrorHead(cur: Cur, status: number): Promise<{ receipt: ConfidentialReceipt; attestation: unknown }> {
     await this.drained();
-    // Our own records must be proven first (one π_WIN at a time).
+    // Our own records must be proven first (one π_WIN at a time), also one still being written.
+    await this.tx;
     await this.until(
       () => this.unproven.size === 0 && cur.proofs.some((p) => p.proof === "pi_win"),
       "our records to be proven",
@@ -3087,7 +3089,8 @@ export class ConfidentialConnection {
     if (r.length > 16 << 10) return skip("the disclosure would exceed 16 KiB");
     const parsed = parseRefusal(r, cur.stream, cur.releaseSent);
     if (typeof parsed === "string") return skip(parsed);
-    // Our own records are proven first (one π_WIN at a time).
+    // Our own records are proven first (one π_WIN at a time), also one still being written.
+    await this.tx;
     try {
       await this.until(() => this.unproven.size === 0, "our records to be proven", this.timeouts.proof);
     } catch (e) {

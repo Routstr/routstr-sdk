@@ -25,15 +25,15 @@
  *
  * Deliberately rejected (throw at construction):
  *   - the empty pattern, and whitespace-only patterns;
- *   - a bare `*` or `**` (match-everything would defeat the check);
+ *   - a wildcard without two plain labels after the last one (`*`, `*.*`,
+ *     `*.com`, `foo.*`, `api.*.com`): it would match domains anyone can
+ *     register, which defeats the check. (A public suffix of two labels, as
+ *     in `*.co.uk`, is not recognized: do not use one.)
  *   - patterns with empty labels (`..`, `a..b`), a leading/trailing `.` left
  *     after normalization, or any `/`, `:`, `@`, `*` inside a label other than
- *     a whole-label `*`/`**` (so `*foo.com` and `foo*.com` are invalid);
- *   - a pattern of wildcards only (`*.*`, `**.*`), which matches every host
- *     of that many labels.
+ *     a whole-label `*`/`**` (so `*foo.com` and `foo*.com` are invalid).
  *
- * A whole-label wildcard elsewhere is allowed, inside (`api.*.example.com`)
- * or last (`foo.*`, which matches `foo` under any top-level domain).
+ * A whole-label wildcard inside is allowed (`api.*.example.com`).
  *
  * A candidate hostname is matched only when it is a hostname: labels of
  * letters, digits, `-` and `_`, none empty, at most 63 bytes each and 253 in
@@ -127,12 +127,11 @@ export function parseTrustedHostPattern(pattern: string): string[] {
     if (label === "*" || label === "**") continue;
     validateLabelChars(label, pattern);
   }
-  // A bare wildcard matches everything and would defeat the trust check.
-  if (labels.length === 1 && (labels[0] === "*" || labels[0] === "**")) {
-    throw new InvalidHostPatternError(pattern, "bare wildcard matches every host");
-  }
-  if (!labels.some(isPlainLabel)) {
-    throw new InvalidHostPatternError(pattern, "a pattern of wildcards only matches every host of its length");
+  // A wildcard stands for subdomains of a named domain: two plain labels
+  // follow the last one. Otherwise it matches domains anyone can register.
+  const lastWildcard = labels.map(isPlainLabel).lastIndexOf(false);
+  if (lastWildcard >= 0 && labels.length - 1 - lastWildcard < 2) {
+    throw new InvalidHostPatternError(pattern, "a wildcard needs two plain labels after it (*.example.com)");
   }
   return labels;
 }

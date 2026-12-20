@@ -294,8 +294,10 @@ or CLI calls `closeConfidentialConnections()` after its last request: every
 connection closes and every wait on it ends at once, so a request still
 running is cut, and charged. A daemon that stops while requests run calls
 `drainConfidentialConnections()` first (idle connections and spares close now,
-nothing is armed, the others close when their request ends) and
-`closeConfidentialConnections()` when they are done. A connection that never
+nothing is armed, the others close when their request ends). Once its HTTP
+server has finished, it calls it again, awaits the promise (a request whose
+caller left after its body was released still runs until it settles) and then
+calls `closeConfidentialConnections()`. A connection that never
 settled a request (an unused spare) loses its deposit.
 
 `x-routstr-confidential-http` names the framing, and
@@ -374,13 +376,14 @@ listing's `confidential_upstream` field).
 
 **Node pricing.** A node may add a percentage surcharge to its per-token rates
 (already included in the signed `price_list`; `rate_surcharge_pct` states it),
-a `session_fee_msat` added to every completed request (and charged alone for a
-provider refusal, 4xx/503), and an `abandon_fee_msat` (≥ the session fee,
-`offerAbandonFeeMsat`) charged instead for a session that ends without a
-request reaching the provider (set up but never used, aborted). The session
-echoes both signed fees in its setup: the node refuses a setup that does not,
-so older clients are never charged fees they do not check. An abandoned
-session gets no receipt; its charge shows in the balance.
+a `session_fee_msat` due once per connection, with its first settled request,
+and an `abandon_fee_msat` (≥ the session fee, `offerAbandonFeeMsat`) for a
+provider's other 4xx and for an accepted request dropped before its body was
+released (on a connection with no settled request yet, the connection deposit
+is charged for such a request instead). Each `request` echoes both signed
+fees: the node refuses one that does not, so a client is never charged fees it
+does not check. An abandoned request gets no receipt; its charge shows in the
+balance.
 
 The prover gets its job, including the traffic secret it proves about, on stdin; nothing
 is written to disk. The same holds for `cu-2pc`, whose secrets come back on its

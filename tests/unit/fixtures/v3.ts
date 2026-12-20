@@ -128,7 +128,6 @@ export function fakeConnections(
     conn.tArmed = Date.now();
     conn.armBytes = { relaySent: 0, relayRecv: 0, controlSent: 10, controlRecv: 20, twoPcSent: 100, twoPcRecv: 1000, zkSent: 30, zkRecv: 40 };
     if (conn.framing === "1.1") {
-      conn.opened = true;
       conn.tOpen = conn.tLastSettled = Date.now();
     }
   };
@@ -146,7 +145,6 @@ export function fakeConnections(
       throw e;
     }
     if (this.framing === "2") {
-      this.opened = true;
       this.phaseNow = "ready";
       if (!this.tOpen) this.tOpen = this.tLastSettled = Date.now();
     }

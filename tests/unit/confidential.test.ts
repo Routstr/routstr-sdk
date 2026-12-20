@@ -403,10 +403,15 @@ describe("trusted hostname matcher", () => {
     expect(m.matches("API.Venice.AI.")).toBe(true);
   });
 
-  it("accepts a whole-label wildcard in the middle or at the end", () => {
+  it("accepts a whole-label wildcard before two plain labels only", () => {
     expect(matchHostname("api.eu.example.com", "api.*.example.com")).toBe(true);
     expect(matchHostname("api.example.com", "api.*.example.com")).toBe(false);
-    expect(matchHostname("foo.any", "foo.*")).toBe(true);
+    expect(parseTrustedHostPattern("*.venice.ai")).toEqual(["*", "venice", "ai"]);
+    expect(parseTrustedHostPattern("localhost")).toEqual(["localhost"]);
+    // Each of these matches a domain anyone can register.
+    for (const p of ["foo.*", "api.venice.*", "api.*.com", "*.com", "**.ai", "*.example.*", "*", "**"]) {
+      expect(() => parseTrustedHostPattern(p), p).toThrow(/two plain labels/);
+    }
   });
 });
 

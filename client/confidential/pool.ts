@@ -234,8 +234,6 @@ interface Entry<C extends ConnLike> {
   conn: C;
   /** `arming`/`armed`: a spare nobody claimed yet. */
   state: "arming" | "armed" | "connecting" | "busy" | "idle";
-  /** Resolves when a spare's arm ended (either way). */
-  armed?: Promise<boolean>;
   timer?: ReturnType<typeof setTimeout>;
   /** Its caller left while it opened: the pool finishes the open and keeps or forgets it. */
   adopted?: boolean;
@@ -293,6 +291,8 @@ export class ConnectionPool<C extends ConnLike = ConfidentialConnection> {
   unusedDepositMsats = 0;
   /** `drain()` was called: nothing is armed or kept any more. */
   private draining = false;
+  /** The `drain()` calls that wait for the pool to be empty. */
+  private drainWaiters: (() => void)[] = [];
 
   constructor(http2: Http2Options = {}, prewarm?: PrewarmOptions) {
     this.http2 = http2;
@@ -342,6 +342,7 @@ export class ConnectionPool<C extends ConnLike = ConfidentialConnection> {
     if (entry.timer) clearTimeout(entry.timer);
     const i = this.entries.indexOf(entry);
     if (i >= 0) this.entries.splice(i, 1);
+    if (this.entries.length === 0) for (const w of this.drainWaiters.splice(0)) w();
     this.wake();
   }
 
@@ -756,7 +757,7 @@ export class ConnectionPool<C extends ConnLike = ConfidentialConnection> {
     this.track(entry);
     this.startTick();
     const t0 = Date.now();
-    entry.armed = conn.arm(true).then(
+    void conn.arm(true).then(
       () => {
         if (entry.state === "arming") {
           entry.state = "armed";
@@ -764,7 +765,6 @@ export class ConnectionPool<C extends ConnLike = ConfidentialConnection> {
         }
         this.wake();
         this.replenish();
-        return true;
       },
       (error) => {
         // Claimed meanwhile: the claimer sees the failure itself.
@@ -779,7 +779,6 @@ export class ConnectionPool<C extends ConnLike = ConfidentialConnection> {
           } else this.backoff(key);
           this.log(`arming for key=${key.slice(0, 8)} failed: ${errorText(error)}`);
         }
-        return false;
       },
     );
   }
@@ -856,8 +855,13 @@ export class ConnectionPool<C extends ConnLike = ConfidentialConnection> {
    * settled a request, and spares, whose deposits are charged now rather
    * than when they would age out), arm nothing more, and close each
    * remaining connection when its request ends. `close()` ends the rest.
+   *
+   * Resolves once the pool holds no connection. That covers a request whose
+   * caller left after its body was released: it settles on its own, and its
+   * connection stays busy until then. Each call waits anew: a request admitted
+   * before the stop may open a connection after an earlier call resolved.
    */
-  drain(): void {
+  drain(): Promise<void> {
     this.draining = true;
     for (const e of [...this.entries]) {
       if (e.state === "idle") this.retire(e, "the pool is draining");
@@ -866,6 +870,8 @@ export class ConnectionPool<C extends ConnLike = ConfidentialConnection> {
     }
     // Requests waiting for a connection look again (one may have left room).
     for (const w of this.waiters.splice(0)) w();
+    if (this.entries.length === 0) return Promise.resolve();
+    return new Promise<void>((r) => this.drainWaiters.push(r));
   }
 
   /** Close every connection. */

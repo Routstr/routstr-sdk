@@ -186,7 +186,7 @@ let draining = false;
 function connectionPool(options: ConfidentialRequestOptions): ConnectionPool {
   if (!pool) {
     pool = new ConnectionPool(options.http2 ?? {}, options.prewarm);
-    if (draining) pool.drain();
+    if (draining) void pool.drain();
   } else pool.configure(options.http2 ?? {}, options.prewarm);
   return pool;
 }
@@ -201,14 +201,17 @@ export function closeConfidentialConnections(): void {
 /**
  * For a process that stops but lets its requests finish: close the
  * connections no request is on (idle ones and armed spares), arm no more, and
- * close each other connection when its request ends. Call
- * `closeConfidentialConnections()` once the requests are done: called while
- * one runs, it cuts that request, and the node charges it (after its body was
- * released, the whole reservation).
+ * close each other connection when its request ends. Resolves once no
+ * connection is left. A request whose caller left after its body was released
+ * still runs (it settles by its usage), so a finished HTTP server alone does
+ * not mean the requests are done: when no new one can start any more, call
+ * this again and await it, then call `closeConfidentialConnections()`. Called
+ * while a request runs, that cuts it, and the node charges it (after its body
+ * was released, the whole reservation).
  */
-export function drainConfidentialConnections(): void {
+export function drainConfidentialConnections(): Promise<void> {
   draining = true;
-  pool?.drain();
+  return pool?.drain() ?? Promise.resolve();
 }
 
 /** The pooled connections, for status pages and tests. */

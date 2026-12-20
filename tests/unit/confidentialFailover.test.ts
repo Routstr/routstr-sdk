@@ -12,6 +12,7 @@ import {
   SessionRejectedError,
   confidentialFailoverError,
 } from "../../client/confidential/errors";
+import { ProviderTopUpUnresolvedError } from "../../wallet/BalanceManager";
 import type { Model, SdkLogger } from "../../core/types";
 import type { DiscoveryAdapter } from "../../discovery/interfaces";
 import type { StorageAdapter, WalletAdapter } from "../../wallet/interfaces";
@@ -366,6 +367,79 @@ describe("confidential failover", () => {
     expect(await response.text()).toBe("data: [DONE]\n\n");
     expect(sessions).toEqual([A]);
     expect(spent.map((s) => s.baseUrl)).toEqual([A]);
+  });
+
+  describe("a setup refused for its connection deposit", () => {
+    /** The node's body (routstr-core `reserve_deposit`): its balance 402 under the deposit's type. */
+    const refusal = () =>
+      new Response(
+        JSON.stringify({
+          detail: {
+            error: {
+              type: "connection_deposit_unfunded",
+              code: "insufficient_balance",
+              message: "the balance does not cover the connection deposit of 1000 msat",
+              connection_deposit_msat: 1000,
+              details: { required_msats: 1000, available_msats: 0, shortfall_msats: 1000, reserved_msats: 0, unit: "msat" },
+            },
+          },
+        }),
+        { status: 402, headers: { "content-type": "application/json" } },
+      );
+    function refusing(opts: Parameters<typeof setup>[0] = {}) {
+      const ctx = setup(opts);
+      const asked: string[] = [];
+      setConfidentialTransport(
+        async ({ baseUrl }) => {
+          asked.push(baseUrl);
+          return asked.length === 1 ? refusal() : new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+        },
+        async () => undefined,
+      );
+      const topUp = vi.spyOn(ctx.client as any, "_ensureProviderBalance");
+      return { ...ctx, asked, topUp };
+    }
+
+    it("tops the key up for the whole request and retries the same node", async () => {
+      const { client, asked, spent, topUp } = refusing();
+      topUp.mockResolvedValue({ success: true });
+      expect((await route(client)).status).toBe(200);
+      expect(asked).toEqual([A, A]);
+      expect(spent.map((s) => s.baseUrl)).toEqual([A]);
+      expect(topUp).toHaveBeenCalledTimes(1);
+      // The request's own price (deposit and reservation), not the 1 sat the refusal names.
+      expect((topUp.mock.calls[0]![0] as { requiredSats: number }).requiredSats).toBe(spent[0]!.amount);
+      expect(spent[0]!.amount).toBeGreaterThan(1);
+    });
+  });
+
+  describe("moving on from a node that does not qualify", () => {
+    it("keeps the request's review re-admission, before and after the first spend", async () => {
+      const reAdmit = () => true;
+      for (const failing of [[A], [C]]) {
+        const { client } = setup({
+          qualify: (baseUrl) => {
+            if (failing.includes(baseUrl)) throw new Error("offer unavailable");
+          },
+        });
+        const next = vi.spyOn(client as any, "_findNextBestProvider");
+        await route(client, { reAdmitProvider: reAdmit }).catch(() => {});
+        expect(next.mock.calls.length).toBeGreaterThan(0);
+        for (const args of next.mock.calls) expect(args[6]).toBe(reAdmit);
+        vi.restoreAllMocks();
+      }
+    });
+
+    it("reports an unresolved top-up before the offer's failure", async () => {
+      const { client } = setup({
+        qualify: (baseUrl) => {
+          if (baseUrl === C) throw new Error("offer unavailable");
+        },
+      });
+      const unresolved = new ProviderTopUpUnresolvedError(A);
+      vi.spyOn(client as any, "_spendToken").mockRejectedValue(unresolved);
+      await expect(route(client)).rejects.toBe(unresolved);
+    });
   });
 
   it("settles against the key: the transport is never asked for a one-off bearer's change", async () => {

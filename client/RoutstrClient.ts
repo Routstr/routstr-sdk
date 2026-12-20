@@ -1757,7 +1757,7 @@ export class RoutstrClient {
           // the node earlier: the probe did ask it.
           if (current.confidentialOfferProbe === current.baseUrl) firstQualifyError = caught;
           firstQualifyError ??= caught;
-          if (isLocalConfidentialFailure(caught)) throw firstQualifyError;
+          if (isLocalConfidentialFailure(caught)) throw unresolvedTopUp ?? firstQualifyError;
           if (current.confidentialOfferProbe !== current.baseUrl) noteConfidentialCooling(cooling, current.baseUrl, caught);
           const pinnedSelector = this._findModelPathHeader(current.headers ?? {});
           let next: string | null = null;
@@ -1769,7 +1769,8 @@ export class RoutstrClient {
               attempted,
               await this._fundedMintUrls(),
               current.mode,
-              true
+              true,
+              current.reAdmitProvider
             );
             if (next && attempted.has(next)) next = null;
           }
@@ -1780,7 +1781,7 @@ export class RoutstrClient {
             continue;
           }
           next ??= probe ?? null;
-          if (!next) throw firstQualifyError;
+          if (!next) throw unresolvedTopUp ?? firstQualifyError;
           this._log(params.logger,
             "WARN",
             `[RoutstrClient] routeRequest: ${current.baseUrl} does not qualify for a confidential session; trying ${next}`,
@@ -3493,8 +3494,12 @@ export class RoutstrClient {
       // Only routstr-core's own API-key balance error authorizes a top-up.
       // Upstream providers can also return 402 (for example when the router's
       // OpenRouter account is empty); minting more user funds cannot fix that.
+      // A confidential setup refused for its connection deposit carries the
+      // node's usual balance 402 under its own type.
+      const depositUnfunded =
+        Boolean(params.confidential) && parsedError.type === "connection_deposit_unfunded";
       const isLocalInsufficientBalance =
-        parsedError.type === CoreErrorType.INSUFFICIENT_QUOTA &&
+        (parsedError.type === CoreErrorType.INSUFFICIENT_QUOTA || depositUnfunded) &&
         parsedError.code === CoreErrorCode.INSUFFICIENT_BALANCE;
 
       if (!isLocalInsufficientBalance) {
@@ -3506,7 +3511,9 @@ export class RoutstrClient {
       } else {
         // The node's current admission price supersedes a cached model estimate.
         // Only structured msat amounts authorize this override (not legacy prose).
-        const requiredSats = parsedError.details && parsedError.unit === "msat" &&
+        // Not the deposit's: that figure is the deposit alone, and the request's
+        // own price already counts it with the reservation.
+        const requiredSats = !depositUnfunded && parsedError.details && parsedError.unit === "msat" &&
           parsedError.requiredMsats !== undefined
           ? parsedError.requiredMsats / 1000 : params.requiredSats;
         params = { ...params, requiredSats };
@@ -4302,7 +4309,8 @@ export class RoutstrClient {
               attemptedForSpend,
               fundedMintUrlsForFailover,
               params.mode,
-              true
+              true,
+              params.reAdmitProvider
             );
             if (nextProvider && attemptedForSpend.has(nextProvider)) {
               nextProvider = null;

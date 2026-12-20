@@ -767,6 +767,50 @@ describe("v3 transport: pre-warm (§9.2)", () => {
     closeConfidentialConnections();
   });
 
+  it("a drain waits for a request whose caller left after the release", async () => {
+    mockNodeOffer(BOTH);
+    let free!: () => void;
+    const gate = new Promise<void>((r) => (free = r));
+    fakeConnections(() => ({ wait: gate, released: true }));
+    const caller = new AbortController();
+    const running = call(freshNode(), { signal: caller.signal });
+    running.catch(() => {});
+    await settle();
+    caller.abort();
+    await expect(running).rejects.toThrow(/abort/i);
+    expect(confidentialConnectionsSnapshot().map((s) => s.state)).toEqual(["busy"]);
+    let over = false;
+    const drained = drainConfidentialConnections().then(() => (over = true));
+    await settle();
+    expect(over).toBe(false);
+    free();
+    await drained;
+    expect(confidentialConnectionsSnapshot()).toEqual([]);
+  });
+
+  it("a drain asked for again waits for a connection opened after the first one resolved", async () => {
+    mockNodeOffer(BOTH);
+    let gate: Promise<void> | undefined;
+    fakeConnections(() => ({ wait: gate, released: true }));
+    const url = freshNode();
+    await call(url);
+    // The pool is there and empty once the idle connection is closed.
+    await drainConfidentialConnections();
+    await drainConfidentialConnections();
+    let free!: () => void;
+    gate = new Promise<void>((r) => (free = r));
+    // Admitted before the stop, it reaches the pool only now.
+    const late = call(url);
+    await settle();
+    let over = false;
+    const drained = drainConfidentialConnections().then(() => (over = true));
+    await settle();
+    expect(over).toBe(false);
+    free();
+    await drained;
+    expect((await late).status).toBe(200);
+  });
+
   it("never arms for a one-off bearer, without a settled request, or above prewarm.maxDepositMsat", async () => {
     mockNodeOffer(ONLY_11);
     const { arm } = fakeConnections((_c, _n) => ({}));
