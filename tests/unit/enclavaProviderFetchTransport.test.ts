@@ -13,7 +13,7 @@ import { createBundledEnclavaAppraiser, ENCLAVA_PROOF_BUNDLE_MEDIA_TYPE, enclava
 import { createEnclavaProviderFetch, createOriginFetch, type EnclavaProviderConfig, type ProofHolds } from "../../client/NodeEnclavaTransport";
 import { getAttestationMetadata } from "../../client/attestationMetadata";
 import { createDeadlineHandle } from "../../client/deadlines";
-import { ProviderDeadlineError, ProviderPrewriteError } from "../../client/ProviderFetch";
+import { PROVIDER_SUBMITTED, ProviderDeadlineError, ProviderPrewriteError } from "../../client/ProviderFetch";
 import { ENCLAVA_TEST_TLS_CERT as cert, ENCLAVA_TEST_TLS_KEY as key } from "../fixtures/enclavaTls";
 
 import { nodeTag, enclavaProofBundle, enclavaReleaseContent, enclavaTestPolicy, listingTag, passEnclavaTestAppraisal as pass, testNode } from "../fixtures/enclavaAppraisal";
@@ -135,6 +135,23 @@ describe("Enclava attested fetch over loopback TLS", () => {
       listing_id: config.resolveIdentity().announcement.id,
     });
     expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("notifies PROVIDER_SUBMITTED only once the paid bytes are committed", async () => {
+    const notify = vi.fn();
+    const init = { ...paid, [PROVIDER_SUBMITTED]: notify } as unknown as RequestInit;
+    const response = await createEnclavaProviderFetch(options())(`${origin}/v1/chat/completions`, init);
+    expect(response.status).toBe(200);
+    expect(notify).toHaveBeenCalledTimes(1);
+    expect(requests).toHaveLength(1);
+
+    notify.mockClear();
+    const failing = createEnclavaProviderFetch({ ...options(), appraiser: async input => {
+      const appraisal = await pass(input);
+      return { ...appraisal, verdict: "FAIL" };
+    } });
+    await expect(failing(`${origin}/v1/chat/completions`, init)).rejects.toBeInstanceOf(ProviderPrewriteError);
+    expect(notify).not.toHaveBeenCalled();
   });
 
   it.each(["FAIL", "INCONCLUSIVE", "mismatch", "missing"])("writes zero paid bytes on %s", async mode => {

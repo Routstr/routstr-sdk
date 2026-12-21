@@ -170,4 +170,50 @@ describe("routeRequests fails over from a silent provider", () => {
     expect(providerManager.isOnCooldown(silent.baseUrl, "other-model")).toBe(false);
     await response.body?.cancel();
   }, 30_000);
+
+  it("does not fail over or cool a node when triage reports local connectivity loss", async () => {
+    const silent = await startSilentServer();
+    cleanup = () => silent.close();
+
+    const healthyUrl = "https://healthy.example/";
+    const realFetch = globalThis.fetch;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: any, init?: any) => {
+        if (String(url).startsWith(silent.baseUrl)) return realFetch(url, init);
+        throw new Error("no other provider should be contacted");
+      })
+    );
+
+    const { client, providerManager } = makeClient();
+    const nextBest = vi.fn(() => healthyUrl);
+    (providerManager as any).findNextBestProvider = nextBest;
+    (providerManager as any).getModelForProvider = vi.fn(async () => model);
+    vi.spyOn(client as any, "_diagnoseNoHeadersStall").mockResolvedValue("local");
+
+    vi.mocked(resolveRequestContext).mockResolvedValueOnce({
+      client,
+      baseUrl: silent.baseUrl,
+      mintUrl,
+      selectedModel: model,
+      requestedModelId: model.id,
+    } as never);
+
+    const response = await routeRequests({
+      modelId: model.id,
+      path: "/v1/chat/completions",
+      requestBody: { model: model.id, stream: true, messages: [] },
+      walletAdapter: {} as never,
+      storageAdapter: {} as never,
+      discoveryAdapter: {} as never,
+      deadlines: { ttfbMs: 200, idleMs: 200 },
+    });
+
+    // The status -1 exhaustion envelope reaches the caller as-is, no failover
+    // was attempted and no cooldown was recorded for the node.
+    expect(response.status).toBe(502);
+    expect(await response.text()).toContain("all_providers_failed");
+    expect(nextBest).not.toHaveBeenCalled();
+    expect(providerManager.isOnCooldown(silent.baseUrl, model.id)).toBe(false);
+  }, 30_000);
 });
