@@ -70,7 +70,7 @@ export interface EnclavaProviderConfig {
    */
   resolveIdentities?(): readonly EnclavaIdentityEvents[];
   ca?: string;
-  /** Optional additional budget through response headers. Otherwise use the caller's signal, or 180 s for standalone calls without one. */
+  /** Optional additional budget through response headers. Otherwise use the caller's signal, or `DEFAULT_TTFB_TIMEOUT_MS` (90 s) for standalone calls without one. */
   timeoutMs?: number;
   /**
    * One budget for *all* proof retrieval and appraisal work in a request,

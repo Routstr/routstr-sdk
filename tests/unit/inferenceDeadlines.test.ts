@@ -20,6 +20,7 @@ import type { Model } from "../../core/types";
 import type { SdkLogger } from "../../core/types";
 import type { DiscoveryAdapter } from "../../discovery/interfaces";
 import type { StorageAdapter, WalletAdapter } from "../../wallet/interfaces";
+import { canonicalModelPath, MODEL_PATH_HEADER } from "../../utils/modelPaths";
 
 const baseUrl = "https://first.example/";
 const mintUrl = "https://mint.example/";
@@ -316,7 +317,8 @@ describe("inference deadlines", () => {
     const client = makeClient();
     const nextProvider = `http://127.0.0.1:${healthy.port}/`;
     (client as any).providerManager.findNextBestProvider = vi.fn(() => nextProvider);
-    (client as any).providerManager.markFailed = vi.fn();
+    const markFailed = vi.fn();
+    (client as any).providerManager.markFailed = markFailed;
     (client as any).providerManager.getModelForProvider = vi.fn(async () => model);
 
     const started = Date.now();
@@ -335,12 +337,61 @@ describe("inference deadlines", () => {
     });
     const elapsed = Date.now() - started;
 
-    // The hung provider must be given up on quickly and recorded as failed.
+    // The hung provider must be given up on quickly and recorded as failed —
+    // scoped to this model, not as a provider-wide transport hold: the node
+    // accepted the connection and simply never answered for this request, so
+    // its other models must stay usable and the retry must skip this scope.
     expect(elapsed).toBeLessThan(5_000);
-    expect((client as any).providerManager.markFailed).toHaveBeenCalled();
+    expect(markFailed).toHaveBeenCalledTimes(1);
+    expect(markFailed).toHaveBeenCalledWith(
+      `http://127.0.0.1:${silent.port}/`,
+      expect.any(String),
+      "test-model",
+      undefined,
+      true
+    );
     expect(response.status).toBe(200);
     // The answer came from the failover target, not the silent provider.
     expect((response as any).baseUrl).toBe(nextProvider);
+  }, 20_000);
+
+  it("records a TTFB timeout against the pinned model path when a route is pinned", async () => {
+    const silent = await startSilentServer();
+    cleanup = () => silent.close();
+    const client = makeClient();
+    (client as any).providerManager.findNextBestProvider = vi.fn(() => "https://healthy.example/");
+    const markFailed = vi.fn();
+    (client as any).providerManager.markFailed = markFailed;
+    (client as any).providerManager.getModelForProvider = vi.fn(async () => model);
+    const selector = "url=https%3A%2F%2Fapi.deepseek.com&model-id=deepseek-v4.1-flash";
+    const headers = { "content-type": "application/json", [MODEL_PATH_HEADER]: selector };
+
+    // A caller-pinned route never fails over, so the timeout surfaces as a
+    // failed response; the strike still lands on the canonical path scope.
+    const response = await (client as any)._makeRequest({
+      path: "/v1/chat/completions",
+      method: "POST",
+      body: { model: model.id, stream: true },
+      baseUrl: `http://127.0.0.1:${silent.port}/`,
+      mintUrl,
+      token: credential,
+      requiredSats: 100,
+      headers,
+      baseHeaders: headers,
+      selectedModel: model,
+      deadlines: { ttfbMs: 300, idleMs: 300 },
+    });
+    expect(response.ok).toBe(false);
+    await response.body?.cancel();
+
+    expect(markFailed).toHaveBeenCalledTimes(1);
+    expect(markFailed).toHaveBeenCalledWith(
+      `http://127.0.0.1:${silent.port}/`,
+      expect.any(String),
+      "test-model",
+      canonicalModelPath(selector),
+      true
+    );
   }, 20_000);
 
   it("does not cut off a stream whose TOTAL duration exceeds the idle budget", async () => {
