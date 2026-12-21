@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.5
 
 ### A silent node yields to failover after 90 s, cooled for that model only
 
