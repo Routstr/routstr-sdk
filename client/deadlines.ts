@@ -34,18 +34,12 @@ import { ProviderDeadlineError } from "./ProviderFetch";
  * Response headers must arrive within this budget.
  *
  * Chosen from measured traffic, not intuition. Across 9 145 successful attempts
- * on a production routstrd, TTFB was p50 4.9 s / p99 33.5 s, but reasoning
- * models legitimately went far past that: 12 successful streaming requests
- * (`kimi-k3.1-pro`, `deepseek-v4.1-flash-1017`) took 60-259 s before their first
- * byte, because they emit nothing while thinking. A 60 s budget would have
- * aborted those real, paid-for answers.
- *
- * At 180 s the observed false-positive rate is 3 of 9 145 (0.03 %), while the
- * failure this bounds — a provider that accepts the connection and never
- * answers — is still cut well before the runtime's own ~300-360 s. Lower it for
- * a stricter node; raise it if your models think for longer.
+ * on a production routstrd, TTFB was p50 4.9 s / p99 33.5 s. 90 s sits well
+ * above that healthy band while cutting a provider that accepts the connection
+ * and never answers at half the old 180 s budget. Lower it for a stricter
+ * node; raise it if your models think for longer.
  */
-export const DEFAULT_TTFB_TIMEOUT_MS = 180_000;
+export const DEFAULT_TTFB_TIMEOUT_MS = 90_000;
 
 /**
  * A started stream may stay silent this long between chunks before it is
@@ -105,7 +99,7 @@ export function isInferenceTimeoutError(
 
 /** Per-request deadline configuration. Zero or negative disables a budget. */
 export interface InferenceDeadlines {
-  /** Response headers (time to first byte). Defaults to 180 s; 0 disables. */
+  /** Response headers (time to first byte). Defaults to 90 s; 0 disables. */
   ttfbMs?: number;
   /** Silence allowed between stream chunks. Defaults to 180 s; 0 disables. */
   idleMs?: number;

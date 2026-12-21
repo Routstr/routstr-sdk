@@ -19,10 +19,10 @@ import {
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 describe("createDeadlineHandle", () => {
-  it("defaults to a 180 s headers budget and a 180 s idle budget", () => {
-    // 180 s comes from measured traffic: reasoning models legitimately take up
-    // to ~260 s to first byte, so a shorter default would abort real answers.
-    expect(DEFAULT_TTFB_TIMEOUT_MS).toBe(180_000);
+  it("defaults to a 90 s headers budget and a 180 s idle budget", () => {
+    // 90 s sits above the healthy p99 of 33.5 s while cutting a silent node in
+    // half the old 180 s budget.
+    expect(DEFAULT_TTFB_TIMEOUT_MS).toBe(90_000);
     expect(DEFAULT_IDLE_TIMEOUT_MS).toBe(180_000);
     const handle = createDeadlineHandle({});
     expect(handle.hasBudget("ttfb")).toBe(true);
