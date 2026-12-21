@@ -517,6 +517,10 @@ export function deepSeekModelPathHeaders(
 /** Cached /v1/models/paths payloads, keyed by node base URL. */
 const MODEL_PATHS_TTL_MS = 10 * 60 * 1000;
 const modelPathsCache = new Map<string, { paths: NodeModelPaths; at: number }>();
+const modelPathsInFlight = new Map<
+  string,
+  Promise<NodeModelPaths | null>
+>();
 
 // A clear invalidates writes from pending lookups, not their original callers.
 let modelPathsGeneration = 0;
@@ -525,6 +529,7 @@ let modelPathsGeneration = 0;
 export function clearModelPathsCache(): void {
   modelPathsGeneration++;
   modelPathsCache.clear();
+  modelPathsInFlight.clear();
   modelPathsForModelCache.clear();
   modelPathsForModelFailures.clear();
   modelPathsForModelInFlight.clear();
@@ -532,24 +537,37 @@ export function clearModelPathsCache(): void {
 
 /**
  * A node's GET /v1/models/paths payload, cached for MODEL_PATHS_TTL_MS.
- * On fetch failure the stale cache entry (if any) is kept.
+ * Concurrent lookups for the same node share one fetch. On fetch failure the
+ * stale cache entry (if any) is kept.
  */
-export async function getNodeModelPaths(
+export function getNodeModelPaths(
   baseUrl: string
 ): Promise<NodeModelPaths | null> {
   const cached = modelPathsCache.get(baseUrl);
   if (cached && Date.now() - cached.at < MODEL_PATHS_TTL_MS) {
-    return cached.paths;
+    return Promise.resolve(cached.paths);
   }
+  const existing = modelPathsInFlight.get(baseUrl);
+  if (existing) return existing;
   const generation = modelPathsGeneration;
-  const fetched = await fetchModelPaths(baseUrl);
-  if (fetched) {
-    if (generation === modelPathsGeneration) {
-      modelPathsCache.set(baseUrl, { paths: fetched, at: Date.now() });
-    }
-    return fetched;
-  }
-  return cached?.paths ?? null;
+  const promise = fetchModelPaths(baseUrl)
+    .then((fetched) => {
+      if (fetched) {
+        if (generation === modelPathsGeneration) {
+          modelPathsCache.set(baseUrl, { paths: fetched, at: Date.now() });
+        }
+        return fetched;
+      }
+      return cached?.paths ?? null;
+    })
+    .catch(() => cached?.paths ?? null)
+    .finally(() => {
+      if (modelPathsInFlight.get(baseUrl) === promise) {
+        modelPathsInFlight.delete(baseUrl);
+      }
+    });
+  modelPathsInFlight.set(baseUrl, promise);
+  return promise;
 }
 
 // ─── Per-model path lookups ─────────────────────────────────────────────
@@ -700,7 +718,8 @@ export async function fetchModelPathsForModel(
  * capitalized spelling, while GET /v1/models/paths/model?model_id= matches
  * the stored id exactly. Fetch the full payload once and keep only the
  * entries whose id (or alias_ids) match the lookup spellings case-
- * insensitively, preserving the node's advertised spelling and paths.
+ * insensitively, closing alias links transitively like modelSpellings,
+ * and preserving the node's advertised spelling and paths.
  */
 async function fetchCaseInsensitiveModelPaths(
   baseUrl: string,
@@ -709,9 +728,26 @@ async function fetchCaseInsensitiveModelPaths(
   const all = await getNodeModelPaths(baseUrl);
   if (!all) return null;
   const wanted = new Set(spellings.map((s) => s.toLowerCase()));
-  const data = all.data.filter((entry) =>
-    [entry.id, ...entry.alias_ids].some((id) => wanted.has(id.toLowerCase()))
-  );
+  const selected = new Set<number>();
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (let index = 0; index < all.data.length; index++) {
+      if (selected.has(index)) continue;
+      const entry = all.data[index]!;
+      const ids = [entry.id, ...entry.alias_ids];
+      if (!ids.some((id) => wanted.has(id.toLowerCase()))) continue;
+      selected.add(index);
+      for (const id of ids) {
+        const key = id.toLowerCase();
+        if (!wanted.has(key)) {
+          wanted.add(key);
+          changed = true;
+        }
+      }
+    }
+  }
+  const data = all.data.filter((_, index) => selected.has(index));
   return data.length > 0 ? { data, updatedAt: all.updatedAt } : null;
 }
 

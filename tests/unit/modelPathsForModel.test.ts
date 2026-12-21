@@ -186,6 +186,94 @@ describe("getNodeModelPathsForModel caching", () => {
     expect(paths?.updatedAt).toBe(42);
   });
 
+  it("closes transitive aliases in the full-payload fallback", async () => {
+    const fetchMock = vi.fn(async (input: unknown) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/v1/models/paths/model") {
+        return jsonResponse({ data: [], updated_at: null });
+      }
+      expect(url.pathname).toBe("/v1/models/paths");
+      return jsonResponse({
+        data: [
+          {
+            id: "deepseek-beta",
+            paths: [{ path: VENICE_DASH }],
+            alias_ids: [],
+          },
+          {
+            id: "DeepSeek-Alpha",
+            paths: [{ path: PPQ }],
+            alias_ids: ["deepseek-beta"],
+          },
+          {
+            id: "unrelated",
+            paths: [{ path: VENICE_DASH }],
+            alias_ids: [],
+          },
+        ],
+        updated_at: 9,
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const paths = await getNodeModelPathsForModel(NODE, "deepseek-alpha", {
+      mappings: {},
+    });
+    expect(paths?.data).toEqual([
+      { id: "deepseek-beta", paths: [{ path: VENICE_DASH }], alias_ids: [] },
+      {
+        id: "DeepSeek-Alpha",
+        paths: [{ path: PPQ }],
+        alias_ids: ["deepseek-beta"],
+      },
+    ]);
+    expect(paths?.updatedAt).toBe(9);
+  });
+
+  it("shares one full-payload fallback across concurrent lookups", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    let fullFetches = 0;
+    const fetchMock = vi.fn(async (input: unknown) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/v1/models/paths/model") {
+        return jsonResponse({ data: [], updated_at: null });
+      }
+      expect(url.pathname).toBe("/v1/models/paths");
+      fullFetches++;
+      await gate;
+      return jsonResponse({
+        data: [
+          {
+            id: "DeepSeek-Alpha",
+            paths: [{ path: PPQ }],
+            alias_ids: [],
+          },
+          {
+            id: "DeepSeek-Beta",
+            paths: [{ path: VENICE_DASH }],
+            alias_ids: [],
+          },
+        ],
+        updated_at: 3,
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const alpha = getNodeModelPathsForModel(NODE, "deepseek-alpha", {
+      mappings: {},
+    });
+    const beta = getNodeModelPathsForModel(NODE, "deepseek-beta", {
+      mappings: {},
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    release();
+    const [a, b] = await Promise.all([alpha, beta]);
+    expect(fullFetches).toBe(1);
+    expect(a!.data.flatMap((m) => m.paths.map((p) => p.path))).toEqual([PPQ]);
+    expect(b!.data.flatMap((m) => m.paths.map((p) => p.path))).toEqual([
+      VENICE_DASH,
+    ]);
+  });
+
   it("merges a capitalized full-payload entry with a variant spelling's routes", async () => {
     const together =
       "url=https%3A%2F%2Fapi.together.xyz%2Fv1&model-id=DeepSeek-V4.1-Flash-1214";
