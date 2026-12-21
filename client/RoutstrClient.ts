@@ -539,7 +539,7 @@ export interface RouteRequestParams {
   /** Optional: abort the in-flight request and stream consumption. */
   signal?: AbortSignal;
   /**
-   * Local budgets for THIS inference attempt. Defaults: 180 s for response
+   * Local budgets for THIS inference attempt. Defaults: 90 s for response
    * headers (time to first byte) and 180 s of silence between stream chunks.
    * A response body that is not a stream gets `bodyMs` (disabled by default)
    * instead of the inter-chunk budget. Set a value to 0 to disable that budget.
@@ -2013,15 +2013,7 @@ export class RoutstrClient {
         // A stall after headers proves the node host is reachable and serving
         // (it answered), so the fault is scoped to this model/path rather than
         // cooling the whole provider and hiding its other working models.
-        const scope = {
-          modelId: params.selectedModel
-            ? this._canonicalRequestModelId(params.selectedModel, params.requestedModelId)
-            : undefined,
-          modelPath: (() => {
-            const pinned = this._findModelPathHeader(params.baseHeaders);
-            return pinned ? canonicalModelPath(pinned) ?? undefined : undefined;
-          })(),
-        };
+        const scope = this._failureCooldownScope(params);
         response = rewrapBody(
           response,
           withProgress(response.body, {
@@ -2206,11 +2198,15 @@ export class RoutstrClient {
         // nested failover attempt, which records its own failure.
         const providerTimeout = localTimeout || isProviderDeadlineError(error);
         if (!headersReceived && !signal?.aborted && error?.name !== "AbortError" && (providerTimeout || networkFailure)) {
+          // A node that accepted the TEE channel but never produced headers is
+          // slow for this model/path; only a real transport fault is evidence
+          // about the whole provider.
+          const timeoutScope = providerTimeout ? this._failureCooldownScope(params) : undefined;
           this.providerManager.markFailed(
             baseUrl,
             providerTimeout ? "Inference deadline expired" : "Inference transport failed",
-            undefined,
-            undefined,
+            timeoutScope?.modelId,
+            timeoutScope?.modelPath,
             true
           );
         }
@@ -2233,6 +2229,15 @@ export class RoutstrClient {
           errorType: "TimeoutError",
         });
         deadline.dispose();
+        // A node that never returned headers within the TTFB budget is slow
+        // for THIS model (or pinned route), not down: scope the cooldown the
+        // way a stream stall is scoped, so the node's other models stay usable
+        // and this scope gets the exponential model-scoped cooldown that keeps
+        // the retry off it. Other timeout phases carry no such scope.
+        const timeoutScope =
+          !headersReceived && timedOutPhase === "ttfb"
+            ? this._failureCooldownScope(params)
+            : undefined;
         // Deliberately the same status -1 path as a network failure, so the
         // existing recovery semantics apply unchanged, including trying to
         // reclaim a bootstrap token, exactly as a socket reset already did.
@@ -2244,7 +2249,10 @@ export class RoutstrClient {
           -1, // same as a network failure: no HTTP status was produced
           undefined,
           transportMessage,
-          params.retryCount ?? 0
+          params.retryCount ?? 0,
+          undefined,
+          undefined,
+          timeoutScope
         );
       }
       if (
@@ -2303,6 +2311,25 @@ export class RoutstrClient {
       }
       throw error;
     }
+  }
+
+  /**
+   * The model/path scope an inference fault belongs to: the canonical id of
+   * the requested model and the canonical pinned model path, matching the
+   * scope `recordSuccess` clears. A node that answered its connection but not
+   * this model (or this route) must not hide its other working models.
+   */
+  private _failureCooldownScope(params: {
+    selectedModel?: Model;
+    requestedModelId?: string;
+    baseHeaders: Record<string, string>;
+  }): { modelId?: string; modelPath?: string } {
+    const modelId = params.selectedModel
+      ? this._canonicalRequestModelId(params.selectedModel, params.requestedModelId)
+      : undefined;
+    const pinned = this._findModelPathHeader(params.baseHeaders);
+    const modelPath = pinned ? canonicalModelPath(pinned) ?? undefined : undefined;
+    return { modelId, modelPath };
   }
 
   /**
@@ -2507,7 +2534,13 @@ export class RoutstrClient {
     responseBody?: string,
     retryCount: number = 0,
     upstream?: UpstreamEnvelope,
-    prewriteError?: ProviderPrewriteError
+    prewriteError?: ProviderPrewriteError,
+    /**
+     * Model/path scope for a status -1 failure that is NOT a transport fault
+     * (today: a local no-headers TTFB timeout). A genuine network failure
+     * leaves this unset and keeps the provider-wide transport hold.
+     */
+    failureScope?: { modelId?: string; modelPath?: string }
   ): Promise<Response> {
     const recoveryCredential: RecoveryCredential = {
       mode: "apikeys",
@@ -3327,19 +3360,29 @@ export class RoutstrClient {
       !throttledFunding
     ) {
       if (status === -1 && !prewriteError) {
-        this.providerManager.markFailed(baseUrl, failReason, undefined, undefined, true);
+        // A no-headers timeout carries this model/path scope; a transport
+        // failure does not and keeps the provider-wide hold. ProviderManager
+        // gives a scoped strike its own exponential cooldown.
+        this.providerManager.markFailed(
+          baseUrl,
+          failReason,
+          failureScope?.modelId,
+          failureScope?.modelPath,
+          true
+        );
       } else {
         // A mint outage or a pre-write policy failure does not establish that
         // the provider's HTTP transport is down. Keep the existing cooldown.
         this.providerManager.markFailed(baseUrl, failReason, cooldownScope.modelId, cooldownScope.modelPath);
       }
+      const markedScope = status === -1 && failureScope ? failureScope : cooldownScope;
       this._log(params.logger,
         "DEBUG",
         `[RoutstrClient] _handleErrorResponse: Marked ${
-          cooldownScope.modelPath
-            ? `path ${cooldownScope.modelPath} on provider ${baseUrl}`
-            : cooldownScope.modelId
-              ? `model ${cooldownScope.modelId} on provider ${baseUrl}`
+          markedScope.modelPath
+            ? `path ${markedScope.modelPath} on provider ${baseUrl}`
+            : markedScope.modelId
+              ? `model ${markedScope.modelId} on provider ${baseUrl}`
               : `provider ${baseUrl}`
         } as failed (${failReason})`
       );
