@@ -517,6 +517,10 @@ export function deepSeekModelPathHeaders(
 /** Cached /v1/models/paths payloads, keyed by node base URL. */
 const MODEL_PATHS_TTL_MS = 10 * 60 * 1000;
 const modelPathsCache = new Map<string, { paths: NodeModelPaths; at: number }>();
+const modelPathsInFlight = new Map<
+  string,
+  Promise<NodeModelPaths | null>
+>();
 
 // A clear invalidates writes from pending lookups, not their original callers.
 let modelPathsGeneration = 0;
@@ -525,6 +529,7 @@ let modelPathsGeneration = 0;
 export function clearModelPathsCache(): void {
   modelPathsGeneration++;
   modelPathsCache.clear();
+  modelPathsInFlight.clear();
   modelPathsForModelCache.clear();
   modelPathsForModelFailures.clear();
   modelPathsForModelInFlight.clear();
@@ -532,24 +537,37 @@ export function clearModelPathsCache(): void {
 
 /**
  * A node's GET /v1/models/paths payload, cached for MODEL_PATHS_TTL_MS.
- * On fetch failure the stale cache entry (if any) is kept.
+ * Concurrent lookups for the same node share one fetch. On fetch failure the
+ * stale cache entry (if any) is kept.
  */
-export async function getNodeModelPaths(
+export function getNodeModelPaths(
   baseUrl: string
 ): Promise<NodeModelPaths | null> {
   const cached = modelPathsCache.get(baseUrl);
   if (cached && Date.now() - cached.at < MODEL_PATHS_TTL_MS) {
-    return cached.paths;
+    return Promise.resolve(cached.paths);
   }
+  const existing = modelPathsInFlight.get(baseUrl);
+  if (existing) return existing;
   const generation = modelPathsGeneration;
-  const fetched = await fetchModelPaths(baseUrl);
-  if (fetched) {
-    if (generation === modelPathsGeneration) {
-      modelPathsCache.set(baseUrl, { paths: fetched, at: Date.now() });
-    }
-    return fetched;
-  }
-  return cached?.paths ?? null;
+  const promise = fetchModelPaths(baseUrl)
+    .then((fetched) => {
+      if (fetched) {
+        if (generation === modelPathsGeneration) {
+          modelPathsCache.set(baseUrl, { paths: fetched, at: Date.now() });
+        }
+        return fetched;
+      }
+      return cached?.paths ?? null;
+    })
+    .catch(() => cached?.paths ?? null)
+    .finally(() => {
+      if (modelPathsInFlight.get(baseUrl) === promise) {
+        modelPathsInFlight.delete(baseUrl);
+      }
+    });
+  modelPathsInFlight.set(baseUrl, promise);
+  return promise;
 }
 
 // ─── Per-model path lookups ─────────────────────────────────────────────
@@ -693,6 +711,46 @@ export async function fetchModelPathsForModel(
   }
 }
 
+/**
+ * Fallback when the per-model endpoint finds nothing under the canonical
+ * spelling: some nodes advertise lowercase ids on GET /v1/models but file
+ * their paths (and advertise them on GET /v1/models/paths) under a
+ * capitalized spelling, while GET /v1/models/paths/model?model_id= matches
+ * the stored id exactly. Fetch the full payload once and keep only the
+ * entries whose id (or alias_ids) match the lookup spellings case-
+ * insensitively, closing alias links transitively like modelSpellings,
+ * and preserving the node's advertised spelling and paths.
+ */
+async function fetchCaseInsensitiveModelPaths(
+  baseUrl: string,
+  spellings: string[]
+): Promise<NodeModelPaths | null> {
+  const all = await getNodeModelPaths(baseUrl);
+  if (!all) return null;
+  const wanted = new Set(spellings.map((s) => s.toLowerCase()));
+  const selected = new Set<number>();
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (let index = 0; index < all.data.length; index++) {
+      if (selected.has(index)) continue;
+      const entry = all.data[index]!;
+      const ids = [entry.id, ...entry.alias_ids];
+      if (!ids.some((id) => wanted.has(id.toLowerCase()))) continue;
+      selected.add(index);
+      for (const id of ids) {
+        const key = id.toLowerCase();
+        if (!wanted.has(key)) {
+          wanted.add(key);
+          changed = true;
+        }
+      }
+    }
+  }
+  const data = all.data.filter((_, index) => selected.has(index));
+  return data.length > 0 ? { data, updatedAt: all.updatedAt } : null;
+}
+
 async function fetchModelPathsForSpellings(
   baseUrl: string,
   spellings: string[]
@@ -703,26 +761,54 @@ async function fetchModelPathsForSpellings(
   // Any failed spelling makes the whole lookup a failure: a partial result
   // could hide the node's preferred route and mis-rank it.
   if (results.some((r) => r === null)) return null;
-  const byId = new Map<string, NodeModelPathEntry[]>();
+  const byId = new Map<
+    string,
+    { paths: NodeModelPathEntry[]; aliasIds: Set<string> }
+  >();
   let updatedAt: number | null = null;
+  const addEntries = (entries: NodeModelPaths["data"]) => {
+    for (const entry of entries) {
+      let bucket = byId.get(entry.id);
+      if (!bucket) {
+        bucket = { paths: [], aliasIds: new Set() };
+        byId.set(entry.id, bucket);
+      }
+      for (const alias of entry.alias_ids ?? []) bucket.aliasIds.add(alias);
+      const seen = new Set(bucket.paths.map((p) => p.path));
+      for (const path of entry.paths) {
+        if (!seen.has(path.path)) {
+          bucket.paths.push(path);
+          seen.add(path.path);
+        }
+      }
+    }
+  };
   for (const result of results as NodeModelPaths[]) {
     if (result.updatedAt != null) {
       updatedAt = Math.max(updatedAt ?? 0, result.updatedAt);
     }
-    for (const entry of result.data) {
-      const list = byId.get(entry.id) ?? [];
-      const seen = new Set(list.map((p) => p.path));
-      for (const path of entry.paths) {
-        if (!seen.has(path.path)) list.push(path);
+    addEntries(result.data);
+  }
+  // The first spelling is the canonical id. Only fall back to the full
+  // payload when it came back empty: a node filing the model under a
+  // different capitalization returns 200 with no paths for it. Triggering
+  // on missing mapping variants would make every lookup fetch the full
+  // multi-megabyte payload, which is exactly what this endpoint avoids.
+  const canonicalResult = results[0] as NodeModelPaths | undefined;
+  if (canonicalResult && canonicalResult.data.length === 0) {
+    const fallback = await fetchCaseInsensitiveModelPaths(baseUrl, spellings);
+    if (fallback) {
+      if (fallback.updatedAt != null) {
+        updatedAt = Math.max(updatedAt ?? 0, fallback.updatedAt);
       }
-      byId.set(entry.id, list);
+      addEntries(fallback.data);
     }
   }
   return {
-    data: [...byId.entries()].map(([id, paths]) => ({
+    data: [...byId.entries()].map(([id, { paths, aliasIds }]) => ({
       id,
       paths,
-      alias_ids: [],
+      alias_ids: [...aliasIds],
     })),
     updatedAt,
   };
