@@ -1,3 +1,4 @@
+import type { ModelReasoning } from "../core/types";
 import { ProviderDeadlineError } from "./ProviderFetch";
 
 /**
@@ -31,21 +32,76 @@ import { ProviderDeadlineError } from "./ProviderFetch";
  */
 
 /**
- * Response headers must arrive within this budget.
+ * Response headers must arrive within this budget for an ordinary request.
  *
  * Chosen from measured traffic, not intuition. Across 9 145 successful attempts
- * on a production routstrd, TTFB was p50 4.9 s / p99 33.5 s, but reasoning
- * models legitimately went far past that: 12 successful streaming requests
- * (`kimi-k3.1-pro`, `deepseek-v4.1-flash-1017`) took 60-259 s before their first
- * byte, because they emit nothing while thinking. A 60 s budget would have
- * aborted those real, paid-for answers.
- *
- * At 180 s the observed false-positive rate is 3 of 9 145 (0.03 %), while the
- * failure this bounds — a provider that accepts the connection and never
- * answers — is still cut well before the runtime's own ~300-360 s. Lower it for
- * a stricter node; raise it if your models think for longer.
+ * on a production routstrd, TTFB was p50 4.9 s / p99 33.5 s. 60 s sits well
+ * above that healthy band while cutting a silent node at a third of the old
+ * 180 s budget: a provider that accepts the connection and never answers now
+ * yields to failover after 60 s instead of holding the caller for three
+ * minutes. The node is cooled for this model/path, so the retry does not pick
+ * it again either.
  */
-export const DEFAULT_TTFB_TIMEOUT_MS = 180_000;
+export const DEFAULT_TTFB_TIMEOUT_MS = 60_000;
+
+/**
+ * Response headers budget for a request that asks a model to reason.
+ *
+ * Reasoning models emit nothing while thinking, so the 60 s default would cut
+ * real, paid-for answers: 12 of 9 145 successful streaming requests
+ * (`kimi-k3.1-pro`, `deepseek-v4.1-flash-1017`) took 60-259 s before their first
+ * byte. A request gets this budget when its body asks for reasoning (see
+ * `requestExpectsReasoning`) or when the model advertises reasoning as
+ * mandatory/default-on. At 180 s the observed false-positive rate over the same
+ * traffic is 3 of 9 145 (0.03 %).
+ */
+export const DEFAULT_REASONING_TTFB_TIMEOUT_MS = 180_000;
+
+const DISABLING_EFFORTS = new Set(["none", "disabled", "off"]);
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Whether a request asks the model to reason, which selects the longer
+ * first-byte budget. Explicit request toggles win over model metadata, matching
+ * the node's own request shaping (see `TinfoilReasoning` and `ReasoningReplay`):
+ *
+ * - `thinking` (`{type: "enabled"|"disabled"}`, `budget_tokens > 0`, boolean)
+ *   and `enable_thinking` / `reasoning.enabled` are explicit switches.
+ * - An effort value (`reasoning_effort`, `reasoning.effort`,
+ *   `chat_template_kwargs.reasoning_effort`) enables reasoning unless it is
+ *   `none`/`disabled`/`off`.
+ * - With no explicit toggle, a model whose advertised reasoning metadata is
+ *   `mandatory` or `default_enabled` is assumed to think.
+ */
+export function requestExpectsReasoning(
+  body: unknown,
+  model?: { reasoning?: ModelReasoning | null } | null
+): boolean {
+  if (isPlainRecord(body)) {
+    const thinking = body.thinking;
+    if (typeof thinking === "boolean") return thinking;
+    if (isPlainRecord(thinking)) {
+      if (thinking.type === "disabled" || thinking.type === "none") return false;
+      if (thinking.type === "enabled") return true;
+      if (typeof thinking.budget_tokens === "number" && thinking.budget_tokens > 0) return true;
+    }
+    if (typeof body.enable_thinking === "boolean") return body.enable_thinking;
+    const reasoning = isPlainRecord(body.reasoning) ? body.reasoning : undefined;
+    if (reasoning && typeof reasoning.enabled === "boolean") return reasoning.enabled;
+    const template = isPlainRecord(body.chat_template_kwargs) ? body.chat_template_kwargs : undefined;
+    const effort = body.reasoning_effort ?? reasoning?.effort ?? template?.reasoning_effort;
+    if (typeof effort === "string") {
+      const normalized = effort.trim().toLowerCase();
+      if (normalized !== "") return !DISABLING_EFFORTS.has(normalized);
+    }
+    if (reasoning && typeof reasoning.max_tokens === "number" && reasoning.max_tokens > 0) return true;
+  }
+  const metadata = model?.reasoning;
+  return metadata?.mandatory === true || metadata?.default_enabled === true;
+}
 
 /**
  * A started stream may stay silent this long between chunks before it is
@@ -105,7 +161,10 @@ export function isInferenceTimeoutError(
 
 /** Per-request deadline configuration. Zero or negative disables a budget. */
 export interface InferenceDeadlines {
-  /** Response headers (time to first byte). Defaults to 180 s; 0 disables. */
+  /**
+   * Response headers (time to first byte). Defaults to 60 s, or 180 s when
+   * the request asks for reasoning; 0 disables.
+   */
   ttfbMs?: number;
   /** Silence allowed between stream chunks. Defaults to 180 s; 0 disables. */
   idleMs?: number;
@@ -154,9 +213,17 @@ export function createDeadlineHandle(options: {
    * so its initial budget is the body one rather than the short headers one.
    */
   streaming?: boolean;
+  /**
+   * Whether the request asks a model to reason. Reasoning models can stay
+   * silent while thinking for minutes, so they keep the longer headers budget
+   * (see `requestExpectsReasoning`).
+   */
+  reasoning?: boolean;
 }): DeadlineHandle {
   const configured = options.deadlines ?? {};
-  const ttfbMs = configured.ttfbMs ?? DEFAULT_TTFB_TIMEOUT_MS;
+  const ttfbMs =
+    configured.ttfbMs ??
+    (options.reasoning ? DEFAULT_REASONING_TTFB_TIMEOUT_MS : DEFAULT_TTFB_TIMEOUT_MS);
   const idleMs = configured.idleMs ?? DEFAULT_IDLE_TIMEOUT_MS;
   const bodyMs = configured.bodyMs ?? DEFAULT_BODY_TIMEOUT_MS;
   const initialPhase: DeadlinePhase = options.streaming === false ? "body" : "ttfb";

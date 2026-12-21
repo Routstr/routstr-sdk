@@ -11,24 +11,51 @@ import {
   InferenceTimeoutError,
   createDeadlineHandle,
   isInferenceTimeoutError,
+  requestExpectsReasoning,
   withProgress,
   DEFAULT_IDLE_TIMEOUT_MS,
+  DEFAULT_REASONING_TTFB_TIMEOUT_MS,
   DEFAULT_TTFB_TIMEOUT_MS,
 } from "../../client/deadlines";
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 describe("createDeadlineHandle", () => {
-  it("defaults to a 180 s headers budget and a 180 s idle budget", () => {
-    // 180 s comes from measured traffic: reasoning models legitimately take up
-    // to ~260 s to first byte, so a shorter default would abort real answers.
-    expect(DEFAULT_TTFB_TIMEOUT_MS).toBe(180_000);
+  it("defaults to a 60 s headers budget (180 s when reasoning) and a 180 s idle budget", () => {
+    // 60 s sits above the healthy p99 of 33.5 s while cutting a silent node in
+    // a third of the old 180 s budget. Reasoning requests keep 180 s: thinking
+    // models legitimately took 60-259 s to their first byte.
+    expect(DEFAULT_TTFB_TIMEOUT_MS).toBe(60_000);
+    expect(DEFAULT_REASONING_TTFB_TIMEOUT_MS).toBe(180_000);
     expect(DEFAULT_IDLE_TIMEOUT_MS).toBe(180_000);
     const handle = createDeadlineHandle({});
     expect(handle.hasBudget("ttfb")).toBe(true);
     expect(handle.hasBudget("idle")).toBe(true);
     expect(handle.hasBudget("body")).toBe(false);
     handle.dispose();
+  });
+
+  it("gives a reasoning request the longer headers budget", () => {
+    vi.useFakeTimers();
+    try {
+      const plain = createDeadlineHandle({});
+      const reasoning = createDeadlineHandle({ reasoning: true });
+      vi.advanceTimersByTime(59_999);
+      expect(plain.signal.aborted).toBe(false);
+      expect(reasoning.signal.aborted).toBe(false);
+      vi.advanceTimersByTime(1);
+      expect(plain.signal.aborted).toBe(true);
+      expect((plain.reason() as InferenceTimeoutError).timeoutMs).toBe(60_000);
+      // A thinking model is still within its budget at 60 s.
+      expect(reasoning.signal.aborted).toBe(false);
+      vi.advanceTimersByTime(120_000);
+      expect(reasoning.signal.aborted).toBe(true);
+      expect((reasoning.reason() as InferenceTimeoutError).timeoutMs).toBe(180_000);
+      plain.dispose();
+      reasoning.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("treats a non-positive budget as disabled", () => {
@@ -154,5 +181,38 @@ describe("InferenceTimeoutError", () => {
     expect(new InferenceTimeoutError("body", 1).message).toContain("not completed");
     // Callers switch on name, matching runtime timeouts.
     expect(new InferenceTimeoutError("ttfb", 1).name).toBe("TimeoutError");
+  });
+});
+
+describe("requestExpectsReasoning", () => {
+  it("recognises every effort shape and explicit thinking toggle", () => {
+    expect(requestExpectsReasoning({ reasoning_effort: "high" })).toBe(true);
+    expect(requestExpectsReasoning({ reasoning: { effort: "medium" } })).toBe(true);
+    expect(requestExpectsReasoning({ chat_template_kwargs: { reasoning_effort: "low" } })).toBe(true);
+    expect(requestExpectsReasoning({ thinking: { type: "enabled" } })).toBe(true);
+    expect(requestExpectsReasoning({ thinking: { type: "enabled", budget_tokens: 4000 } })).toBe(true);
+    expect(requestExpectsReasoning({ thinking: true })).toBe(true);
+    expect(requestExpectsReasoning({ enable_thinking: true })).toBe(true);
+    expect(requestExpectsReasoning({ reasoning: { enabled: true } })).toBe(true);
+    expect(requestExpectsReasoning({ reasoning: { max_tokens: 2000 } })).toBe(true);
+  });
+
+  it("treats an explicit disable as off, even when the model thinks by default", () => {
+    const model = { reasoning: { mandatory: true, default_enabled: true } };
+    expect(requestExpectsReasoning({}, model)).toBe(true);
+    expect(requestExpectsReasoning({ reasoning_effort: "none" }, model)).toBe(false);
+    expect(requestExpectsReasoning({ reasoning: { effort: " disabled " } }, model)).toBe(false);
+    expect(requestExpectsReasoning({ thinking: { type: "disabled" } }, model)).toBe(false);
+    expect(requestExpectsReasoning({ thinking: false }, model)).toBe(false);
+    expect(requestExpectsReasoning({ enable_thinking: false }, model)).toBe(false);
+    expect(requestExpectsReasoning({ reasoning: { enabled: false } }, model)).toBe(false);
+  });
+
+  it("does not assume reasoning for an ordinary model or a malformed body", () => {
+    expect(requestExpectsReasoning({ model: "x", stream: true })).toBe(false);
+    expect(requestExpectsReasoning({ model: "x" }, { reasoning: null })).toBe(false);
+    expect(requestExpectsReasoning(undefined)).toBe(false);
+    expect(requestExpectsReasoning("not an object")).toBe(false);
+    expect(requestExpectsReasoning({ reasoning_effort: "" })).toBe(false);
   });
 });

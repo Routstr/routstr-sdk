@@ -316,7 +316,8 @@ describe("inference deadlines", () => {
     const client = makeClient();
     const nextProvider = `http://127.0.0.1:${healthy.port}/`;
     (client as any).providerManager.findNextBestProvider = vi.fn(() => nextProvider);
-    (client as any).providerManager.markFailed = vi.fn();
+    const markFailed = vi.fn();
+    (client as any).providerManager.markFailed = markFailed;
     (client as any).providerManager.getModelForProvider = vi.fn(async () => model);
 
     const started = Date.now();
@@ -335,9 +336,19 @@ describe("inference deadlines", () => {
     });
     const elapsed = Date.now() - started;
 
-    // The hung provider must be given up on quickly and recorded as failed.
+    // The hung provider must be given up on quickly and recorded as failed —
+    // scoped to this model, not as a provider-wide transport hold: the node
+    // accepted the connection and simply never answered for this request, so
+    // its other models must stay usable and the retry must skip this scope.
     expect(elapsed).toBeLessThan(5_000);
-    expect((client as any).providerManager.markFailed).toHaveBeenCalled();
+    expect(markFailed).toHaveBeenCalledTimes(1);
+    expect(markFailed).toHaveBeenCalledWith(
+      `http://127.0.0.1:${silent.port}/`,
+      expect.any(String),
+      "test-model",
+      undefined,
+      true
+    );
     expect(response.status).toBe(200);
     // The answer came from the failover target, not the silent provider.
     expect((response as any).baseUrl).toBe(nextProvider);

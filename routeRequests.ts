@@ -50,10 +50,11 @@ export interface RouteRequestOptions {
   /** Reservation-wait budget after automatic funding fails (default 120s; 0 disables). */
   reservedBalanceWaitMs?: number;
   /**
-   * Local budgets for each inference attempt: response headers (180 s) and
-   * silence between stream chunks (180 s). See RouteRequestParams.deadlines.
-   * A timeout before headers takes the provider failover path; it is not a
-   * caller abort.
+   * Local budgets for each inference attempt: response headers (60 s, or
+   * 180 s when the request asks for reasoning) and silence between stream
+   * chunks (180 s). See RouteRequestParams.deadlines. A timeout before headers
+   * takes the provider failover path and cools only that model/path; it is not
+   * a caller abort.
    */
   deadlines?: InferenceDeadlines;
   /** The model ID to route (e.g., "gpt-4o") */
