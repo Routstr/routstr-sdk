@@ -319,6 +319,9 @@ describe("inference deadlines", () => {
     const markFailed = vi.fn();
     (client as any).providerManager.markFailed = markFailed;
     (client as any).providerManager.getModelForProvider = vi.fn(async () => model);
+    // No cached other origin here, so triage is "unknown": the scoped timeout
+    // record is kept (the stall-triage tests cover the typed verdicts).
+    vi.spyOn(client as any, "_diagnoseNoHeadersStall").mockResolvedValue("unknown");
 
     const started = Date.now();
     const response = await (client as any)._makeRequest({

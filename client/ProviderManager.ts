@@ -1130,6 +1130,19 @@ export class ProviderManager {
   /** Hold a node that struck out on transport out of normal routing. */
   private static readonly TRANSPORT_COOLDOWN_MS = 25 * 60_000;
   /**
+   * Cooldown for a confirmed no-headers stall (the node answered its control
+   * endpoint, so it is reachable, but this model route sat silent for the
+   * whole first-byte budget). Ten seconds would expire before the next request
+   * and let the same node stall again; five minutes outlasts the incident and
+   * doubles on consecutive stalls up to half an hour. Kept below the 6 h
+   * streak retention so a scope keeps its streak across its own cooldown.
+   */
+  private static readonly STALL_COOLDOWN_BASE_MS = 5 * 60_000;
+  private static readonly STALL_COOLDOWN_MAX_MS = 30 * 60_000;
+  /** Ordinary model/path-scoped cooldown: 10 s doubling to 10 min. */
+  private static readonly SCOPED_COOLDOWN_BASE_MS = 10_000;
+  private static readonly SCOPED_COOLDOWN_MAX_MS = 600_000;
+  /**
    * A scope that has not failed for this long is forgotten and starts over at
    * the first-failure cooldown. Streaks outlive their cooldowns by design, so
    * nothing else would ever remove one: without this the map grows for the
@@ -1493,12 +1506,14 @@ export class ProviderManager {
     }
 
     if (modelId !== undefined || modelPath !== undefined) {
-      const failureStreak = Math.min((this.failureStreaks.get(key)?.failureStreak ?? 0) + 1, Number.MAX_SAFE_INTEGER);
-      this.failureStreaks.set(key, { baseUrl, modelId, modelPath, failureStreak, failedAt: now });
-      this.persistFailureStreaks();
-      const cooldownUntil = now + Math.min(10_000 * 2 ** Math.min(failureStreak - 1, 6), 600_000);
-      this.providersOnCoolDown.set(key, { baseUrl, modelId, modelPath, timestamp: now, cooldownUntil });
-      this.store?.getState().addProviderOnCooldown(baseUrl, now, modelId, modelPath, cooldownUntil);
+      this.recordScopedCooldown(
+        baseUrl,
+        modelId,
+        modelPath,
+        now,
+        ProviderManager.SCOPED_COOLDOWN_BASE_MS,
+        ProviderManager.SCOPED_COOLDOWN_MAX_MS
+      );
       return;
     }
 
@@ -1545,6 +1560,68 @@ export class ProviderManager {
         }
       }
     }
+  }
+
+  /**
+   * Record a confirmed no-headers stall for a model or pinned route.
+   *
+   * The node answered its control endpoint during triage, so the host is
+   * reachable and only this scope stayed silent. That is stronger evidence
+   * than an ordinary scoped HTTP error and costs the caller a full first-byte
+   * wait, so the cooldown starts at 5 minutes and doubles on consecutive
+   * stalls — using the shared failure streak, so an alternating HTTP error and
+   * stall escalates — up to 30 minutes. Never provider-wide: the node's other
+   * models and routes stay usable.
+   */
+  markStalled(
+    baseUrl: string,
+    reason?: string,
+    modelId?: string,
+    modelPath?: string
+  ): void {
+    baseUrl = normalizeBaseUrl(baseUrl);
+    this.cleanupExpiredCooldowns();
+    if (modelId !== undefined) modelId = this.canonicalizeModelId(modelId);
+    if (modelId === undefined && modelPath === undefined) {
+      // No scope to attribute the stall to: same two-strike transport hold a
+      // socket failure earns, rather than inventing a provider-wide stall.
+      this.markFailed(baseUrl, reason, undefined, undefined, true);
+      return;
+    }
+    const now = Date.now();
+    this.lastFailed.set(cooldownKey(baseUrl, modelId, modelPath), now);
+    this.failedProviders.add(baseUrl);
+    this.store?.getState().addFailedProvider(baseUrl);
+    this.recordScopedCooldown(
+      baseUrl,
+      modelId,
+      modelPath,
+      now,
+      ProviderManager.STALL_COOLDOWN_BASE_MS,
+      ProviderManager.STALL_COOLDOWN_MAX_MS
+    );
+  }
+
+  /** Shared scoped-streak + cooldown writer for `markFailed` and `markStalled`. */
+  private recordScopedCooldown(
+    baseUrl: string,
+    modelId: string | undefined,
+    modelPath: string | undefined,
+    now: number,
+    baseCooldownMs: number,
+    maxCooldownMs: number
+  ): void {
+    const key = cooldownKey(baseUrl, modelId, modelPath);
+    const failureStreak = Math.min(
+      (this.failureStreaks.get(key)?.failureStreak ?? 0) + 1,
+      Number.MAX_SAFE_INTEGER
+    );
+    this.failureStreaks.set(key, { baseUrl, modelId, modelPath, failureStreak, failedAt: now });
+    this.persistFailureStreaks();
+    const cooldownUntil =
+      now + Math.min(baseCooldownMs * 2 ** Math.min(failureStreak - 1, 6), maxCooldownMs);
+    this.providersOnCoolDown.set(key, { baseUrl, modelId, modelPath, timestamp: now, cooldownUntil });
+    this.store?.getState().addProviderOnCooldown(baseUrl, now, modelId, modelPath, cooldownUntil);
   }
 
   /**
@@ -2098,10 +2175,26 @@ export class ProviderManager {
   }
 
   /**
+   * True when the only cooldown excluding this provider is model/path-scoped
+   * (no provider-wide hard cooldown in effect). Provider-wide transport holds
+   * are handled separately by `hasRoutingCooldown(..., true)`.
+   */
+  private hasOnlyScopedCooldown(baseUrl: string, modelId: string): boolean {
+    baseUrl = normalizeBaseUrl(baseUrl);
+    const provider = this.providersOnCoolDown.get(cooldownKey(baseUrl));
+    if (provider && !provider.transportFailure) return false;
+    return this.hasRoutingCooldown(baseUrl, modelId, undefined, true);
+  }
+
+  /**
    * Get providers for a model: non-held providers first, then any held
    * routes as last resorts. Within each group, prefer fresh catalogs, then
    * rank by what one request basket costs. Keeping last resorts in the list
    * lets callers apply request-local funding and failover exclusions first.
+   * Model/path-scoped cooldowns are last resorts too, but only when no
+   * uncooled provider remains: a local outage or a single-node model must not
+   * make a model unservable until the cooldown expires. Provider-wide hard
+   * cooldowns never fall back; transport holds already rank here.
    *
    * The cost of the basket (DEFAULT_COST_BASKET unless the caller passes one)
    * is what the node would settle for it, billing each token class at the rate
@@ -2129,36 +2222,57 @@ export class ProviderManager {
     const torMode = options.torMode ?? false;
     const basket = resolveBasket(options.basket);
     const allModels = this.discoveryAdapter.getCachedModels();
-    const results: ModelProviderPrice[] = [];
     this.cleanupExpiredCooldowns();
 
-    for (const [baseUrl, models] of Object.entries(allModels)) {
-      if (!this.isProviderAdmitted(baseUrl, options, includeDisabled)) continue;
-      if (this.hasRoutingCooldown(baseUrl, modelId, undefined, true)) continue;
-      if (torMode && !baseUrl.includes(".onion")) continue;
-      if (
-        !torMode &&
-        baseUrl.includes(".onion")
-      )
-        continue;
+    const collect = (includeScopedCooled: boolean): ModelProviderPrice[] => {
+      const collected: ModelProviderPrice[] = [];
+      for (const [baseUrl, models] of Object.entries(allModels)) {
+        if (!this.isProviderAdmitted(baseUrl, options, includeDisabled)) continue;
+        if (this.hasRoutingCooldown(baseUrl, modelId, undefined, true)) {
+          // Only scoped cooldowns may be re-admitted, and only when nothing
+          // else is left: a provider-wide hard cooldown still excludes, while
+          // model/path cooldowns must never turn a local connectivity blip or
+          // a single-node model into an unservable model. The next successful
+          // request clears the scope through recordSuccess.
+          if (!includeScopedCooled || !this.hasOnlyScopedCooldown(baseUrl, modelId)) continue;
+        }
+        if (torMode && !baseUrl.includes(".onion")) continue;
+        if (
+          !torMode &&
+          baseUrl.includes(".onion")
+        )
+          continue;
 
-      const match = findModelForId(models, modelId, this.getModelIdMappings());
-      if (!match?.sats_pricing) continue;
+        const match = findModelForId(models, modelId, this.getModelIdMappings());
+        if (!match?.sats_pricing) continue;
 
-      const pictureSats = pictureQuoteSats(match);
-      if (pictureSats === undefined && !hasUsableTokenRates(match.sats_pricing)) continue;
+        const pictureSats = pictureQuoteSats(match);
+        if (pictureSats === undefined && !hasUsableTokenRates(match.sats_pricing)) continue;
 
-      const breakdown = estimateCost(match.sats_pricing, basket);
+        const breakdown = estimateCost(match.sats_pricing, basket);
 
-      results.push({
-        baseUrl,
-        model: match,
-        cost: pictureSats ?? breakdown.total,
-        pictureSats,
-        rates: breakdown.rates,
-        breakdown,
-        basket,
-      });
+        collected.push({
+          baseUrl,
+          model: match,
+          cost: pictureSats ?? breakdown.total,
+          pictureSats,
+          rates: breakdown.rates,
+          breakdown,
+          basket,
+        });
+      }
+      return collected;
+    };
+
+    let results = collect(false);
+    let scopedLastResort = false;
+    if (results.length === 0) {
+      // Every remaining provider is cooled for this model/path: retry them as
+      // last resorts rather than failing the model outright until expiry. A
+      // caller that reconnects after a local outage recovers on the next
+      // request and clears the scope with recordSuccess.
+      results = collect(true);
+      scopedLastResort = results.length > 0;
     }
 
     const now = Date.now();
@@ -2170,7 +2284,12 @@ export class ProviderManager {
       rank.get(a.baseUrl)! - rank.get(b.baseUrl)! || a.cost - b.cost || a.baseUrl.localeCompare(b.baseUrl)
     );
 
-    if (results.length > 0) {
+    if (results.length > 0 && scopedLastResort) {
+      this.logger.log(
+        `getProviderPriceRankingForModel: ${modelId} every provider is cooled down for this scope; ` +
+          `retrying ${results.length} as last resort`
+      );
+    } else if (results.length > 0) {
       const ranking = results
         .map(
           (r, i) =>
