@@ -135,6 +135,151 @@ describe("getNodeModelPathsForModel caching", () => {
     expect(all).toEqual(expect.arrayContaining([PPQ, VENICE_DASH]));
   });
 
+  it("falls back case-insensitively to the full payload for capitalized node ids", async () => {
+    const together =
+      "url=https%3A%2F%2Fapi.together.xyz%2Fv1&model-id=DeepSeek-V4.1-Flash-1214-fast";
+    const fetchMock = vi.fn(async (input: unknown) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/v1/models/paths/model") {
+        return jsonResponse({ data: [], updated_at: null });
+      }
+      expect(url.pathname).toBe("/v1/models/paths");
+      return jsonResponse({
+        data: [
+          {
+            id: "DeepSeek-V4.1-Flash-1214-fast",
+            paths: [
+              {
+                path: together,
+                model: { sats_pricing: { prompt: 2, completion: 3, max_cost: 500 } },
+              },
+            ],
+            alias_ids: [],
+          },
+          {
+            id: "unrelated-model",
+            paths: [{ path: PPQ }],
+            alias_ids: [],
+          },
+        ],
+        updated_at: 42,
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const paths = await getNodeModelPathsForModel(
+      NODE,
+      "deepseek-v4.1-flash-1214-fast",
+      { mappings: {} }
+    );
+    expect(paths?.data).toEqual([
+      {
+        id: "DeepSeek-V4.1-Flash-1214-fast",
+        paths: [
+          {
+            path: together,
+            model: { sats_pricing: { prompt: 2, completion: 3, max_cost: 500 } },
+          },
+        ],
+        alias_ids: [],
+      },
+    ]);
+    expect(paths?.updatedAt).toBe(42);
+  });
+
+  it("merges a capitalized full-payload entry with a variant spelling's routes", async () => {
+    const together =
+      "url=https%3A%2F%2Fapi.together.xyz%2Fv1&model-id=DeepSeek-V4.1-Flash-1214";
+    const venice =
+      "url=https%3A%2F%2Fapi.venice.ai%2Fapi%2Fv1&model-id=deepseek-v4-1-flash-1214";
+    const fetchMock = vi.fn(async (input: unknown) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/v1/models/paths/model") {
+        const id = url.searchParams.get("model_id")!;
+        return jsonResponse(
+          id === "deepseek-v4-1-flash-1214"
+            ? flatPayload(id, [venice])
+            : { data: [], updated_at: null }
+        );
+      }
+      expect(url.pathname).toBe("/v1/models/paths");
+      return jsonResponse({
+        data: [
+          {
+            id: "DeepSeek-V4.1-Flash-1214",
+            paths: [{ path: together }],
+            alias_ids: [],
+          },
+          {
+            id: "deepseek-v4-1-flash-1214",
+            paths: [{ path: venice }],
+            alias_ids: [],
+          },
+          {
+            id: "DeepSeek-Other",
+            paths: [{ path: PPQ }],
+            alias_ids: [],
+          },
+        ],
+        updated_at: 1789000001,
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const paths = await getNodeModelPathsForModel(
+      NODE,
+      "deepseek-v4.1-flash-1214",
+      { mappings: {}, extraSpellings: ["deepseek-v4-1-flash-1214"] }
+    );
+    expect(
+      paths!.data.flatMap((m) => m.paths.map((p) => p.path))
+    ).toEqual(expect.arrayContaining([together, venice]));
+    expect(paths!.data.flatMap((m) => m.paths.map((p) => p.path))).toHaveLength(2);
+    expect(paths!.data.map((m) => m.id)).toEqual(
+      expect.arrayContaining(["DeepSeek-V4.1-Flash-1214", "deepseek-v4-1-flash-1214"])
+    );
+    expect(paths!.updatedAt).toBe(1789000001);
+  });
+
+  it("does not fetch the full payload when the canonical spelling has paths", async () => {
+    const fetchMock = vi.fn(async (input: unknown) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/v1/models/paths") {
+        throw new Error("full payload must not be fetched");
+      }
+      const id = url.searchParams.get("model_id")!;
+      return id === "m"
+        ? jsonResponse(flatPayload(id, [PPQ]))
+        : jsonResponse({ detail: "Model not found" }, 404);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const paths = await getNodeModelPathsForModel(NODE, "m", {
+      mappings: {},
+      extraSpellings: ["missing-variant"],
+    });
+    expect(paths?.data.flatMap((m) => m.paths.map((p) => p.path))).toEqual([PPQ]);
+    expect(
+      fetchMock.mock.calls.some((c) =>
+        String(c[0]).endsWith("/v1/models/paths")
+      )
+    ).toBe(false);
+  });
+
+  it("keeps the empty result when the full-payload fallback fails", async () => {
+    const fetchMock = vi.fn(async (input: unknown) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/v1/models/paths") {
+        return jsonResponse({}, 502);
+      }
+      return jsonResponse({ data: [], updated_at: null });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const paths = await getNodeModelPathsForModel(
+      NODE,
+      "deepseek-v4.1-flash-1214-fast",
+      { mappings: {} }
+    );
+    expect(paths).toEqual({ data: [], updatedAt: null });
+  });
+
   it("dedupes concurrent lookups into one fetch per spelling", async () => {
     let release!: () => void;
     const gate = new Promise<void>((r) => (release = r));
