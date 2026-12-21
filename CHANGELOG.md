@@ -20,6 +20,42 @@
 - `deadlines.ttfbMs` still overrides the per-request headers budget (0 disables
   it).
 
+### A no-headers stall is triaged before it is blamed on the provider
+
+A silence past the headers budget alone cannot tell a dead node from a healthy
+node whose model route hung from the caller's own internet dropping — and blaming the provider
+for the last case cooled every remaining provider for the model. A no-headers
+timeout now runs two cheap probes (only after the stall expired, never on the
+hot path): the failing node's own `GET /v1/models` and up to two independent
+cached nodes. The verdict decides both the cooldown and whether failing over
+is worth anything:
+
+- `route` (node control endpoint answers): `ProviderManager.markStalled`
+  records the new stall class — 5 min base, doubling to 30 min, model/path
+  scoped, sharing the failure streak with ordinary scoped failures so an
+  alternating HTTP error and stall escalates. Ten seconds did not outlive the
+  stall it was detecting and let the next request pick the same node.
+- `node` (an independent origin answers, the node's control endpoint does
+  not): a provider-wide transport hold (the existing two-strike 25 min hold),
+  not a model-scoped strike.
+- `local` (no probed origin reachable): no cooldown at all and no failover
+  through the remaining providers; the timeout surfaces to the caller.
+- `unknown` (no independent origin to compare with): keeps the previous
+  model-scoped record.
+
+Triage only runs when the request bytes were confirmed submitted
+(`PROVIDER_SUBMITTED` is now carried by the attested transport and the ambient
+fetch). A deadline that expired during Enclava appraisal is not blamed on a
+model route. The Tinfoil dispatch path does not carry the notifier, so its
+timeouts keep the previous record.
+
+Scoped cooldowns are now last-resort candidates: when every provider for a
+model is cooled on that scope, ranking returns them (ranked after fresh and
+transport-held entries) instead of failing with "No providers found". A
+reconnecting caller recovers on the next request, and its success clears the
+scope via `recordSuccess`. Provider-wide hard cooldowns still exclude
+absolutely.
+
 ## 0.6.4
 
 ### Manual Lightning payment API removed

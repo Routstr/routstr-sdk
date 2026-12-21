@@ -10,8 +10,10 @@ import {
   ProviderPrewriteError,
   isProviderDeadlineError,
   isProviderPrewriteError,
+  PROVIDER_SUBMITTED,
   type ProviderFetch,
 } from "./ProviderFetch";
+import { diagnoseNoHeadersStall, type StallVerdict } from "./stallTriage";
 import { copyAttestationMetadata, setAttestationMetadata, usageAttestationMetadata, type AttestationMetadata } from "./attestationMetadata";
 import { readAfterWalletSends } from "../wallet/walletSendQueue";
 import { FundingCallers, throwIfFundingAborted } from "../wallet/fundingCancellation";
@@ -1908,6 +1910,11 @@ export class RoutstrClient {
     // before any dispatch was selected: nothing was written, so ordinary
     // retry/failover is correct.
     let dispatchDecision: { fetch: ProviderFetch; attested: boolean } | undefined;
+    // Set when the transport confirms the request bytes are being written
+    // (see PROVIDER_SUBMITTED). Undefined means submission is unknown — an
+    // attested request whose deadline expired during appraisal was never sent
+    // to the node, so its stall cannot be attributed to a model route.
+    let providerSubmittedAt: number | undefined;
     const releaseHold = trackInFlight(providerKey(baseUrl, token), signal);
     try {
       const url = providerRequestUrl(baseUrl, path);
@@ -1962,6 +1969,21 @@ export class RoutstrClient {
       // paid bytes over plain HTTPS.
       dispatchDecision = this.selectProviderDispatch(baseUrl, params.mode, { inference: true });
       let response: Response;
+      const dispatchInit: RequestInit = {
+        method,
+        headers,
+        body: requestBodyText,
+        signal: attemptSignal,
+      };
+      // The transport calls this once the request bytes are committed (or, for
+      // the ambient fetch, at dispatch). Until then the time is appraisal, not
+      // provider latency.
+      Object.defineProperty(dispatchInit, PROVIDER_SUBMITTED, {
+        value: () => {
+          providerSubmittedAt ??= Date.now();
+        },
+        enumerable: true,
+      });
       try {
         const dispatch = guardedProviderFetch(baseUrl, dispatchDecision.fetch);
         response = tinfoilEnabled
@@ -1980,12 +2002,7 @@ export class RoutstrClient {
                 signal: attemptSignal,
               }
             )
-          : await dispatch(url, {
-              method,
-              headers,
-              body: requestBodyText,
-              signal: attemptSignal,
-            });
+          : await dispatch(url, dispatchInit);
       } catch (error) {
         // A local deadline that expires before headers must not be mistaken
         // for a caller abort: the caller did not cancel, the provider stalled.
@@ -2198,17 +2215,38 @@ export class RoutstrClient {
         // nested failover attempt, which records its own failure.
         const providerTimeout = localTimeout || isProviderDeadlineError(error);
         if (!headersReceived && !signal?.aborted && error?.name !== "AbortError" && (providerTimeout || networkFailure)) {
-          // A node that accepted the TEE channel but never produced headers is
-          // slow for this model/path; only a real transport fault is evidence
-          // about the whole provider.
+          const reason = providerTimeout ? "Inference deadline expired" : "Inference transport failed";
           const timeoutScope = providerTimeout ? this._failureCooldownScope(params) : undefined;
-          this.providerManager.markFailed(
-            baseUrl,
-            providerTimeout ? "Inference deadline expired" : "Inference transport failed",
-            timeoutScope?.modelId,
-            timeoutScope?.modelPath,
-            true
-          );
+          if (providerTimeout && providerSubmittedAt !== undefined) {
+            // The request bytes were committed, so the no-headers timeout can
+            // be attributed: triage decides caller connectivity vs node vs
+            // route before any cooldown is recorded.
+            const verdict = await this._diagnoseNoHeadersStall(baseUrl);
+            this._log(params.logger, "DEBUG", "[RoutstrClient] No-headers stall triage", {
+              baseUrl, modelId: timeoutScope?.modelId, modelPath: timeoutScope?.modelPath, verdict,
+            });
+            if (verdict === "local") {
+              this._log(params.logger, "WARN", "[RoutstrClient] No response headers and no reachable network; not cooling this provider", {
+                baseUrl, modelId: timeoutScope?.modelId, modelPath: timeoutScope?.modelPath,
+              });
+              deadline.dispose();
+              throw error;
+            }
+            if (verdict === "node") {
+              // The internet answered but the node's own control endpoint did
+              // not: a node fault, the same hold a transport failure earns.
+              this.providerManager.markFailed(baseUrl, reason, undefined, undefined, true);
+            } else if (verdict === "route" && (timeoutScope?.modelId || timeoutScope?.modelPath)) {
+              this.providerManager.markStalled(baseUrl, reason, timeoutScope.modelId, timeoutScope.modelPath);
+            } else {
+              this.providerManager.markFailed(baseUrl, reason, timeoutScope?.modelId, timeoutScope?.modelPath, true);
+            }
+          } else {
+            // Without a confirmed submission (e.g. the deadline expired during
+            // appraisal) the node was never asked for the model; keep the
+            // scoped timeout record without stall attribution.
+            this.providerManager.markFailed(baseUrl, reason, timeoutScope?.modelId, timeoutScope?.modelPath, true);
+          }
         }
         deadline.dispose();
         throw error;
@@ -2229,15 +2267,31 @@ export class RoutstrClient {
           errorType: "TimeoutError",
         });
         deadline.dispose();
-        // A node that never returned headers within the TTFB budget is slow
-        // for THIS model (or pinned route), not down: scope the cooldown the
-        // way a stream stall is scoped, so the node's other models stay usable
-        // and this scope gets the exponential model-scoped cooldown that keeps
-        // the retry off it. Other timeout phases carry no such scope.
-        const timeoutScope =
+        // A no-headers expiry is triaged before any cooldown decision: the same
+        // timeout can mean a dead node, a silent model route, or the caller's
+        // own connectivity, and triage decides both the scope and whether
+        // failing over through the remaining nodes is worth anything. Other
+        // timeout phases carry no such attribution.
+        const failureScope =
           !headersReceived && timedOutPhase === "ttfb"
             ? this._failureCooldownScope(params)
             : undefined;
+        let stallVerdict: StallVerdict | undefined;
+        if (failureScope && providerSubmittedAt !== undefined) {
+          stallVerdict = await this._diagnoseNoHeadersStall(baseUrl);
+          this._log(params.logger, "DEBUG", "[RoutstrClient] No-headers stall triage", {
+            baseUrl, modelId: failureScope.modelId, modelPath: failureScope.modelPath, verdict: stallVerdict,
+          });
+          if (stallVerdict === "local") {
+            this._log(params.logger, "WARN", "[RoutstrClient] No response headers and no reachable network; not cooling providers or failing over", {
+              baseUrl, modelId: failureScope.modelId, modelPath: failureScope.modelPath,
+            });
+            // The provider was not shown to be at fault and every other node is
+            // unreachable for the same reason: surface the timeout instead of
+            // burning the whole budget again on each remaining provider.
+            throw error;
+          }
+        }
         // Deliberately the same status -1 path as a network failure, so the
         // existing recovery semantics apply unchanged, including trying to
         // reclaim a bootstrap token, exactly as a socket reset already did.
@@ -2252,7 +2306,8 @@ export class RoutstrClient {
           params.retryCount ?? 0,
           undefined,
           undefined,
-          timeoutScope
+          failureScope,
+          stallVerdict
         );
       }
       if (
@@ -2330,6 +2385,22 @@ export class RoutstrClient {
     const pinned = this._findModelPathHeader(params.baseHeaders);
     const modelPath = pinned ? canonicalModelPath(pinned) ?? undefined : undefined;
     return { modelId, modelPath };
+  }
+
+  /**
+   * Ask whether a no-headers stall belongs to the caller's connectivity, the
+   * node host, or the model route (see `diagnoseNoHeadersStall`). Uses the
+   * cached catalog for independent origins; on errors or an empty catalog the
+   * triage returns "unknown" rather than guessing.
+   */
+  private async _diagnoseNoHeadersStall(baseUrl: string): Promise<StallVerdict> {
+    let otherBaseUrls: string[] = [];
+    try {
+      otherBaseUrls = Object.keys(this.discoveryAdapter.getCachedModels?.() ?? {});
+    } catch {
+      otherBaseUrls = [];
+    }
+    return diagnoseNoHeadersStall({ baseUrl, otherBaseUrls });
   }
 
   /**
@@ -2540,7 +2611,14 @@ export class RoutstrClient {
      * (today: a local no-headers TTFB timeout). A genuine network failure
      * leaves this unset and keeps the provider-wide transport hold.
      */
-    failureScope?: { modelId?: string; modelPath?: string }
+    failureScope?: { modelId?: string; modelPath?: string },
+    /**
+     * Triage verdict for a no-headers timeout (see `stallTriage.ts`). Decides
+     * the cooldown: `route` -> the longer model/path stall class, `node` ->
+     * provider-wide transport hold, `unknown`/absent -> the ordinary scoped
+     * record. `local` never reaches here (the caller does not fail over).
+     */
+    stallVerdict?: StallVerdict
   ): Promise<Response> {
     const recoveryCredential: RecoveryCredential = {
       mode: "apikeys",
@@ -3360,22 +3438,33 @@ export class RoutstrClient {
       !throttledFunding
     ) {
       if (status === -1 && !prewriteError) {
-        // A no-headers timeout carries this model/path scope; a transport
-        // failure does not and keeps the provider-wide hold. ProviderManager
-        // gives a scoped strike its own exponential cooldown.
-        this.providerManager.markFailed(
-          baseUrl,
-          failReason,
-          failureScope?.modelId,
-          failureScope?.modelPath,
-          true
-        );
+        if (stallVerdict === "route" && (failureScope?.modelId || failureScope?.modelPath)) {
+          // Triage confirmed the node answers while this route stayed silent:
+          // the longer stall class (5 min base, doubling to 30 min), scoped to
+          // this model/path so the node's other models stay usable.
+          this.providerManager.markStalled(baseUrl, failReason, failureScope.modelId, failureScope.modelPath);
+        } else if (stallVerdict === "node") {
+          // Triage reached the internet but not the node's control endpoint:
+          // a node fault, the same hold a transport failure earns.
+          this.providerManager.markFailed(baseUrl, failReason, undefined, undefined, true);
+        } else {
+          // `unknown` verdict, appraisal-timeout, or a genuine transport
+          // failure without a scope: keep the existing record.
+          this.providerManager.markFailed(
+            baseUrl,
+            failReason,
+            failureScope?.modelId,
+            failureScope?.modelPath,
+            true
+          );
+        }
       } else {
         // A mint outage or a pre-write policy failure does not establish that
         // the provider's HTTP transport is down. Keep the existing cooldown.
         this.providerManager.markFailed(baseUrl, failReason, cooldownScope.modelId, cooldownScope.modelPath);
       }
-      const markedScope = status === -1 && failureScope ? failureScope : cooldownScope;
+      const markedScope =
+        status === -1 && failureScope && stallVerdict !== "node" ? failureScope : cooldownScope;
       this._log(params.logger,
         "DEBUG",
         `[RoutstrClient] _handleErrorResponse: Marked ${
