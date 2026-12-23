@@ -438,6 +438,10 @@ export async function resolveRequestContext(
       basket: WARM_COST_BASKET,
       ...(providerEligible ? { providerEligible } : {}),
       ...reAdmission(),
+      // Few nodes serve a model confidentially: one that is slow for this
+      // model (a plaintext request may have found that out) is still better
+      // than none.
+      ...(requireConfidential ? { includeCooling: "model" as const } : {}),
     });
     const eligibleRanking = (providerEligible ? ranking.filter(entry => providerEligible(entry.baseUrl)) : ranking)
       .filter((p) => !requireConfidential || Boolean(p.model.confidential_upstream));
@@ -447,9 +451,17 @@ export async function resolveRequestContext(
         if (providerEligible && providerManager
           .getProviderPriceRankingForModel(modelId, { torMode, includeDisabled: false, basket: WARM_COST_BASKET })
           .some((p) => Boolean(p.model.confidential_upstream))) throw noProvider();
+        const cooling = providerManager
+          .getProviderPriceRankingForModel(modelId, {
+            torMode, includeDisabled: false, basket: WARM_COST_BASKET, includeCooling: "all",
+            ...(providerEligible ? { providerEligible } : {}), ...reAdmission(),
+          })
+          .some((p) => Boolean(p.model.confidential_upstream));
         throw new ConfidentialError(
           "no_confidential_provider",
-          `No provider offers model ${modelId} confidentially`
+          cooling
+            ? `Every provider that offers model ${modelId} confidentially is cooling down after a failure; try again in a few minutes`
+            : `No provider offers model ${modelId} confidentially`
         );
       }
       throw noProvider();

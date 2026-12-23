@@ -285,6 +285,13 @@ export interface ProviderRankingOptions {
   torMode?: boolean;
   includeDisabled?: boolean;
   /**
+   * What to do with nodes on a cooldown other than a transport hold (which
+   * always stays as a last resort). Default: left out. `"model"`: a node whose
+   * cooldown covers only this model ranks after every other one. `"all"`:
+   * every cooling node does, to tell "cooling down" from "nobody offers it".
+   */
+  includeCooling?: "model" | "all";
+  /**
    * Token split to price. Defaults to DEFAULT_COST_BASKET, which reproduces
    * the old prompt+completion per-million ordering exactly — pass a measured
    * basket to rank on what a real request costs.
@@ -1754,6 +1761,7 @@ export class ProviderManager {
         // pick agree on which node is cheapest.
         basket: WARM_COST_BASKET,
         providerEligible: options.providerEligible,
+        ...(options.requireConfidential ? { includeCooling: "model" as const } : {}),
       }).find(
         ({ baseUrl, model }) =>
           // A confidential request needs a node that offers confidential
@@ -2134,11 +2142,15 @@ export class ProviderManager {
     const basket = resolveBasket(options.basket);
     const allModels = this.discoveryAdapter.getCachedModels();
     const results: ModelProviderPrice[] = [];
+    const coolingNodes = new Set<string>();
     this.cleanupExpiredCooldowns();
 
     for (const [baseUrl, models] of Object.entries(allModels)) {
       if (!this.isProviderAdmitted(baseUrl, options, includeDisabled)) continue;
-      if (this.hasRoutingCooldown(baseUrl, modelId, undefined, true)) continue;
+      const cooling = this.hasRoutingCooldown(baseUrl, modelId, undefined, true);
+      if (cooling && options.includeCooling !== "all" &&
+        (options.includeCooling !== "model" || this.hasRoutingCooldown(baseUrl, undefined, undefined, true))) continue;
+      if (cooling) coolingNodes.add(baseUrl);
       if (torMode && !baseUrl.includes(".onion")) continue;
       if (
         !torMode &&
@@ -2168,7 +2180,7 @@ export class ProviderManager {
     const now = Date.now();
     const rank = new Map(results.map(({ baseUrl }) => {
       const held = this.providersOnCoolDown.get(cooldownKey(normalizeBaseUrl(baseUrl)))?.transportFailure;
-      return [baseUrl, Number(!!held) * 2 + Number(!this.isCatalogFresh(baseUrl, now))];
+      return [baseUrl, Number(coolingNodes.has(baseUrl)) * 4 + Number(!!held) * 2 + Number(!this.isCatalogFresh(baseUrl, now))];
     }));
     results.sort((a, b) =>
       rank.get(a.baseUrl)! - rank.get(b.baseUrl)! || a.cost - b.cost || a.baseUrl.localeCompare(b.baseUrl)
