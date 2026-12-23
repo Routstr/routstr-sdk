@@ -162,11 +162,12 @@ describe("routeRequests fails over from a silent provider", () => {
     // Prompt failover, not the runtime's own ~300 s network timeout.
     expect(elapsed).toBeLessThan(10_000);
     expect(response.status).toBe(200);
-    // The silent node is recorded as failed. A cooldown needs a second
-    // provider-wide strike under ProviderManager's existing policy, so assert
-    // the strike rather than claiming the node is already excluded.
+    // The silent node's model scope is cooled immediately, while the node's
+    // other models stay usable.
     expect(markFailed).toHaveBeenCalled();
     expect(String(markFailed.mock.calls[0]![0])).toContain(String(silent.baseUrl).replace(/\/$/, ""));
+    expect(providerManager.isOnCooldown(silent.baseUrl, model.id)).toBe(true);
+    expect(providerManager.isOnCooldown(silent.baseUrl, "other-model")).toBe(false);
     await response.body?.cancel();
   }, 30_000);
 });

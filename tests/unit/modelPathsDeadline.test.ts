@@ -43,7 +43,9 @@ describe("model-path caller deadlines", () => {
     const recovered = vi.fn(async () => new Response(JSON.stringify({ data: [] })));
     vi.stubGlobal("fetch", recovered);
     expect(await getNodeModelPathsForModel(base, "m", { mappings: {} })).toEqual({ data: [], updatedAt: null });
-    expect(recovered).toHaveBeenCalledTimes(1);
+    // The empty per-model answer triggers the case-insensitive full-payload
+    // fallback; both calls are bounded and cleaned up.
+    expect(recovered).toHaveBeenCalledTimes(2);
     expect(vi.getTimerCount()).toBe(0);
   });
 });

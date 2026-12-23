@@ -255,7 +255,7 @@ describe("Enclava client routing on the API-key flow", () => {
     expect(h.sendToken).not.toHaveBeenCalled();
   });
 
-  it.each(["SDK", "transport"])("does not replay ambiguous failures, but cools the provider after a reset and a %s deadline", async deadlineScope => {
+  it.each(["SDK", "transport"])("does not replay ambiguous failures, but cools this model after a reset and a %s deadline", async deadlineScope => {
     const h = harness();
     const providers = h.client.getProviderManager();
     const markFailed = vi.spyOn(providers, "markFailed");
@@ -275,7 +275,13 @@ describe("Enclava client routing on the API-key flow", () => {
     await expect(h.request({ body: { model: MODEL, stream: true }, deadlines: { ttfbMs: 20 } })).rejects.toMatchObject({ name: "TimeoutError" });
     expect(h.names()).toEqual([`${A}v1/responses`, `${A}v1/responses`]);
     expect(markFailed).toHaveBeenCalledTimes(2);
-    expect(providers.isOnCooldown(A)).toBe(true);
+    // The reset is a provider-wide transport hold; a no-headers deadline is
+    // scoped to this model, so A's other models stay usable and the model
+    // itself is cooled for the next selection.
+    expect(markFailed).toHaveBeenNthCalledWith(1, A, expect.any(String), undefined, undefined, true);
+    expect(markFailed).toHaveBeenNthCalledWith(2, A, expect.any(String), MODEL, undefined, true);
+    expect(providers.isOnCooldown(A, MODEL)).toBe(true);
+    expect(providers.isOnCooldown(A, "other-model")).toBe(false);
     expect(h.receiveToken).not.toHaveBeenCalled();
 
     const response = await h.routedRequest();

@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.6.5
+
+### A silent node yields to failover after 90 s, cooled for that model only
+
+- The default response-headers (time to first byte) budget drops from 180 s to
+  90 s. Across 9 145 measured attempts p50 TTFB was 4.9 s and p99 33.5 s, so
+  90 s sits well above the healthy band while cutting a provider that accepts
+  the connection and never answers at half the old budget. The attempt aborts,
+  fails over to the next provider, and the silent scope is cooled so the retry
+  does not pick it again — no caller abort has to arrive first for the node to
+  be detected.
+- A no-headers timeout now records a model-scoped (or pinned-path-scoped)
+  failure instead of the provider-wide transport hold a socket failure earns,
+  so the node's other models stay usable and the failing scope gets the
+  exponential model-scoped cooldown. Attested dispatches that time out before
+  headers use the same scope; genuine transport failures still cool the
+  provider.
+- `deadlines.ttfbMs` still overrides the per-request headers budget (0 disables
+  it).
+
 ## 0.6.4
 
 ### Manual Lightning payment API removed
