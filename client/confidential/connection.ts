@@ -150,8 +150,15 @@ const TIMEOUTS = {
   requestOk: 30_000,
   /** From the request to its last record written to the provider (the windows may open in steps). */
   released: 180_000,
-  /** Silence while the response streams. */
-  responseIdle: 60_000,
+  /**
+   * Silence while a chat response is awaited or streams. The body is released
+   * by then, so giving up costs the whole reservation: a slow first token (a
+   * long prompt, a queue at the provider) is worth waiting for. The sidecar
+   * allows 600 s from the release.
+   */
+  responseIdle: 300_000,
+  /** The least an image response is waited for, whatever the offer's `response_idle_s`. */
+  imageResponseIdleMin: 60_000,
   /** The rest of an error response's body (evidence only). */
   errorBody: 3_000,
   zkParams: 30_000,
@@ -2397,7 +2404,7 @@ export class ConfidentialConnection {
     // An image response is silent until the image is done: wait as long as
     // the signed offer says the provider may take.
     const idleMs = cur.image
-      ? Math.max(this.timeouts.responseIdle, Math.max(1, cur.offer.images?.response_idle_s ?? 300) * 1000)
+      ? Math.max(this.timeouts.imageResponseIdleMin, Math.max(1, cur.offer.images?.response_idle_s ?? 300) * 1000)
       : this.timeouts.responseIdle;
     await this.until(
       () => cur.ended || cur.reset !== undefined || errored() || gone() || this.tlsEnded,
@@ -2655,7 +2662,7 @@ export class ConfidentialConnection {
     // The provider closes after its response; the node then attests on its
     // own. The wait lasts as long as the answer streams: only silence ends it.
     const idleMs = cur.image
-      ? Math.max(this.timeouts.responseIdle, Math.max(1, cur.offer.images?.response_idle_s ?? 300) * 1000)
+      ? Math.max(this.timeouts.imageResponseIdleMin, Math.max(1, cur.offer.images?.response_idle_s ?? 300) * 1000)
       : this.timeouts.responseIdle;
     let attMsg: any = early;
     while (attMsg === undefined) {

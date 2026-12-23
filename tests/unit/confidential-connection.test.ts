@@ -723,6 +723,24 @@ describe("framing 2: requests on one connection", () => {
     expect(Date.now() - t0).toBeLessThan(5_000);
   });
 
+  it("a silent answer is awaited for minutes once the body was released", async () => {
+    const conn = await connection("2", { respond2: () => [] });
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const h = conn.request(chatRequest());
+      let ended = "";
+      h.done.catch((e: Error) => (ended = e.message));
+      await vi.waitFor(() => expect((conn as any).cur?.tReleased).toBeDefined(), { timeout: 20_000 });
+      vi.setSystemTime(Date.now() + 240_000);
+      await new Promise((r) => setTimeout(r, 250));
+      expect(ended).toBe("");
+      vi.setSystemTime(Date.now() + 70_000);
+      await vi.waitFor(() => expect(ended).toMatch(/timeout waiting for the response/), { timeout: 20_000 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("a kept connection holds no server record of a settled request", async () => {
     const conn = await connection("2");
     await conn.request(chatRequest()).done;
