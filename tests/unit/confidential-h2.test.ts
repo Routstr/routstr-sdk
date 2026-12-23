@@ -1287,6 +1287,20 @@ describe("http 2: the connection pool", () => {
       pool.close();
     });
 
+    it("a request does not claim a spare far past its age (housekeeping did not run: the machine slept)", async () => {
+      const pool = new ConnectionPool<FakeConn>(quiet, prewarm);
+      const conns: FakeConn[] = [];
+      await request(pool, "k", "1.1", conns);
+      await tick();
+      expect(pool.snapshot().map((s) => s.state)).toEqual(["armed"]);
+      conns[1]!.tCreated -= 3_600_000;
+      const lease = await pool.acquire("k", "1.1", (f) => (conns.push(new FakeConn(f)), conns[conns.length - 1]!));
+      expect(lease.conn).toBe(conns[2]);
+      expect(conns[1]!.dead?.message).toMatch(/max age/);
+      lease.release(false);
+      pool.close();
+    });
+
     it("at maxConnections another key's settled idle connection makes room before a spare (it costs no deposit)", async () => {
       const pool = new ConnectionPool<FakeConn>({ ...quiet, maxConnections: 2 }, prewarm);
       const conns: FakeConn[] = [];

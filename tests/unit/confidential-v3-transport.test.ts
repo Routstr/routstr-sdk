@@ -244,6 +244,24 @@ describe("v3 transport: framing 2 connections", () => {
     expect(await (res as any).confidentialSettled).toMatchObject({ costMsats: 7 });
   });
 
+  it("does not reuse a connection past its idle time when the timer did not run (the machine slept)", async () => {
+    mockNodeOffer();
+    const { connect } = fakeConnections();
+    const url = freshNode();
+    const warm = async () => {
+      const r = await call(url);
+      await r.text();
+      return r.headers.get("x-routstr-confidential-connection")?.split(";")[0];
+    };
+    expect(await warm()).toBe("new");
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now + 60_000);
+    expect(await warm()).toBe("reused");
+    clock.mockImplementation(() => now + 3_600_000);
+    expect(await warm()).toBe("new");
+    expect(connect).toHaveBeenCalledTimes(2);
+  });
+
   it("opens a second connection for an overlapping request", async () => {
     mockNodeOffer();
     let free!: () => void;
