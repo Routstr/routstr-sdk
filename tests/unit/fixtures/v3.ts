@@ -139,6 +139,8 @@ export function fakeConnections(
   const connect = vi.spyOn(ConfidentialConnection.prototype, "connect").mockImplementation(async function (this: any) {
     if (this.failure) throw this.failure;
     armNow(this, false);
+    // Opening sends the ClientHello; a hook that fails earlier clears this.
+    this.helloSent = true;
     const e = hooks.connectFails?.(this);
     if (e) {
       this.fail(e);

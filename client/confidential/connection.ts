@@ -50,6 +50,7 @@ import {
   StreamNotProcessedError,
   TwoPcVersionMismatchError,
   UpgradeRequiredError,
+  noteBeforeClientHello,
 } from "./errors";
 import {
   FLAG,
@@ -990,6 +991,7 @@ export class ConfidentialConnection {
   private fail(e: Error): void {
     if (this.failure) return;
     this.failure = e;
+    if (!this.helloSent) noteBeforeClientHello(e);
     this.phaseNow = "closed";
     const waiters = [...this.failWaiters];
     this.failWaiters.clear();

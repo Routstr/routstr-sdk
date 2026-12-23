@@ -18,6 +18,8 @@ import {
 import {
   ConfidentialError,
   ConnectionDepositError,
+  ProverError,
+  ConfidentialTimeoutError,
   NodeProtocolOutdatedError,
   OfferUnavailableError,
   OfferUnsupportedVersionError,
@@ -437,6 +439,51 @@ describe("v3 transport: fallback from 2 to 1.1 (§2.3)", () => {
       vi.useRealTimers();
     }
     expect(framings(connect).slice(5)).toEqual(["2", "1.1"]);
+  });
+
+  it("a connection lost before its ClientHello is opened once more on 2, and does not mark 2 bad", async () => {
+    mockNodeOffer(BOTH);
+    let losses: Error[] = [];
+    const { connect } = fakeConnections(undefined, {
+      connectFails: (c) => {
+        if (c.framing !== "2" || !losses.length) return undefined;
+        c.helloSent = false;
+        return losses.shift();
+      },
+    });
+    for (const loss of [
+      new SessionRejectedError("control websocket error"),
+      new ConfidentialTimeoutError("timeout waiting for ready"),
+      new ProverError("2PC websocket closed"),
+    ]) {
+      losses = [loss];
+      connect.mockClear();
+      const res = await call(freshNode());
+      expect(res.headers.get("x-routstr-confidential-http")).toBe("2");
+      expect(framings(connect)).toEqual(["2", "2"]);
+    }
+    // Twice in a row: the request fails, and the next one still tries 2.
+    const url = freshNode();
+    losses = [new SessionRejectedError("connection closed"), new SessionRejectedError("connection closed")];
+    connect.mockClear();
+    await expect(call(url)).rejects.toThrow(/connection closed/);
+    expect(framings(connect)).toEqual(["2", "2"]);
+    expect((await call(url)).headers.get("x-routstr-confidential-http")).toBe("2");
+  });
+
+  it("the node's own word before the ClientHello still decides", async () => {
+    mockNodeOffer(BOTH);
+    const { connect } = fakeConnections(undefined, {
+      connectFails: (c) => {
+        if (c.framing !== "2") return undefined;
+        c.helloSent = false;
+        const e = new SessionRejectedError("node rejected: h2 withdrawn", undefined, 400);
+        e.nodeCode = "h2_withdrawn";
+        return e;
+      },
+    });
+    expect((await call(freshNode())).headers.get("x-routstr-confidential-http")).toBe("1.1");
+    expect(framings(connect)).toEqual(["2", "1.1"]);
   });
 
   it("the first request failing before its body was released falls back too", async () => {

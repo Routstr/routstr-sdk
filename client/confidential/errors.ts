@@ -130,6 +130,30 @@ export class SessionProtocolError extends ConfidentialError {
   }
 }
 
+/** Failures of connections that had sent nothing for the provider yet (no ClientHello). */
+const beforeClientHello = new WeakSet<Error>();
+
+/** Note that a connection failed with `error` before it sent its ClientHello. */
+export function noteBeforeClientHello(error: Error): void {
+  beforeClientHello.add(error);
+}
+
+/**
+ * Whether a connection was lost before its ClientHello without a word from the
+ * node: the client's network, a proof or 2PC channel, a timeout. The sidecar
+ * dials the provider only for the ClientHello, so such a failure says nothing
+ * about the framing towards the provider. A refusal (a status, a `code` or a
+ * `fault`) and a protocol violation are the node's.
+ */
+export function lostBeforeClientHello(error: unknown): boolean {
+  if (!(error instanceof Error) || !beforeClientHello.has(error)) return false;
+  if (error instanceof SessionRejectedError) {
+    return error.status === undefined && error.nodeCode === undefined && error.fault === undefined;
+  }
+  if (error instanceof ConfidentialError) return error.code === "timeout" || error.code === "prover_failed";
+  return !(error instanceof DOMException);
+}
+
 /** The node/sidecar rejected the session with an explicit `{type:"error"}`. */
 export class SessionRejectedError extends ConfidentialError {
   /** HTTP status the node attached (e.g. 402 insufficient balance), if any. */
