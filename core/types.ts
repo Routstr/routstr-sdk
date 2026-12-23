@@ -173,6 +173,18 @@ export interface Model {
    * provider IDs to canonical routstr21 model IDs. See core/modelMappings.ts.
    */
   alias_ids?: string[];
+  /**
+   * Rates (sats per token) of the whole request by its total prompt tokens:
+   * each set holds up to and including `up_to_tokens` (null: no upper end).
+   * Absent when one set of rates holds for every prompt.
+   */
+  sats_pricing_tiers?: ReadonlyArray<{
+    up_to_tokens?: number | null;
+    prompt: number;
+    completion: number;
+    input_cache_read?: number | null;
+    input_cache_write?: number | null;
+  }> | null;
   /** Present when the node serves this model in confidential-upstream mode. */
   confidential_upstream?: {
     v: number;

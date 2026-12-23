@@ -10,6 +10,7 @@
  * self-consistency is not trust.
  */
 
+import { MAX_TIERS, MIN_TIER_ABOVE, type ConfidentialPriceEntry } from "./rates";
 import {
   canonicalJson,
   npubToHex,
@@ -31,6 +32,9 @@ import {
 import { type ChatSuffixSpec, pinKeyProblem, validateChatSuffix } from "./suffix";
 
 /** The one protocol version this client speaks (PROTOCOL-V3.md). */
+export { ratesForPrompt, reservationUsageMsats } from "./rates";
+export type { ConfidentialPriceEntry, ConfidentialPriceTier, ConfidentialRates } from "./rates";
+
 export const CONFIDENTIAL_VERSION = 3;
 export const CONFIDENTIAL_VERSION_MIN = CONFIDENTIAL_VERSION;
 export const CONFIDENTIAL_VERSION_MAX = CONFIDENTIAL_VERSION;
@@ -41,17 +45,6 @@ export const CONFIDENTIAL_TWOPC_RETIRED: readonly string[] = ["split-public-2", 
 /** A connection's framing towards the provider. */
 export type ConfidentialFraming = "2" | "1.1";
 export const CONFIDENTIAL_FRAMINGS: readonly ConfidentialFraming[] = ["2", "1.1"];
-
-export interface ConfidentialPriceEntry {
-  /** msats per 1k input tokens. */
-  in: number;
-  /** msats per 1k cached input tokens. */
-  cached_in?: number;
-  /** msats per 1k prompt tokens written to the provider's prompt cache. */
-  cache_write?: number;
-  /** msats per 1k output tokens. */
-  out: number;
-}
 
 /** One priced way to generate an image with a model (its pinned request keys). */
 export interface ConfidentialImageVariant {
@@ -335,6 +328,37 @@ export function contextLengthsProblem(offer: { price_list: Record<string, unknow
   return undefined;
 }
 
+/**
+ * Why an offer's price tiers are refused (§12.1), or undefined: 1 to 4 tiers
+ * with rising integer thresholds of at least 32 000 tokens, each below the
+ * model's `context_lengths` value (which must be there), with all four rates.
+ */
+export function priceTiersProblem(offer: { price_list: Record<string, unknown>; context_lengths?: unknown }): string | undefined {
+  const lengths = isObject(offer.context_lengths) ? offer.context_lengths : {};
+  for (const [model, entry] of Object.entries(offer.price_list)) {
+    if (!isObject(entry) || entry.tiers === undefined) continue;
+    const where = `price_list[${JSON.stringify(model)}].tiers`;
+    const tiers = entry.tiers;
+    if (!Array.isArray(tiers) || tiers.length < 1 || tiers.length > MAX_TIERS) return `${where} is not a list of 1 to ${MAX_TIERS} tiers`;
+    const limit = Object.hasOwn(lengths, model) ? lengths[model] : undefined;
+    if (typeof limit !== "number") return `${where}: context_lengths does not name the model`;
+    let last = MIN_TIER_ABOVE - 1;
+    for (const t of tiers as unknown[]) {
+      if (!isObject(t)) return `${where} has an entry that is not an object`;
+      const above = t.above;
+      if (typeof above !== "number" || !Number.isSafeInteger(above)) return `${where} has a threshold that is not an integer`;
+      if (above <= last) return `${where} has a threshold of ${above} (at least ${MIN_TIER_ABOVE}, rising)`;
+      if (above >= limit) return `${where} has a threshold of ${above}, which no prompt of the model (${limit} tokens) passes`;
+      for (const k of ["in", "cached_in", "cache_write", "out"]) {
+        const v = t[k];
+        if (typeof v !== "number" || !Number.isFinite(v) || v < 0) return `${where} has a tier whose ${k} is not a non-negative rate`;
+      }
+      last = above;
+    }
+  }
+  return undefined;
+}
+
 function isObject(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
@@ -415,6 +439,8 @@ export function validateOfferShape(offer: unknown): asserts offer is Confidentia
   if (upstreamProblem) throw new OfferMalformedError(`offer.${upstreamProblem}`);
   const contextProblem = contextLengthsProblem(offer as { price_list: Record<string, unknown>; context_lengths?: unknown });
   if (contextProblem) throw new OfferMalformedError(`offer.${contextProblem}`);
+  const tiersProblem = priceTiersProblem(offer as { price_list: Record<string, unknown>; context_lengths?: unknown });
+  if (tiersProblem) throw new OfferMalformedError(`offer.${tiersProblem}`);
   if (
     typeof offer.max_tokens_cap !== "number" ||
     !Number.isSafeInteger(offer.max_tokens_cap) ||

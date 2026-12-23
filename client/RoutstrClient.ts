@@ -126,6 +126,7 @@ import type {
   ConfidentialRequestOptions,
 } from "./confidential/transport";
 import type { ConfidentialOffer } from "./confidential/offer";
+import { reservationUsageMsats, type ConfidentialPriceEntry } from "./confidential/rates";
 import { chooseImageVariant } from "./confidential/imagePlan";
 import {
   confidentialErrorCode,
@@ -710,7 +711,9 @@ export function confidentialDepositMsats(offer?: ConfidentialDepositOffer): numb
  * max(1, cache_write / in) (when both rates are positive: the prompt may be
  * all cache writes) and raised by the surcharge, plus the same margin at the
  * output rate. The larger of the session and abandon fees
- * comes on top. With the signed offer every input is the node's; without it
+ * comes on top. A model with long-prompt rates (`tiers`, in the listing
+ * `sats_pricing_tiers`) is priced at the dearest ones such a prompt can
+ * reach. With the signed offer every input is the node's; without it
  * the rates come from the model listing (sats per token, raised by the
  * listed surcharge), the fees from its `confidential_upstream` field, and the
  * margin is a conservative default.
@@ -737,10 +740,9 @@ export function confidentialReservationMsats(
   // The prompt is opaque and may be all prompt-cache writes: the node prices
   // it at max(in, cache_write) (cache writes cost more than input on some
   // models, and every signed entry carries the rate).
-  const inRate = signed
-    ? Math.max(Number(signed.in), positive(signed.cache_write))
-    : Math.max(positive(sp?.prompt), positive(sp?.input_cache_write)) * 1_000_000 * factor;
-  const outRate = signed ? Number(signed.out) : positive(sp?.completion) * 1_000_000 * factor;
+  const entry = signed ?? listedPriceEntry(model, factor);
+  const inRate = Math.max(Number(entry.in), positive(entry.cache_write));
+  const outRate = Number(entry.out);
   // Integer offer fields as the offer helpers read them (kept local so the
   // browser bundle does not pull in the offer verifier).
   const count = (v: unknown) => (typeof v === "number" && Number.isSafeInteger(v) && v > 0 ? v : 0);
@@ -768,7 +770,8 @@ export function confidentialReservationMsats(
   let msats: number;
   if (limit !== undefined) {
     if (!inRate || !outRate) return undefined;
-    msats = Math.ceil((limit * inRate + (completion + margin) * outRate) / 1000);
+    // A long prompt may have higher rates (`tiers`): the dearest reachable ones count.
+    msats = reservationUsageMsats(entry, limit, completion + margin);
   } else {
     if (!sp || !positive(sp.max_cost)) return undefined;
     // The node scales the undiscounted maximum by the cache-write premium of
@@ -780,6 +783,27 @@ export function confidentialReservationMsats(
     msats = Math.ceil(Math.ceil(sp.max_cost! * 1000) * ratio * factor + (margin * outRate) / 1000);
   }
   return msats + feeMsat;
+}
+
+/**
+ * The model listing's rates in the form of a signed offer's entry (msats per
+ * 1000 tokens, raised by the surcharge), its long-prompt rates as `tiers`:
+ * a listed tier starts where the one before it ends.
+ */
+function listedPriceEntry(model: Model, factor: number): ConfidentialPriceEntry {
+  const rate = (v: unknown) =>
+    (typeof v === "number" && Number.isFinite(v) && v > 0 ? v : 0) * 1_000_000 * factor;
+  const rates = (p: { prompt?: unknown; completion?: unknown; input_cache_read?: unknown; input_cache_write?: unknown } | undefined) => ({
+    in: rate(p?.prompt),
+    cached_in: rate(p?.input_cache_read ?? p?.prompt),
+    cache_write: rate(p?.input_cache_write ?? p?.prompt),
+    out: rate(p?.completion),
+  });
+  const listed = Array.isArray(model.sats_pricing_tiers) ? model.sats_pricing_tiers : [];
+  const end = (t: { up_to_tokens?: number | null }) => t.up_to_tokens ?? Infinity;
+  const ordered = [...listed].sort((a, b) => end(a) - end(b));
+  const tiers = ordered.slice(1).map((t, i) => ({ above: end(ordered[i]!), ...rates(t) }));
+  return { ...rates(model.sats_pricing), ...(tiers.length ? { tiers } : {}) };
 }
 
 /** The prompt limit the node's signed offer names for `id` (`context_lengths`), if any. */

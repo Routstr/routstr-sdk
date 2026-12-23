@@ -37,6 +37,7 @@ import { isProviderCatalogFresh } from "../discovery/providerReachability";
 import { isTinfoilModel } from "./TinfoilSecure";
 import {
   estimateCost,
+  pricingForPrompt,
   hasUsableTokenRates,
   resolveBasket,
   WARM_COST_BASKET,
@@ -291,6 +292,8 @@ export interface ProviderRankingOptions {
    * every cooling node does, to tell "cooling down" from "nobody offers it".
    */
   includeCooling?: "model" | "all";
+  /** Price the basket at the rates its prompt length selects (`sats_pricing_tiers`), as a confidential node bills it. */
+  tieredRates?: boolean;
   /**
    * Token split to price. Defaults to DEFAULT_COST_BASKET, which reproduces
    * the old prompt+completion per-million ordering exactly — pass a measured
@@ -1761,7 +1764,7 @@ export class ProviderManager {
         // pick agree on which node is cheapest.
         basket: WARM_COST_BASKET,
         providerEligible: options.providerEligible,
-        ...(options.requireConfidential ? { includeCooling: "model" as const } : {}),
+        ...(options.requireConfidential ? { includeCooling: "model" as const, tieredRates: true } : {}),
       }).find(
         ({ baseUrl, model }) =>
           // A confidential request needs a node that offers confidential
@@ -2164,7 +2167,10 @@ export class ProviderManager {
       const pictureSats = pictureQuoteSats(match);
       if (pictureSats === undefined && !hasUsableTokenRates(match.sats_pricing)) continue;
 
-      const breakdown = estimateCost(match.sats_pricing, basket);
+      const breakdown = estimateCost(
+        options.tieredRates ? pricingForPrompt(match.sats_pricing, match.sats_pricing_tiers, basket.promptTokens) : match.sats_pricing,
+        basket
+      );
 
       results.push({
         baseUrl,

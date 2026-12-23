@@ -23,7 +23,7 @@ function setup(nodes: Record<string, unknown[]>) {
     getDisabledProviders: () => [],
     getCachedProviderInfo: () => ({}),
     getBaseUrlsList: () => Object.keys(nodes),
-    getProviderLastUpdate: () => Date.now(),
+    getProviderLastUpdate: () => Date.now() - 1000,
     getModelPathWhitelist: () => ({}),
     getModelIdMappings: () => null,
   };

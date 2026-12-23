@@ -441,7 +441,7 @@ export async function resolveRequestContext(
       // Few nodes serve a model confidentially: one that is slow for this
       // model (a plaintext request may have found that out) is still better
       // than none.
-      ...(requireConfidential ? { includeCooling: "model" as const } : {}),
+      ...(requireConfidential ? { includeCooling: "model" as const, tieredRates: true } : {}),
     });
     const eligibleRanking = (providerEligible ? ranking.filter(entry => providerEligible(entry.baseUrl)) : ranking)
       .filter((p) => !requireConfidential || Boolean(p.model.confidential_upstream));

@@ -102,6 +102,8 @@ export {
   type ConfidentialImageVariant,
   type ConfidentialOffer,
   type ConfidentialPriceEntry,
+  type ConfidentialPriceTier,
+  type ConfidentialRates,
   type VerifyOfferOptions,
   type VerifiedOffer,
 } from "./offer";

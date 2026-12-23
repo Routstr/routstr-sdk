@@ -34,7 +34,7 @@
  * Pure: no I/O, no selection policy. ProviderManager ranks on it.
  */
 
-import type { ModelSatsPricing } from "../core/types";
+import type { Model, ModelSatsPricing } from "../core/types";
 
 /** The request a route is priced against. */
 export interface CostBasket {
@@ -231,6 +231,26 @@ export function hasUsableTokenRates(
   const usable = (value: unknown): boolean =>
     typeof value === "number" && Number.isFinite(value) && value >= 0;
   return usable(pricing?.prompt) && usable(pricing?.completion);
+}
+
+/** The listed rates for a prompt of `promptTokens`: the first tier that covers it, else the last one. */
+export function pricingForPrompt(
+  pricing: Partial<ModelSatsPricing> | null | undefined,
+  tiers: Model["sats_pricing_tiers"],
+  promptTokens: number
+): Partial<ModelSatsPricing> | null | undefined {
+  if (!pricing || !Array.isArray(tiers) || !tiers.length) return pricing;
+  const end = (t: { up_to_tokens?: number | null }) => t.up_to_tokens ?? Infinity;
+  const ordered = [...tiers].sort((a, b) => end(a) - end(b));
+  const tier = ordered.find((t) => promptTokens <= end(t)) ?? ordered[ordered.length - 1]!;
+  if (!hasUsableTokenRates(tier as Partial<ModelSatsPricing>)) return pricing;
+  return {
+    ...pricing,
+    prompt: tier.prompt,
+    completion: tier.completion,
+    input_cache_read: tier.input_cache_read ?? undefined,
+    input_cache_write: tier.input_cache_write ?? undefined,
+  };
 }
 
 /** Price one basket on one route. */

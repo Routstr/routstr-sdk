@@ -10,6 +10,7 @@
 import { hex, sha256 } from "./advice";
 import { verifySchnorrSignature } from "./canonical";
 import { ReceiptVerificationError } from "./errors";
+import { ratesForPrompt, type ConfidentialPriceEntry } from "./rates";
 import type { ConfidentialReceipt } from "./wire";
 import type { UpstreamUsageEvent } from "./suffix";
 import type { Refusal } from "./h2";
@@ -32,7 +33,7 @@ export interface ReceiptVerificationInput {
    */
   pinnedModel?: string;
   /** The model's rates from the *signed* offer. */
-  priceEntry?: { in: number; out: number; cached_in?: number; cache_write?: number };
+  priceEntry?: ConfidentialPriceEntry;
   /** The signed offer's session fee (msats); 0 or absent when none. */
   sessionFeeMsat?: number;
   /** The signed offer's abandon fee (msats); a receipt may not name more. */
@@ -52,7 +53,8 @@ export interface ReceiptVerificationResult {
 
 /**
  * The most a node may charge for a usage at the signed offer's terms: the
- * usage priced at the signed rates (below) + the session fee. The rates
+ * usage priced at the signed rates (below; those of the tier its prompt
+ * selects, `ratesForPrompt`) + the session fee. The rates
  * already include any surcharge (the node signs the surcharged price list).
  *
  * The node computes its charge from the same disclosed usage as
@@ -74,7 +76,7 @@ export interface ReceiptVerificationResult {
  * which never raises the bound above the formula without it.
  */
 export function maxChargeMsats(
-  priceEntry: { in: number; out: number; cached_in?: number; cache_write?: number },
+  priceEntry: ConfidentialPriceEntry,
   usage: {
     prompt_tokens?: number;
     completion_tokens?: number;
@@ -83,20 +85,21 @@ export function maxChargeMsats(
   },
   sessionFeeMsat = 0,
 ): number {
-  const inRate = Number(priceEntry.in);
-  const outRate = Number(priceEntry.out);
   const prompt = usage.prompt_tokens ?? 0;
+  const rates = ratesForPrompt(priceEntry, prompt);
+  const inRate = Number(rates.in);
+  const outRate = Number(rates.out);
   const completion = usage.completion_tokens ?? 0;
   const uncached = Math.ceil((inRate * prompt + outRate * completion) / 1000);
   const details = usage.prompt_tokens_details as { cached_tokens?: unknown } | undefined;
   const cached = Math.min(tokenCount(details?.cached_tokens), prompt);
-  const cachedRate = Math.min(Number(priceEntry.cached_in ?? inRate), inRate);
+  const cachedRate = Math.min(Number(rates.cached_in ?? inRate), inRate);
   const withCached =
     cached > 0 && Number.isFinite(cachedRate)
       ? Math.ceil((inRate * (prompt - cached) + cachedRate * cached + outRate * completion) / 1000)
       : uncached;
   const written = Math.min(cacheWriteTokens(usage, details), prompt - cached);
-  const writeRate = Number(priceEntry.cache_write ?? inRate);
+  const writeRate = Number(rates.cache_write ?? inRate);
   const withWrites =
     written > 0 && Number.isFinite(writeRate) && Number.isFinite(cachedRate)
       ? Math.ceil(
