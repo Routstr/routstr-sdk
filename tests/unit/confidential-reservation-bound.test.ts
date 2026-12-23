@@ -22,6 +22,7 @@ import {
   ReservationAboveCeilingError,
   SessionProtocolError,
   SessionRejectedError,
+  UpstreamLostError,
   confidentialFailoverError,
   mayHaveReachedProvider,
 } from "../../client/confidential/errors";
@@ -497,6 +498,35 @@ describe("errors after the release carry the transport's marker", () => {
     expect(early).toBeInstanceOf(SessionRejectedError);
     expect(mayHaveReachedProvider(early)).toBe(false);
     expect(confidentialFailoverError(early)).toBe(true);
+  });
+
+  it("a node that is stopping: a 503 before the release (another node may serve it), an error that nothing retries after it", async () => {
+    mockNode();
+    let release = false;
+    const stopping = () => Object.assign(new SessionRejectedError("the node is stopping", undefined, 503), { nodeCode: "node_stopping" });
+    fakeRun(async (s) => {
+      s.released = release;
+      throw stopping();
+    });
+    expect(((await call()) as Response).status).toBe(503);
+    expect(http2OpenFailure(stopping())).toBe(false);
+    release = true;
+    const error = await call().catch((e: unknown) => e);
+    expect(error).toMatchObject({ nodeCode: "node_stopping", status: 503 });
+    expect(mayHaveReachedProvider(error)).toBe(true);
+    expect(confidentialFailoverError(error)).toBe(false);
+  });
+
+  it("a provider connection lost during the answer is never run again", async () => {
+    mockNode();
+    fakeRun(async (s) => {
+      s.released = true;
+      throw new UpstreamLostError("the provider's connection broke");
+    });
+    const error = await call().catch((e: unknown) => e);
+    expect(mayHaveReachedProvider(error)).toBe(true);
+    expect(confidentialFailoverError(error)).toBe(false);
+    expect(confidentialFailoverError(new UpstreamLostError("x"))).toBe(false);
   });
 
   it("on a stream's later failure too (the settlement and the stream's error)", async () => {

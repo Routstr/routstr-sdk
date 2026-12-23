@@ -560,6 +560,7 @@ export const REQUEST_OUTCOME_RULES: Record<string, { before: Ceiling; after: Cei
   settlement_failed: { before: "zero", after: "reservation" },
   settled_without_receipt: { before: "disclosure", after: "disclosure", disclosed: true },
   unattested: { before: "zero", after: "zero" },
+  node_stopping: { before: "zero", after: "zero" },
   provider_refused: { before: "session_fee", after: null },
   provider_unreachable: { before: "zero", after: null },
   sidecar_failure: { before: "zero", after: null },

@@ -282,6 +282,8 @@ export function http2OpenFailure(error: unknown): boolean {
   if (error instanceof UpgradeRequiredError || error instanceof TwoPcVersionMismatchError) return false;
   if (error instanceof ProverMissingError) return false;
   if (lostBeforeClientHello(error)) return false;
+  // The node is restarting: that says nothing about the provider's HTTP/2.
+  if (error instanceof SessionRejectedError && error.nodeCode === "node_stopping") return false;
   // The provider refused one stream or went away: the framing worked.
   if (error instanceof StreamNotProcessedError) return false;
   // Waiting for a free connection of the pool says nothing about the framing.

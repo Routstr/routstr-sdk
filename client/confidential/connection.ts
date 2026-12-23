@@ -51,6 +51,7 @@ import {
   TwoPcVersionMismatchError,
   UpgradeRequiredError,
   noteBeforeClientHello,
+  UpstreamLostError,
 } from "./errors";
 import {
   FLAG,
@@ -189,6 +190,7 @@ const DEPOSIT_RELEASED_REASONS = new Set([
   "node_failure",
   "request_received",
   "provider_refused",
+  "node_stopping",
   // An older node released the deposit of an evicted lone spare under this
   // reason; the current one always charges an evicted unused connection.
   "evicted_released",
@@ -598,6 +600,8 @@ interface Cur {
   releaseSent: boolean;
   /** `body_released`: every record of the request was written to the provider. */
   released: boolean;
+  /** `upstream_lost`: the provider's connection broke during the response, and every record received before it is parsed. */
+  lost?: boolean;
   /** We sent a disclosure (`disclose`, `disclose_head`, `disclose_reset`) or `accept` for it. */
   disclosed?: boolean;
   /** What we disclosed (or accepted): it bounds a settlement the node sends no receipt for. */
@@ -624,6 +628,17 @@ interface Cur {
 type Waiter = { keys: string[]; res: (v: { key: string; msg: any }) => void };
 
 /** Control frames by kind, with waits that can name several kinds and leave nothing behind. */
+/** The control frames some step of the client waits for (`zk_params` has a case of its own). */
+const AWAITED_FRAMES = new Set([
+  "ready",
+  "hs_verified",
+  "c_commit",
+  "head_written",
+  "attestation",
+  "disclose_retry",
+  "accept_retry",
+]);
+
 class Inbox {
   private queues = new Map<string, any[]>();
   private waiters: Waiter[] = [];
@@ -673,6 +688,13 @@ class Inbox {
 }
 
 const u32 = (b: Uint8Array, i = 0) => ((b[i]! << 24) | (b[i + 1]! << 16) | (b[i + 2]! << 8) | b[i + 3]!) >>> 0;
+
+/** The provider's connection broke before the response to `cur` was complete. */
+function upstreamLost(cur: Cur): UpstreamLostError {
+  return new UpstreamLostError(
+    `the provider's connection broke before the response to request ${cur.n} was complete (status ${cur.status ?? "none"})`,
+  );
+}
 
 export class ConfidentialConnection {
   readonly uuid = randomUUID();
@@ -1212,6 +1234,19 @@ export class ConfidentialConnection {
         this.event({ ev: "upstream_closed_early", n: m.n, response_bytes: m.response_bytes });
         this.kick();
         return;
+      case "upstream_lost": {
+        // A notice (§12.9): the provider's connection broke during the
+        // response. The records received before it may still complete it.
+        this.event({ ev: "upstream_lost", n: m.n });
+        const cur = this.cur;
+        if (cur && m.n === cur.n && cur.releaseSent) {
+          void this.drained().then(() => {
+            cur.lost = true;
+            this.kick();
+          });
+        }
+        return;
+      }
       case "zk_params": {
         const key = `zk_params:${String(m.proof)}:${String(m.purpose ?? "")}`;
         // Our own records: proven as the node asks, in order, whenever it asks.
@@ -1246,8 +1281,22 @@ export class ConfidentialConnection {
         this.inbox.push(m.type, m);
         return;
       default:
-        this.inbox.push(m.type, m);
+        // A frame type of a later release is a notice this client does not
+        // know: ignored, never queued.
+        if (AWAITED_FRAMES.has(m.type)) this.inbox.push(m.type, m);
     }
+  }
+
+  /**
+   * The node stopped in an orderly way and says, signed, that the open
+   * request (with none: the connection's deposit) cost nothing
+   * (`node_stopping`, §12.10).
+   */
+  private stoppedFree(): boolean {
+    const r = this.requestOutcome;
+    const d = this.deposit;
+    if (r) return r.signed && r.reason === "node_stopping" && r.costMsats === 0 && d?.outcome !== "charged";
+    return d !== undefined && d.signed && d.reason === "node_stopping" && d.outcome === "released";
   }
 
   /** The node's `error` frame as a typed error (§12.9: `status`, `code`, `fault`). */
@@ -1277,7 +1326,8 @@ export class ConfidentialConnection {
       Number.isSafeInteger(m.status) ? m.status : undefined,
       m.detail,
     );
-    e.nodeCode = code;
+    // Only the signed outcome says that nothing was charged, never the frame's own `code`.
+    e.nodeCode = this.stoppedFree() ? "node_stopping" : code === "node_stopping" ? undefined : code;
     if (m.fault === "upstream" || m.fault === "node") e.fault = m.fault;
     return e;
   }
@@ -2409,13 +2459,14 @@ export class ConfidentialConnection {
       ? Math.max(this.timeouts.imageResponseIdleMin, Math.max(1, cur.offer.images?.response_idle_s ?? 300) * 1000)
       : this.timeouts.responseIdle;
     await this.until(
-      () => cur.ended || cur.reset !== undefined || errored() || gone() || this.tlsEnded,
+      () => cur.ended || cur.reset !== undefined || errored() || gone() || this.tlsEnded || cur.lost === true,
       `the response to request ${n}`,
       idleMs,
       () => Math.max(cur.tLastData, cur.tReleased ?? 0),
     );
     // The provider closed the connection before the response ended, with no
     // error head and no reset: nothing more will come (no wait for the idle limit).
+    if (cur.lost && !cur.ended && cur.reset === undefined && !errored() && !gone()) throw upstreamLost(cur);
     if (this.tlsEnded && !cur.ended && cur.reset === undefined && !errored() && !gone()) {
       throw new ResponseVerificationError(
         `the provider closed the connection before the response to request ${n} ended (status ${cur.status ?? "none"})`,
@@ -2468,7 +2519,7 @@ export class ConfidentialConnection {
     } else if (status >= 400) {
       // The error body is short; give it a moment (it stays private), no
       // more. A reset ends it too: nothing more comes on the stream.
-      await this.until(() => cur.ended || cur.reset !== undefined, "the error body", this.timeouts.errorBody).catch((e) => {
+      await this.until(() => cur.ended || cur.reset !== undefined || cur.lost === true, "the error body", this.timeouts.errorBody).catch((e) => {
         if (!(e instanceof ConfidentialTimeoutError)) throw e;
       });
       ({ receipt, attestation } = await this.settleErrorHead(cur, status));
@@ -2668,11 +2719,13 @@ export class ConfidentialConnection {
       : this.timeouts.responseIdle;
     let attMsg: any = early;
     while (attMsg === undefined) {
+      // No complete response and no error head to disclose: nothing more will come.
+      if (cur.lost && !cur.ended && (cur.status ?? 0) < 400) throw upstreamLost(cur);
       const last = Math.max(cur.tLastData, cur.tReleased ?? 0, this.tLastWire);
       const left = last + idleMs + this.timeouts.attestation - Date.now();
       if (left <= 0) throw new ConfidentialTimeoutError("timeout waiting for the response and its attestation");
       try {
-        attMsg = (await this.wait(["attestation"], Math.min(left, 5_000))).msg;
+        attMsg = (await this.wait(["attestation"], Math.min(left, 1_000))).msg;
         break;
       } catch (e) {
         if (!(e instanceof ConfidentialTimeoutError)) throw e;

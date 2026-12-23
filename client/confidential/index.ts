@@ -31,6 +31,7 @@ export {
   StreamNotProcessedError,
   ConfidentialTimeoutError,
   ReservationAboveCeilingError,
+  UpstreamLostError,
   MAY_HAVE_REACHED_PROVIDER,
   mayHaveReachedProvider,
   confidentialErrorCode,

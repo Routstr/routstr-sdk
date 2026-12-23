@@ -197,7 +197,17 @@ not fall back. After a body was released nothing is retried. `"2"` or
   `max_tokens` (images: price × count), plus max(session fee if still due,
   abandon fee). `confidentialRequiredSats` / `confidentialImageRequiredSats`
   size the deposit as that reservation **plus the connection deposit**, the
-  balance needed before a connection is opened.
+  balance needed before a connection is opened. A model may have higher rates
+  above a prompt length (`price_list` `tiers`; in the model listing
+  `sats_pricing_tiers`): the reservation, its ceiling and the estimate use the
+  dearest rates a full-context prompt can reach, a usage the rates its prompt
+  length selects, and nodes are ranked for confidential requests at the rates
+  of the ranking basket's prompt length.
+- `upstream_lost`: the provider's connection broke during the answer. A
+  complete answer still settles, an incomplete one ends at once with
+  `UpstreamLostError` (charged in full, never run again). `node_stopping`: a
+  restarting node released the request in full; before the release that is a
+  503 like any other node failure, after it an error with that `nodeCode`.
 - The node names the request's whole reservation in `request_ok`
   (`reserved_msats`; older nodes omit it). With a ceiling
   (`ConfidentialFetchParams.maxReservationMsat`, per request;

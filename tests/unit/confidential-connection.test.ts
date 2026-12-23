@@ -180,12 +180,16 @@ interface Script {
   keyUpdateInHead?: number;
   /** Framing "2": the provider closes the connection (close_notify) after its response records. */
   closeAfterResponse?: boolean;
+  /** Control messages the node sends after the response records. */
+  afterResponse?: () => Record<string, unknown>[];
   /** Framing "2": the node sends the request's records batch twice. */
   repeatBatch?: boolean;
   /** `request_ok.reserved_msats`, when the node announces one. */
   reservedMsats?: number;
   /** The `ready` the node sends, from the honest one. */
   ready?: (honest: Record<string, unknown>) => Record<string, unknown>;
+  /** Framing "1.1": the node never attests (the response never ended). */
+  noAttestation?: boolean;
   /** The attestation the node signs, from the honest one. */
   attestation?: (honest: Record<string, unknown>) => Record<string, unknown>;
 }
@@ -319,6 +323,7 @@ class FakeNode {
         }
         for (const c of (this.script.respond2 ?? ((_n, s) => chat2xx(s)))(cur.n, stream)) this.record(c);
         if (this.script.closeAfterResponse) this.alert();
+        for (const m of this.script.afterResponse?.() ?? []) this.text(m);
         return;
       }
       case "disclose":
@@ -502,6 +507,8 @@ class FakeNode {
       this.text({ type: "zk_params", proof: "pi_win", purpose: "records", first_seq: seq, count: 1, params: {} });
       this.text({ type: "body_released", n: 1 });
       for (const r of (this.script.respond11 ?? (() => [HTTP11_OK]))()) this.record(enc(r));
+      for (const m of this.script.afterResponse?.() ?? []) this.text(m);
+      if (this.script.noAttestation) return;
       this.later(() => {
         this.attest({
           sid: SID,
@@ -721,6 +728,60 @@ describe("framing 2: requests on one connection", () => {
     const t0 = Date.now();
     await expect(conn.request(chatRequest()).done).rejects.toThrow(/closed the connection before the response/);
     expect(Date.now() - t0).toBeLessThan(5_000);
+  });
+
+  it("upstream_lost ends the wait for an incomplete answer at once", async () => {
+    const conn = newConnection(
+      "2",
+      { respond2: (_n, s) => [head200(s), frame(FRAME.DATA, 0, s, enc(SSE_TEXT))], afterResponse: () => [{ type: "upstream_lost", n: 1 }] },
+      { responseIdle: 20_000 },
+    );
+    await conn.connect();
+    const t0 = Date.now();
+    const e = await conn.request(chatRequest()).done.catch((x) => x);
+    expect(e).toMatchObject({ code: "upstream_lost" });
+    expect(Date.now() - t0).toBeLessThan(10_000);
+  });
+
+  it("a node that stops during an answer says, signed, that nothing was charged", async () => {
+    const signed = (v: object) => {
+      const json = JSON.stringify(v);
+      return { json, sig: sign(json) };
+    };
+    const last = (cost: number) => {
+      const how = cost ? "charged" : "released";
+      const o = signed({ v: 1, sid: SID, http: "2", n: 1, outcome: how, reason: "node_stopping", cost_msats: cost, reserved_msats: 9000, balance_msats: 1, time: 1 });
+      const deposit = { sid: SID, msat: DEPOSIT, outcome: "released", reason: "node_stopping", cost_msats: 0, balance_msats: 1, time: 1 };
+      const d = signed(deposit);
+      return {
+        type: "error", status: 503, code: "node_stopping", reason: "the node is stopping",
+        request_outcome: JSON.parse(o.json), request_outcome_json: o.json, request_outcome_sig: o.sig,
+        deposit, deposit_json: d.json, deposit_sig: d.sig,
+      };
+    };
+    for (const cost of [0, 9000]) {
+      const conn = await connection("2", { reservedMsats: 9000, respond2: (_n, s) => [head200(s)], afterResponse: () => [last(cost)] });
+      const e = await conn.request(chatRequest()).done.catch((x) => x);
+      expect(e).toMatchObject({ code: "session_rejected", status: 503 });
+      // A charge under this reason is a deviation, not believed as "free".
+      expect(e.nodeCode === "node_stopping").toBe(cost === 0);
+    }
+  });
+
+  it("upstream_lost after a complete answer changes nothing: it settles", async () => {
+    const conn = await connection("2", { afterResponse: () => [{ type: "upstream_lost", n: 1 }] });
+    const r = await conn.request(chatRequest()).done;
+    expect(r.status).toBe(200);
+    expect(r.costMsats).toBe(USAGE_MSAT + FEE);
+    conn.close();
+  });
+
+  it("notices of an unknown type are ignored, however many come", async () => {
+    const news = Array.from({ length: 3000 }, (_, i) => ({ type: i % 2 ? "news" : `news_${i}`, n: 1 }));
+    const conn = await connection("2", { afterResponse: () => news });
+    expect((await conn.request(chatRequest()).done).status).toBe(200);
+    expect((await conn.request(chatRequest()).done).n).toBe(2);
+    conn.close();
   });
 
   it("a silent answer is awaited for minutes once the body was released", async () => {
@@ -1048,6 +1109,17 @@ describe("framing 1.1: the connection's one request", () => {
     expect(proofs).toEqual(["pi_nk", "pi_win", "pi_c3s"]);
     // One request per connection.
     expect(conn.idle).toBe(false);
+  });
+
+  it("upstream_lost: a complete answer settles, an incomplete one fails at once", async () => {
+    const lost = () => [{ type: "upstream_lost", n: 1 }];
+    const whole = await connection("1.1", { afterResponse: lost });
+    expect((await whole.request(chatRequest()).done).costMsats).toBe(USAGE_MSAT + FEE);
+    const conn = newConnection("1.1", { respond11: () => [HTTP11_OK.slice(0, -40)], afterResponse: lost, noAttestation: true }, { responseIdle: 20_000 });
+    await conn.arm();
+    const t0 = Date.now();
+    await expect(conn.request(chatRequest()).done).rejects.toMatchObject({ code: "upstream_lost" });
+    expect(Date.now() - t0).toBeLessThan(10_000);
   });
 
   it("a refused request 1 leaves the connection armed for another request 1", async () => {

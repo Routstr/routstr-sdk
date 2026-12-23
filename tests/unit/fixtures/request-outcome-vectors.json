@@ -41,6 +41,10 @@
   "not_started": {
    "before": "zero",
    "after": null
+  },
+  "node_stopping": {
+   "before": "zero",
+   "after": "zero"
   }
  },
  "cases": [
@@ -2454,6 +2458,144 @@
    },
    "ok": false,
    "match": "request_ok announced 9000"
+  },
+  {
+   "name": "the node stops before the release: released",
+   "outcome": {
+    "v": 1,
+    "sid": "abababababababababababababababababababababababababababababababab",
+    "http": "2",
+    "n": 2,
+    "outcome": "released",
+    "reason": "node_stopping",
+    "cost_msats": 0,
+    "reserved_msats": 9000,
+    "balance_msats": 1,
+    "time": 1
+   },
+   "signed": true,
+   "ctx": {
+    "sid": "abababababababababababababababababababababababababababababababab",
+    "framing": "2",
+    "open": {
+     "n": 2,
+     "accepted": true,
+     "reservedMsats": 9000,
+     "bodyReleased": false,
+     "disclosed": false
+    },
+    "sessionFeeMsat": 300,
+    "abandonFeeMsat": 500,
+    "frame": {
+     "type": "error",
+     "status": 500
+    }
+   },
+   "ok": true
+  },
+  {
+   "name": "the node stops after the release: released",
+   "outcome": {
+    "v": 1,
+    "sid": "abababababababababababababababababababababababababababababababab",
+    "http": "2",
+    "n": 2,
+    "outcome": "released",
+    "reason": "node_stopping",
+    "cost_msats": 0,
+    "reserved_msats": 9000,
+    "balance_msats": 1,
+    "time": 1
+   },
+   "signed": true,
+   "ctx": {
+    "sid": "abababababababababababababababababababababababababababababababab",
+    "framing": "2",
+    "open": {
+     "n": 2,
+     "accepted": true,
+     "reservedMsats": 9000,
+     "bodyReleased": true,
+     "disclosed": false
+    },
+    "sessionFeeMsat": 300,
+    "abandonFeeMsat": 500,
+    "frame": {
+     "type": "error",
+     "status": 500
+    }
+   },
+   "ok": true
+  },
+  {
+   "name": "the node stops after the release and charges",
+   "outcome": {
+    "v": 1,
+    "sid": "abababababababababababababababababababababababababababababababab",
+    "http": "2",
+    "n": 2,
+    "outcome": "charged",
+    "reason": "node_stopping",
+    "cost_msats": 9000,
+    "reserved_msats": 9000,
+    "balance_msats": 1,
+    "time": 1
+   },
+   "signed": true,
+   "ctx": {
+    "sid": "abababababababababababababababababababababababababababababababab",
+    "framing": "2",
+    "open": {
+     "n": 2,
+     "accepted": true,
+     "reservedMsats": 9000,
+     "bodyReleased": true,
+     "disclosed": false
+    },
+    "sessionFeeMsat": 300,
+    "abandonFeeMsat": 500,
+    "frame": {
+     "type": "error",
+     "status": 500
+    }
+   },
+   "ok": false,
+   "match": "at most 0 msat"
+  },
+  {
+   "name": "the node stops before the release and charges",
+   "outcome": {
+    "v": 1,
+    "sid": "abababababababababababababababababababababababababababababababab",
+    "http": "2",
+    "n": 2,
+    "outcome": "charged",
+    "reason": "node_stopping",
+    "cost_msats": 1,
+    "reserved_msats": 9000,
+    "balance_msats": 1,
+    "time": 1
+   },
+   "signed": true,
+   "ctx": {
+    "sid": "abababababababababababababababababababababababababababababababab",
+    "framing": "2",
+    "open": {
+     "n": 2,
+     "accepted": true,
+     "reservedMsats": 9000,
+     "bodyReleased": false,
+     "disclosed": false
+    },
+    "sessionFeeMsat": 300,
+    "abandonFeeMsat": 500,
+    "frame": {
+     "type": "error",
+     "status": 500
+    }
+   },
+   "ok": false,
+   "match": "at most 0 msat"
   }
  ]
 }
