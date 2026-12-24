@@ -832,7 +832,7 @@ describe("framing 2: requests on one connection", () => {
     }
   });
 
-  it("an error head followed by RST_STREAM(NO_ERROR) in the same record is still disclosed (finding 18)", async () => {
+  it("an error head followed by RST_STREAM(NO_ERROR) in the same record is still disclosed", async () => {
     const conn = await connection("2", { respond2: (_n, s) => [cat(headStatus(s, 429, true), rst(s, 0))] });
     const r = await conn.request(chatRequest()).done;
     expect(r.status).toBe(429);
@@ -840,7 +840,7 @@ describe("framing 2: requests on one connection", () => {
     expect(node.log.filter((t) => ["request", "release", "disclose_head"].includes(t))).toEqual(["request", "release", "disclose_head"]);
   });
 
-  it("an error head without END_STREAM, then a reset: the error-body wait ends at the reset (finding 18)", async () => {
+  it("an error head without END_STREAM, then a reset: the error-body wait ends at the reset", async () => {
     const conn = await connection("2", { respond2: (_n, s) => [headStatus(s, 401, false), rst(s, 0)] });
     const t0 = Date.now();
     const r = await conn.request(chatRequest()).done;
@@ -1654,7 +1654,7 @@ describe("depositProblems", () => {
   });
 });
 
-describe("a kept connection holds nothing of what it waited for (finding 25)", () => {
+describe("a kept connection holds nothing of what it waited for", () => {
   // Run with NODE_OPTIONS=--expose-gc to include it.
   it.runIf(typeof (globalThis as { gc?: unknown }).gc === "function")(
     "a control frame, a proof result and a sent record are released once their wait is over",

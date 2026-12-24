@@ -741,7 +741,7 @@ describe("http 2: the connection pool", () => {
     pool.close();
   });
 
-  it("a busy pool is not a failure of framing 2 (finding 19)", async () => {
+  it("a busy pool is not a failure of framing 2", async () => {
     const pool = new ConnectionPool<FakeConn>({ ...quiet, maxConnectionsPerKey: 1, acquireTimeoutMs: 40 });
     const l1 = await pool.acquire("k", "2", () => new FakeConn());
     l1.conn.start();
@@ -753,7 +753,7 @@ describe("http 2: the connection pool", () => {
     pool.close();
   });
 
-  it("an idle connection of the key's other framing makes room at the per-key limit (finding 19)", async () => {
+  it("an idle connection of the key's other framing makes room at the per-key limit", async () => {
     const pool = new ConnectionPool<FakeConn>({ ...quiet, maxConnectionsPerKey: 1, acquireTimeoutMs: 40 });
     const l1 = await pool.acquire("k", "2", () => new FakeConn("2"));
     l1.conn.start();
@@ -1211,7 +1211,7 @@ describe("http 2: the connection pool", () => {
       pool.close();
     });
 
-    it("keeps an armed connection whose request was refused, also with pre-warming off (finding 23)", async () => {
+    it("keeps an armed connection whose request was refused, also with pre-warming off", async () => {
       const pool = new ConnectionPool<FakeConn>(quiet);
       const conns: FakeConn[] = [];
       const open = (f: "2" | "1.1") => (conns.push(new FakeConn(f)), conns[conns.length - 1]!);
@@ -1230,7 +1230,7 @@ describe("http 2: the connection pool", () => {
       pool.close();
     });
 
-    it("another caller's request without prewarm does not close the spares (finding 23)", async () => {
+    it("another caller's request without prewarm does not close the spares", async () => {
       const pool = new ConnectionPool<FakeConn>(quiet, prewarm);
       const conns: FakeConn[] = [];
       await request(pool, "k", "1.1", conns);
@@ -1267,7 +1267,7 @@ describe("http 2: the connection pool", () => {
       pool.close();
     });
 
-    it("a spare that aged out is not replaced until the key has a request again (finding 24)", async () => {
+    it("a spare that aged out is not replaced until the key has a request again", async () => {
       const pool = new ConnectionPool<FakeConn>(quiet, prewarm);
       const conns: FakeConn[] = [];
       await request(pool, "k", "1.1", conns);
@@ -1373,7 +1373,7 @@ describe("http 2: the connection pool", () => {
       pool.close();
     });
 
-    it("forgets the state of one-off keys and of keys it never pre-warms (finding 25)", async () => {
+    it("forgets the state of one-off keys and of keys it never pre-warms", async () => {
       const pool = new ConnectionPool<FakeConn>(quiet, prewarm);
       const conns: FakeConn[] = [];
       for (let i = 0; i < 50; i++) await request(pool, `one-off-${i}`, "1.1", conns, { prewarmable: false });

@@ -531,7 +531,7 @@ describe("session wait timers", () => {
   });
 });
 
-describe("closing ends the waits at once (finding 22)", () => {
+describe("closing ends the waits at once", () => {
   it("cu-2pc: a key-share wait rejects when the session is closed", async () => {
     const { child } = fakeChild(true);
     const Ws = fakeSocketClass();

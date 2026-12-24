@@ -699,7 +699,7 @@ describe("v3 transport: a pooled connection is a cache, never a promise", () => 
 
   // Run with NODE_OPTIONS=--expose-gc to include it.
   it.runIf(typeof (globalThis as { gc?: unknown }).gc === "function")(
-    "keeps no request body reachable from a kept connection's key (finding 25)",
+    "keeps no request body reachable from a kept connection's key",
     async () => {
       mockNodeOffer();
       const mocks = fakeConnections();
@@ -921,7 +921,7 @@ describe("the offer cache", () => {
   });
 });
 
-describe("a node whose offer cannot be fetched (finding 21)", () => {
+describe("a node whose offer cannot be fetched", () => {
   it("is not asked again while it cools down: later requests fail over without waiting for it", async () => {
     vi.spyOn(twopc, "requireHelperBinaries").mockImplementation(() => {});
     let fetches = 0;

@@ -160,7 +160,7 @@ describe("streamed confidential response finalization", () => {
   }
   const chat = { path: "/v1/chat/completions", method: "POST", baseUrl, mintUrl, modelId: model.id, headers: {} };
 
-  it("an upstream error the node charged is accounted (apikeys, finding 20)", async () => {
+  it("an upstream error the node charged is accounted (apikeys)", async () => {
     const { client, balanceUpdate } = setup();
     vi.spyOn(client as any, "_makeRequest").mockResolvedValue(upstreamError(2_687_000));
     const response = await client.routeRequest({ ...chat, body: { model: model.id, messages: [] } });

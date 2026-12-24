@@ -1,6 +1,6 @@
 /**
- * A kept confidential connection must not hold what it waited for (review
- * finding 25). Under Bun (JavaScriptCore), every `Promise.race` against the
+ * A kept confidential connection must not hold what it waited for.
+ * Under Bun (JavaScriptCore), every `Promise.race` against the
  * connection's long-lived failure promise left a reaction on it that kept the
  * race's result (the awaited control frame, proof result or record) reachable
  * for the connection's life. routstrd runs on Bun.

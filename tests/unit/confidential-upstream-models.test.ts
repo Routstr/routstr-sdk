@@ -58,7 +58,7 @@ describe("upstream_models", () => {
     }
   });
 
-  it("only the provider's prefix may differ: a node cannot pin another model (finding 17)", () => {
+  it("only the provider's prefix may differ: a node cannot pin another model", () => {
     const swap = (pub: string, id: string) =>
       upstreamModelsProblem({ price_list: { [pub]: RATES }, upstream_models: { [pub]: id } });
     // A model swap under the id the client asked (and pays) for.
