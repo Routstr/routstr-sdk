@@ -2,6 +2,7 @@ import './additional-root-cas.js';
 import { crypto } from "../crypto/index.js";
 import { SUPPORTED_NAMED_CURVE_MAP, SUPPORTED_SIGNATURE_ALGS, SUPPORTED_SIGNATURE_ALGS_MAP } from "./constants.js";
 import { getHash } from "./decryption-utils.js";
+import { DISTRUSTED_SPKIS } from "./distrusted-spkis.js";
 import { areUint8ArraysEqual, asciiToUint8Array, concatenateUint8Arrays } from "./generics.js";
 import { MOZILLA_ROOT_CA_LIST } from "./mozilla-root-cas.js";
 import { expectReadWithLength, packWithLength } from "./packets.js";
@@ -304,6 +305,12 @@ async function buildPath(path, ctx) {
 }
 /** checks every certificate in a path must pass */
 function checkCertificateCommon(cert, label) {
+    // FORK PATCH (TLS-24): a key the sidecar's verifier refuses (a CA key whose
+    // private key is public) is refused here too, wherever it is in the path.
+    const spki = Array.from(cert.getPublicKey().buffer, b => b.toString(16).padStart(2, '0')).join('');
+    if (DISTRUSTED_SPKIS.has(spki)) {
+        throw new Error(`Certificate ${label} has a distrusted public key`);
+    }
     if (!cert.isWithinValidity()) {
         throw new Error(`Certificate ${label} is outside validity`);
     }

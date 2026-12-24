@@ -117,6 +117,47 @@ function nameConstraintsExt(permittedDns: string[]): x509.Extension {
   return new x509.Extension("2.5.29.30", true, AsnConvert.serialize(nc));
 }
 
+describe("tls-fork distrusted CA keys (TLS-24)", () => {
+  /** `like` with another subject key, signed by `issuer`. */
+  async function withKey(like: Issued, spki: string, issuer: Issued): Promise<Issued> {
+    const cert = await x509.X509CertificateGenerator.create({
+      serialNumber: "7f",
+      subject: like.cert.subject,
+      issuer: issuer.cert.subject,
+      notBefore: like.cert.notBefore,
+      notAfter: like.cert.notAfter,
+      publicKey: new x509.PublicKey(Uint8Array.from(Buffer.from(spki, "hex"))),
+      signingKey: issuer.keys.privateKey,
+      signingAlgorithm: ALG,
+      extensions: like.cert.extensions,
+    });
+    return { cert, keys: like.keys };
+  }
+
+  it("refuses each of them as an intermediate and as a leaf, whatever root it is under", async () => {
+    const { DISTRUSTED_SPKIS } = await import("../../client/confidential/tls-fork/lib/utils/distrusted-spkis.js");
+    expect(DISTRUSTED_SPKIS.size).toBeGreaterThanOrEqual(8);
+    const root = await issue({ subject: "CN=Test Root", ca: true });
+    const inter = await issue({ subject: "CN=Test Intermediate", issuer: root, ca: true });
+    const leaf = await issue({ subject: `CN=${HOST}`, issuer: inter, san: [HOST] });
+    await verify([leaf, inter], root);
+    for (const spki of DISTRUSTED_SPKIS as Set<string>) {
+      const badInter = await withKey(inter, spki, root);
+      await expect(verify([leaf, badInter], root)).rejects.toThrow(/distrusted public key/);
+      const badLeaf = await withKey(leaf, spki, inter);
+      await expect(verify([badLeaf, inter], root)).rejects.toThrow(/distrusted public key/);
+    }
+  });
+
+  it("has no root above them", async () => {
+    const { MOZILLA_ROOT_CA_LIST } = await import("../../client/confidential/tls-fork/lib/utils/mozilla-root-cas.js");
+    const names = (MOZILLA_ROOT_CA_LIST as string[]).map((pem) => new x509.X509Certificate(pem).subject);
+    expect(names.length).toBeGreaterThan(100);
+    expect(names.filter((n) => /emSign ECC Root CA - G3/.test(n))).toEqual([]);
+    expect(names.some((n) => /GTS Root R4/.test(n))).toBe(true);
+  });
+});
+
 describe("tls-fork certificate path validation (TLS-02)", () => {
   let root: Issued;
   let inter: Issued;
