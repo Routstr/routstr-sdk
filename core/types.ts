@@ -173,6 +173,29 @@ export interface Model {
    * provider IDs to canonical routstr21 model IDs. See core/modelMappings.ts.
    */
   alias_ids?: string[];
+  /**
+   * Rates (sats per token) of the whole request by its total prompt tokens:
+   * each set holds up to and including `up_to_tokens` (null: no upper end).
+   * Absent when one set of rates holds for every prompt.
+   */
+  sats_pricing_tiers?: ReadonlyArray<{
+    up_to_tokens?: number | null;
+    prompt: number;
+    completion: number;
+    input_cache_read?: number | null;
+    input_cache_write?: number | null;
+  }> | null;
+  /** Present when the node serves this model in confidential-upstream mode. */
+  confidential_upstream?: {
+    v: number;
+    offer_url: string;
+    /** Fee on top of a completed confidential request (msats), when charged. */
+    session_fee_msat?: number;
+    /** Fee for a session that ends unused (msats, ≥ session_fee_msat). */
+    abandon_fee_msat?: number;
+    /** Surcharge (percent) on the per-token rates of confidential sessions. */
+    rate_surcharge_pct?: number;
+  };
 }
 
 /**

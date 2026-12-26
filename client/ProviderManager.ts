@@ -37,6 +37,7 @@ import { isProviderCatalogFresh } from "../discovery/providerReachability";
 import { isTinfoilModel } from "./TinfoilSecure";
 import {
   estimateCost,
+  pricingForPrompt,
   hasUsableTokenRates,
   resolveBasket,
   WARM_COST_BASKET,
@@ -284,6 +285,15 @@ export interface ProviderRankingOptions {
   reAdmitProvider?: (baseUrl: string) => boolean;
   torMode?: boolean;
   includeDisabled?: boolean;
+  /**
+   * What to do with nodes on a cooldown other than a transport hold (which
+   * always stays as a last resort). Default: left out. `"model"`: a node whose
+   * cooldown covers only this model ranks after every other one. `"all"`:
+   * every cooling node does, to tell "cooling down" from "nobody offers it".
+   */
+  includeCooling?: "model" | "all";
+  /** Price the basket at the rates its prompt length selects (`sats_pricing_tiers`), as a confidential node bills it. */
+  tieredRates?: boolean;
   /**
    * Token split to price. Defaults to DEFAULT_COST_BASKET, which reproduces
    * the old prompt+completion per-million ordering exactly — pass a measured
@@ -1733,6 +1743,7 @@ export class ProviderManager {
     attemptedProviders: ReadonlySet<string> = new Set(),
     options: {
       acceptableMintUrls?: string[];
+      requireConfidential?: boolean;
       providerEligible?: (baseUrl: string) => boolean;
       /** Forwarded to the ranking: see {@link ProviderRankingOptions.reAdmitProvider}. */
       reAdmitProvider?: (baseUrl: string) => boolean;
@@ -1753,8 +1764,12 @@ export class ProviderManager {
         // pick agree on which node is cheapest.
         basket: WARM_COST_BASKET,
         providerEligible: options.providerEligible,
+        ...(options.requireConfidential ? { includeCooling: "model" as const, tieredRates: true } : {}),
       }).find(
-        ({ baseUrl }) =>
+        ({ baseUrl, model }) =>
+          // A confidential request needs a node that offers confidential
+          // sessions for this model.
+          (!options.requireConfidential || Boolean(model.confidential_upstream)) &&
           baseUrl !== currentBaseUrl &&
           !attemptedProviders.has(baseUrl) &&
           this.providerAcceptsAnyMint(baseUrl, acceptableMints)
@@ -2130,11 +2145,15 @@ export class ProviderManager {
     const basket = resolveBasket(options.basket);
     const allModels = this.discoveryAdapter.getCachedModels();
     const results: ModelProviderPrice[] = [];
+    const coolingNodes = new Set<string>();
     this.cleanupExpiredCooldowns();
 
     for (const [baseUrl, models] of Object.entries(allModels)) {
       if (!this.isProviderAdmitted(baseUrl, options, includeDisabled)) continue;
-      if (this.hasRoutingCooldown(baseUrl, modelId, undefined, true)) continue;
+      const cooling = this.hasRoutingCooldown(baseUrl, modelId, undefined, true);
+      if (cooling && options.includeCooling !== "all" &&
+        (options.includeCooling !== "model" || this.hasRoutingCooldown(baseUrl, undefined, undefined, true))) continue;
+      if (cooling) coolingNodes.add(baseUrl);
       if (torMode && !baseUrl.includes(".onion")) continue;
       if (
         !torMode &&
@@ -2148,7 +2167,10 @@ export class ProviderManager {
       const pictureSats = pictureQuoteSats(match);
       if (pictureSats === undefined && !hasUsableTokenRates(match.sats_pricing)) continue;
 
-      const breakdown = estimateCost(match.sats_pricing, basket);
+      const breakdown = estimateCost(
+        options.tieredRates ? pricingForPrompt(match.sats_pricing, match.sats_pricing_tiers, basket.promptTokens) : match.sats_pricing,
+        basket
+      );
 
       results.push({
         baseUrl,
@@ -2164,7 +2186,7 @@ export class ProviderManager {
     const now = Date.now();
     const rank = new Map(results.map(({ baseUrl }) => {
       const held = this.providersOnCoolDown.get(cooldownKey(normalizeBaseUrl(baseUrl)))?.transportFailure;
-      return [baseUrl, Number(!!held) * 2 + Number(!this.isCatalogFresh(baseUrl, now))];
+      return [baseUrl, Number(coolingNodes.has(baseUrl)) * 4 + Number(!!held) * 2 + Number(!this.isCatalogFresh(baseUrl, now))];
     }));
     results.sort((a, b) =>
       rank.get(a.baseUrl)! - rank.get(b.baseUrl)! || a.cost - b.cost || a.baseUrl.localeCompare(b.baseUrl)
