@@ -1115,19 +1115,35 @@ async function fetchConfidentialImageOnce(
     );
     headers.set("content-type", "application/json");
     if (checked.warnings.length) setWarnings(headers, checked.warnings);
-    response = new Response(JSON.stringify(checked.image), { status: r.status, headers });
+    response = new Response(bodyStream(JSON.stringify(checked.image)), { status: r.status, headers });
   } else {
     // An upstream error: its body as the provider sent it.
     for (const [k, v] of Object.entries(r.headers)) {
       if (exposedProviderHeader(k)) setProviderHeader(headers, k, v, false);
     }
-    response = new Response(new Blob([r.body as BlobPart]), { status: r.status, headers });
+    response = new Response(bodyStream(r.body), { status: r.status, headers });
   }
   const change = params.returnChange ? await withdrawBalance(baseUrl, params.bearer) : undefined;
   if (change) response.headers.set("x-cashu", change);
   (response as unknown as { confidentialSettled: Promise<ConfidentialSettlement> }).confidentialSettled =
     Promise.resolve({ change, costMsats: receiptCostMsats(r, state) });
   return response;
+}
+
+/**
+ * The body of a response this transport builds itself, as a stream. Bun
+ * before 1.4 loses a string, bytes or `Blob` body once `body` was read and the
+ * response is then cloned, which the client does for its accounting: the
+ * caller got an empty answer it had paid for.
+ */
+export function bodyStream(body: string | Uint8Array): ReadableStream<Uint8Array> {
+  const bytes = typeof body === "string" ? new TextEncoder().encode(body) : body;
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      if (bytes.length) controller.enqueue(bytes);
+      controller.close();
+    },
+  });
 }
 
 class OfferExpired extends Error {}
@@ -1285,12 +1301,12 @@ async function fetchConfidentialOnce(
     if (ok) {
       headers.set("content-type", "application/json");
       const text = new TextDecoder().decode(body);
-      response = new Response(JSON.stringify(aggregateChatCompletionSse(text)), {
+      response = new Response(bodyStream(JSON.stringify(aggregateChatCompletionSse(text))), {
         status: head.status,
         headers,
       });
     } else {
-      response = new Response(new Blob([body as BlobPart]), { status: head.status, headers });
+      response = new Response(bodyStream(body), { status: head.status, headers });
     }
     if (change) response.headers.set("x-cashu", change);
     // What the node charged, as on any priced response (a stream's caller
@@ -1418,7 +1434,7 @@ function isNodeRefusal(error: unknown): error is SessionRejectedError & { status
 function refusalResponse(error: SessionRejectedError, change: string | undefined): Response {
   const headers = new Headers({ "content-type": "application/json" });
   if (change) headers.set("x-cashu", change);
-  return new Response(JSON.stringify({ detail: error.nodeDetail ?? error.message }), {
+  return new Response(bodyStream(JSON.stringify({ detail: error.nodeDetail ?? error.message })), {
     status: error.status,
     headers,
   });

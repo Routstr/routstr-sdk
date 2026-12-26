@@ -563,7 +563,8 @@ export const REQUEST_OUTCOME_RULES: Record<string, { before: Ceiling; after: Cei
   node_stopping: { before: "zero", after: "zero" },
   provider_refused: { before: "session_fee", after: null },
   provider_unreachable: { before: "zero", after: null },
-  sidecar_failure: { before: "zero", after: null },
+  // The sidecar failed under the request: released in full, also after `body_released`.
+  sidecar_failure: { before: "zero", after: "zero" },
   evicted: { before: "abandon_fee", after: null },
   request_abandoned: { before: "abandon_fee", after: null },
   not_started: { before: "zero", after: null },

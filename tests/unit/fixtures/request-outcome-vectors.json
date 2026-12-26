@@ -28,7 +28,7 @@
   },
   "sidecar_failure": {
    "before": "zero",
-   "after": null
+   "after": "zero"
   },
   "evicted": {
    "before": "abandon_fee",
@@ -1128,11 +1128,45 @@
     "abandonFeeMsat": 500,
     "frame": {
      "type": "error",
-     "status": 500
+     "fault": "node"
+    }
+   },
+   "ok": true
+  },
+  {
+   "name": "sidecar failure after release never costs anything",
+   "outcome": {
+    "v": 1,
+    "sid": "abababababababababababababababababababababababababababababababab",
+    "http": "2",
+    "n": 2,
+    "outcome": "charged",
+    "reason": "sidecar_failure",
+    "cost_msats": 9000,
+    "reserved_msats": 9000,
+    "balance_msats": 1,
+    "time": 1
+   },
+   "signed": true,
+   "ctx": {
+    "sid": "abababababababababababababababababababababababababababababababab",
+    "framing": "2",
+    "open": {
+     "n": 2,
+     "accepted": true,
+     "reservedMsats": 9000,
+     "bodyReleased": true,
+     "disclosed": false
+    },
+    "sessionFeeMsat": 300,
+    "abandonFeeMsat": 500,
+    "frame": {
+     "type": "error",
+     "fault": "node"
     }
    },
    "ok": false,
-   "match": "after body_released"
+   "match": "at most 0 msat"
   },
   {
    "name": "evicted after release",
